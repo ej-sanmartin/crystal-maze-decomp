@@ -1,0 +1,53 @@
+# Retail game. Never commit the original or an extracted copy.
+Crystal-Maze_Win_EN_Pre-installed.zip
+Crystal Maze/
+/orig/
+/baserom*
+/extracted/
+/dump/
+
+# Archives and disc images that usually hold the retail build.
+*.zip
+*.7z
+*.rar
+*.iso
+*.img
+*.bin
+*.cue
+
+# Retail and linker binaries.
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.exp
+*.map
+
+# Build output.
+/build/
+/out/
+/bin/
+*.o
+*.obj
+*.a
+*.lib
+
+# Disassembler projects. These often embed the original binary.
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
+*.idb
+*.i64
+*.gpr
+*.rep
+
+# Editor and OS junk.
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vs/
+*.user
