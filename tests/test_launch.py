@@ -93,7 +93,14 @@ class DiagnoseTest(unittest.TestCase):
   def test_gl_and_wow64(self):
     text = "GL_INVALID_FRAMEBUFFER_OPERATION wow64cpu.dll+0x1135"
     severities = sorted(s for s, _ in diagnose.diagnose(text))
-    self.assertEqual(severities, ["error", "warning"])
+    self.assertEqual(severities, ["error", "info"])
+
+  def test_page_fault_is_reported_as_crash(self):
+    text = ("wine: Unhandled page fault on read access to 3F8001B4 at "
+            "address 66258F55 (thread 0260), starting debugger...")
+    findings = diagnose.diagnose(text)
+    self.assertEqual([s for s, _ in findings], ["error"])
+    self.assertIn("crashed", findings[0][1])
 
 
 class MacosTest(unittest.TestCase):

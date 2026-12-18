@@ -22,6 +22,7 @@ settings. Windows is untested. The end goal is a native build per platform
 | 10 | Root cause of the black window found: WebDriver type library was not registered, so control events (per-frame tick) never reached the game | [C] `+reg`, fix verified |
 | 11 | `register` also registers the type library (own `regtlb.c`, built with pinned zig) | [C] `tools/launch`, 45 tests |
 | 12 | Title/menu, first level and full game, keyboard input, on a fresh prefix with default Mac driver settings | **[C] user-observed** |
+| 13 | Audio and sound effects work (Wine CoreAudio) | **[C] user-observed** |
 
 ## Blockers
 
@@ -32,11 +33,18 @@ settings. Windows is untested. The end goal is a native build per platform
    (works outside). Not needed: OpenGL path works.
 3. Windows x86-64 path untested (needs `build-helpers`, `regtlb.exe`,
    `regfile`). DRM client path untested, out of scope.
-4. Audio and shutdown behaviour not yet confirmed by the user.
+4. **Crash, probably at the credits [P]:** `launch.log` of the
+   18:20 session ends with `Unhandled page fault on read access to
+   3F8001B4 at address 66258F55` (thread 0260, `wdengine.dll`
+   `MaterialRes::FillDriverLayer`). Whether it was the credits is
+   unconfirmed; Wine vs. original-bug is unknown (OPEN_QUESTIONS 20).
 
 ## Next actions
 
-1. Windows: run the same register steps on real Windows and confirm.
+1. Windows: the user will test on a Windows build later; native macOS
+   build in progress (user-driven, no Wine).
+   Packaging gaps (user chose a double-click `.app`/Windows launcher):
+   `docs/PACKAGING.md`.
 2. Phase 3 for the native build: use the documented state machine and
    events (`docs/ARCHITECTURE.md` 6) to feed `experiments/core` and the
    viewer; file-format headers only, never decode WLD3 payloads.

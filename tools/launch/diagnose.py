@@ -16,9 +16,13 @@ SIGNATURES: List[Tuple[str, str, str]] = [
      "Rosetta 2 is not installed (softwareupdate --install-rosetta)."),
     (r"Wine cannot find the FreeType", "warning",
      "FreeType not found by a Wine process (rpath of the runtime)."),
-    (r"GL_INVALID_FRAMEBUFFER_OPERATION|FBO 0 is incomplete", "warning",
-     "wined3d reported an incomplete default framebuffer (GL). "
-     "Output may be black; see docs/OPEN_QUESTIONS.md."),
+    (r"GL_INVALID_FRAMEBUFFER_OPERATION|FBO 0 is incomplete", "info",
+     "wined3d logged an initial GL framebuffer error; it also appears in "
+     "working runs and is harmless on its own."),
+    (r"Unhandled page fault on \w+ access to [0-9a-f]+ at address "
+     r"([0-9a-f]+)", "error",
+     "The game crashed (unhandled page fault); see the address in the "
+     "log and docs/OPEN_QUESTIONS.md (credits crash, wdengine.dll)."),
     (r"Failed to load libMoltenVK|Failed to load Wine graphics driver "
      r"supporting Vulkan", "warning",
      "Vulkan path unavailable; wined3d falls back to OpenGL."),

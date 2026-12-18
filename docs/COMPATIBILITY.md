@@ -137,5 +137,6 @@ unregistered type library, not presentation (see 1).
 
 1. None on macOS. History: black window was caused by the unregistered
    WebDriver type library (fixed in `register`, ANALYSIS_LOG).
-2. Windows path unverified (OPEN_QUESTIONS 19); the Windows helper build
+2. Suspected crash at the credits (OPEN_QUESTIONS 20), unconfirmed.
+   Windows path unverified (OPEN_QUESTIONS 19); the Windows helper build
    (`build-helpers` venv paths) is untested. 3. Optional helpers (17, 18).

@@ -160,6 +160,13 @@ Outcomes in order. Detail and evidence: `PROGRESS.md`, `docs/COMPATIBILITY.md`.
   `LoadTypeLibEx` + `RegisterTypeLib` (`tools/launch/regtlb/regtlb.c`).
   Verified on a fresh prefix with default Mac driver settings; the
   `OpenGLSurfaceMode`/`RetinaMode` values are not needed.
+- **Crash at the end of a long session (18:20).** `launch.log` ends with an
+  unhandled page fault at `wdengine.dll+0x58F55` reading `3F8001B4`
+  (`FillDriverLayer`, `66258dc2`). Dangling-pointer reading, see
+  OPEN_QUESTIONS 20. Wine's auto-started `winedbg` then blocked the process
+  (critical-section timeouts). Not fixed: changing the DLL is not allowed,
+  and a registry `AeDebug` change to avoid the hang is untested.
+  `diagnose` now flags the page fault; its GL message is info only.
 - **Failed/confounded approaches for the black window:** Mac driver values
   (tested while the content was black, so inconclusive), front-buffer /
   `SwapBuffers` theory, surface order and backing store, child window,

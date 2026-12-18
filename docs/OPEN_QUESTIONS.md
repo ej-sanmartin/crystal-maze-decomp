@@ -56,6 +56,16 @@ Ordered roughly by value. Tags: **[U]** unknown, **[P]** probable.
     in `webdriver.dll` was not registered, so the control's events (DISPID
     0x13ec per-frame tick) were not delivered and `update` never ran [C].
     `register` now registers it; playable (user-observed).
+20. **Crash during/after the credits (suspected).** Session log ends with
+    `Unhandled page fault on read access to 3F8001B4 at address 66258F55`
+    in `wdengine.dll` (RVA `0x58F55`), function `MaterialRes::FillDriverLayer`
+    (`66258dc2`, name from analysis [P]). The fault address equals
+    `0x3F800000 + 0x1b4`, matching the virtual call `(**(obj+0x1b4))()` on
+    the object stored at `material+0xcc` (used for "Projection" materials).
+    So that object's first dword was `1.0f`: a stale/dangling pointer [P].
+    Not known: whether this is the credits (`0x412070`), whether it also
+    occurs on Windows (heap reuse differs), or a Wine-only effect. Wine
+    then launched `winedbg`, which hung the process. [U]
 16. **Why `dlopen("libMoltenVK.dylib")` fails inside Wine** while it works in
     a plain x86_64 process; blocks wined3d's Vulkan renderer. [U]
 17. **Role of CLSID `{a62fa99e-922e-4eca-a1d9-b54ef294a3cc}`** created at
