@@ -50,3 +50,25 @@ Ordered roughly by value. Tags: **[U]** unknown, **[P]** probable.
     via `CMR_SHADER_DIR`). A relocatable build should embed them.
 14. **Dependency pinning:** bgfx.cmake pulls its own bx/bimg/bgfx revisions;
     record the resolved commits if a reproducible build is needed.
+
+## Compatibility
+15. **Why the game window is black on macOS.** User-observed black, also
+    with Mac driver `OpenGLSurfaceMode=transparent` and
+    `ForceOpenGLBackingStore=y`. `experiments/compat_probe/ddraw_probe.c`
+    (windowed Blt, D3D7 target, exclusive-fullscreen flip chain like the
+    game's `0x411` path) all display correctly, so presentation works [C].
+    The game draws a mesh and a quad per frame and then does nothing new
+    after the 49 scenes; `Maze.wtgc` is never opened. Suspects: fade
+    overlay stuck at black, a wait on the WebDriver control, missing
+    `prodinfo.dat`. Needs Phase 3 RE of the frame loop. [U]
+16. **Why `dlopen("libMoltenVK.dylib")` fails inside Wine** while it works in
+    a plain x86_64 process; blocks wined3d's Vulkan renderer. [U]
+17. **Role of CLSID `{a62fa99e-922e-4eca-a1d9-b54ef294a3cc}`** created at
+    `WM_CREATE` in `CWT_WindowProc` (`6701d193`, via `6701c4a3`). Failure is
+    skipped (`CoCreateInstance` result checked), so [P] optional. [U]
+18. **`scripts/prodinfo.dat`** is opened by `Maze.exe` (thread 00c8) and does
+    not exist in the install; effect of its absence unknown. [U]
+19. **Windows x86-64 launch** is untested: only `tools/launch/windows.py`
+    (`.reg` text and a direct launch) exists. [U]
+20. **Is `settings` (0 bytes in the shipped install) a blocker?** The reader
+    at `0x404a90` is tolerant of it so far; not proven. [U]

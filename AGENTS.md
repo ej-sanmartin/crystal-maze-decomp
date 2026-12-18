@@ -17,6 +17,9 @@ Static reverse engineering and research on *Crystal Maze* (2003, WildTangent,
   (bounds-checked reader). CLI: `python3 tools/binary_inspection/bininspect.py`.
 - `tools/analysis/` - `inventory.py`, `survey_resources.py`, `query.py`,
   `ghidra.sh`, `import_runtime.sh`, `ghidra_scripts/*.java`.
+- `tools/launch/` - validate, stage and launch a user-supplied install
+  (macOS: Rosetta 2 + CrossOver-derived Wine; Windows: .reg helper).
+  See `docs/COMPATIBILITY.md` and `PROGRESS.md`.
 - `tests/` - Python unit tests with synthetic in-memory fixtures
   (`tests/fixtures/synthetic.py`). Never put real game bytes in fixtures.
 - `experiments/` - original C++20 code (CMake + Ninja): `core/` library and
@@ -29,8 +32,12 @@ Static reverse engineering and research on *Crystal Maze* (2003, WildTangent,
 
 - Never remove, alter or bypass DRM/protection. Document it only.
 - Never commit original binaries, assets, or bulk decompiler output.
-- Never execute unknown binaries or installers from the archive. Unpacking
-  UPX (compression) is allowed, on a copy, via `upx -d`.
+- Never execute installers/uninstallers (`WTWebDriverInstall.exe`,
+  `unins000.exe`, `Uninstall.exe`) or other unknown binaries from the
+  archive. Exception (user-requested): the unmodified `Maze.exe` may be
+  launched from the staged copy under `local/run/game` through the
+  compatibility layer (`tools/launch`). Unpacking UPX (compression) is
+  allowed, on a copy, via `upx -d`.
 - Do not decode or extract proprietary `WLD3.*` payloads.
 - No destructive repository operations.
 - Never overwrite `.env` without asking.
@@ -53,6 +60,7 @@ tools/analysis/ghidra.sh import <exe>            # import + analyze + export
 tools/analysis/ghidra.sh export <program>        # re-export TSVs
 tools/analysis/ghidra.sh script <program> <Script.java> [args]
 python3 tools/analysis/query.py <program> summary|func|callers|callees|tree|strings|imp|stringsin
+python3 tools/launch/cmr_launch.py validate|setup-runtime|stage|register|launch|diagnose|regfile
 (cd experiments && cmake --preset macos-arm64 && cmake --build --preset macos-arm64 \
   && ctest --preset macos-arm64)
 ```
@@ -74,3 +82,12 @@ python3 tools/analysis/query.py <program> summary|func|callers|callees|tree|stri
   `reset(flags, &SwapChain)`), GLM `1.0.3`, ImGui `v1.91.9b`; SDL3 comes from
   Homebrew via `find_package(SDL3 CONFIG)` and
   `-DCMAKE_PREFIX_PATH=/opt/homebrew`. Configure needs network access.
+- Compatibility runtime (macOS, all under `local/`): Rosetta 2 plus the
+  Sikarugir CX 24.0.7 engine; vanilla Wine 11 faults in `wow64cpu` under
+  Rosetta. The `wine` loader gets an absolute rpath (Wine re-executes from
+  a temp copy where `@loader_path` breaks). Wine must run outside the agent
+  sandbox. Use `wineserver -k` (never `pkill`) to flush the registry, avoid
+  `+relay` in `WINEDEBUG`, and keep waits long: tool calls can take minutes,
+  so use generous `timeout` values.
+- Never capture full-display or region screenshots (they capture unrelated
+  windows); use window-scoped capture only.
