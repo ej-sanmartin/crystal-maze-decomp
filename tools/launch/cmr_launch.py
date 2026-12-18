@@ -5,7 +5,8 @@ Examples:
   cmr_launch.py validate /path/to/Crystal\\ Maze
   cmr_launch.py setup-runtime            # macOS only, downloads Wine
   cmr_launch.py stage /path/to/Crystal\\ Maze
-  cmr_launch.py register                 # macOS: COM class into the prefix
+  cmr_launch.py register                 # macOS: COM class + typelib
+  cmr_launch.py build-helpers            # builds local/tools/regtlb.exe
   cmr_launch.py launch --seconds 60
   cmr_launch.py diagnose local/run/logs/launch.log
   cmr_launch.py regfile "C:\\Games\\Crystal Maze" > webdriver.reg  # Windows
@@ -59,6 +60,13 @@ def cmd_register(_args) -> int:
   return 0
 
 
+def cmd_build_helpers(_args) -> int:
+  """Builds regtlb.exe (also needed on Windows to register the typelib)."""
+  import helpers
+  print("regtlb:", helpers.build_regtlb(LOCAL))
+  return 0
+
+
 def cmd_launch(args) -> int:
   """Launches and prints diagnostics from the resulting log."""
   if sys.platform == "win32":
@@ -105,6 +113,8 @@ def build_parser() -> argparse.ArgumentParser:
   p.set_defaults(func=cmd_setup_runtime)
   p = sub.add_parser("register")
   p.set_defaults(func=cmd_register)
+  p = sub.add_parser("build-helpers")
+  p.set_defaults(func=cmd_build_helpers)
   p = sub.add_parser("launch")
   p.add_argument("--install", default=None,
                  help="Windows only: install directory")

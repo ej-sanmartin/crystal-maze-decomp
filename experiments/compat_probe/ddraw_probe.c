@@ -1,6 +1,6 @@
 // Original DirectDraw 7 / Direct3D 7 probe for compatibility diagnosis.
 //
-// Usage: ddraw_probe.exe [seconds] [d3d] [fullscreen]   (default 20 s)
+// Usage: ddraw_probe.exe [seconds] [d3d] [child] [thread] [fullscreen]   (default 20 s)
 //
 // Every frame the render target is cleared to a colour that cycles red,
 // green, blue once per second. If a layer presents correctly the window
@@ -9,6 +9,11 @@
 //               surface filled and Blt to the primary.
 //   d3d         the offscreen surface is a Direct3D 7 render target; the
 //               device clears it and draws one white triangle.
+//   child       windowed, but all DirectDraw use targets a child window of
+//               the top-level window, as the game's render window is.
+//   thread      windowed; the window and message pump stay on the main
+//               thread, rendering runs on a second thread (the game does
+//               this, with DDSCL_MULTITHREADED).
 //   fullscreen  the sequence the game uses: DDSCL_EXCLUSIVE|FULLSCREEN,
 //               SetDisplayMode 800x600x32, complex flip-chain primary with
 //               two back buffers (+3DDEVICE), D3D device on the back buffer,
@@ -120,6 +125,12 @@ static HWND MakeWindow(HINSTANCE inst, int full) {
                        NULL);
 }
 
+// Creates a child window filling the client area of `parent`.
+static HWND MakeChild(HINSTANCE inst, HWND parent) {
+  return CreateWindowA("ddraw_probe", "child", WS_CHILD | WS_VISIBLE, 0, 0,
+                       kWidth, kHeight, parent, NULL, inst, NULL);
+}
+
 // Fullscreen flip-chain loop. Returns a non-zero exit code on failure.
 static int RunFullscreen(IDirectDraw7* dd, HWND hwnd, int use_d3d,
                          DWORD end) {
@@ -155,20 +166,51 @@ static int RunFullscreen(IDirectDraw7* dd, HWND hwnd, int use_d3d,
   return 0;
 }
 
-// Windowed Blt loop. Returns a non-zero exit code on failure.
-static int RunWindowed(IDirectDraw7* dd, HWND hwnd, int use_d3d, DWORD end) {
-  if (FAILED(IDirectDraw7_SetCooperativeLevel(dd, hwnd, DDSCL_NORMAL)))
-    return 3;
+// State shared with the windowed render loop.
+typedef struct {
+  HWND hwnd;
+  IDirectDrawSurface7* primary;
+  IDirectDrawSurface7* back;
+  IDirect3DDevice7* dev;
+  DWORD end;
+  int pump;  // Non-zero: this loop also pumps window messages.
+} Windowed;
+
+// Windowed render loop; runs on the main or a worker thread.
+static DWORD WINAPI WindowedLoop(LPVOID arg) {
+  Windowed* w = (Windowed*)arg;
+  while ((!w->pump || Pump()) && GetTickCount() < w->end) {
+    DWORD color = kColors[(GetTickCount() / 1000) % 3];
+    if (w->dev)
+      DrawD3d(w->dev, color);
+    else
+      FillSurface(w->back, color);
+    POINT p = {0, 0};
+    ClientToScreen(w->hwnd, &p);
+    RECT dst = {p.x, p.y, p.x + kWidth, p.y + kHeight};
+    IDirectDrawSurface7_Blt(w->primary, &dst, w->back, NULL, DDBLT_WAIT,
+                            NULL);
+    Sleep(16);
+  }
+  return 0;
+}
+
+// Windowed Blt setup and loop. Returns a non-zero exit code on failure.
+static int RunWindowed(IDirectDraw7* dd, HWND hwnd, int use_d3d, int threaded,
+                       DWORD end) {
+  DWORD level = DDSCL_NORMAL | (threaded ? DDSCL_MULTITHREADED : 0);
+  if (FAILED(IDirectDraw7_SetCooperativeLevel(dd, hwnd, level))) return 3;
   DDSURFACEDESC2 desc = {0};
   desc.dwSize = sizeof(desc);
   desc.dwFlags = DDSD_CAPS;
   desc.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE;
-  IDirectDrawSurface7* primary = MakeSurface(dd, &desc);
-  if (!primary) return 4;
+  Windowed w = {hwnd, NULL, NULL, NULL, end, !threaded};
+  w.primary = MakeSurface(dd, &desc);
+  if (!w.primary) return 4;
   IDirectDrawClipper* clipper = NULL;
   IDirectDraw7_CreateClipper(dd, 0, &clipper, NULL);
   IDirectDrawClipper_SetHWnd(clipper, 0, hwnd);
-  IDirectDrawSurface7_SetClipper(primary, clipper);
+  IDirectDrawSurface7_SetClipper(w.primary, clipper);
 
   ZeroMemory(&desc, sizeof(desc));
   desc.dwSize = sizeof(desc);
@@ -177,22 +219,14 @@ static int RunWindowed(IDirectDraw7* dd, HWND hwnd, int use_d3d, DWORD end) {
       DDSCAPS_OFFSCREENPLAIN | (use_d3d ? DDSCAPS_3DDEVICE : 0);
   desc.dwWidth = kWidth;
   desc.dwHeight = kHeight;
-  IDirectDrawSurface7* back = MakeSurface(dd, &desc);
-  if (!back) return 5;
-  IDirect3DDevice7* dev = use_d3d ? MakeDevice(dd, back) : NULL;
-  if (use_d3d && !dev) return 7;
-  while (Pump() && GetTickCount() < end) {
-    DWORD color = kColors[(GetTickCount() / 1000) % 3];
-    if (dev)
-      DrawD3d(dev, color);
-    else
-      FillSurface(back, color);
-    POINT p = {0, 0};
-    ClientToScreen(hwnd, &p);
-    RECT dst = {p.x, p.y, p.x + kWidth, p.y + kHeight};
-    IDirectDrawSurface7_Blt(primary, &dst, back, NULL, DDBLT_WAIT, NULL);
-    Sleep(16);
-  }
+  w.back = MakeSurface(dd, &desc);
+  if (!w.back) return 5;
+  w.dev = use_d3d ? MakeDevice(dd, w.back) : NULL;
+  if (use_d3d && !w.dev) return 7;
+  if (!threaded) return (int)WindowedLoop(&w);
+  HANDLE t = CreateThread(NULL, 0, WindowedLoop, &w, 0, NULL);
+  while (Pump() && GetTickCount() < end) Sleep(5);
+  WaitForSingleObject(t, 2000);
   return 0;
 }
 
@@ -204,10 +238,12 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
   int use_d3d = cmd && strstr(cmd, "d3d") != NULL;
   int full = cmd && strstr(cmd, "fullscreen") != NULL;
   HWND hwnd = MakeWindow(inst, full);
+  if (cmd && strstr(cmd, "child")) hwnd = MakeChild(inst, hwnd);
   IDirectDraw7* dd = NULL;
   if (FAILED(DirectDrawCreateEx(NULL, (void**)&dd, &IID_IDirectDraw7, NULL)))
     return 2;
   DWORD end = GetTickCount() + seconds * 1000;
+  int threaded = cmd && strstr(cmd, "thread") != NULL;
   return full ? RunFullscreen(dd, hwnd, use_d3d, end)
-              : RunWindowed(dd, hwnd, use_d3d, end);
+              : RunWindowed(dd, hwnd, use_d3d, threaded, end);
 }

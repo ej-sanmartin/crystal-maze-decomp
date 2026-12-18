@@ -13,6 +13,7 @@ import tarfile
 import urllib.request
 from typing import Dict, List, Optional
 
+import helpers
 import manifest
 
 # Pinned compatibility runtime (Sikarugir, CrossOver 24.0.7 / wine-9.0).
@@ -174,14 +175,25 @@ def setup_runtime(local: str) -> str:
 
 
 def register_webdriver(local: str) -> None:
-  """Registers the WebDriver COM class in the prefix (32-bit view)."""
+  """Registers the WebDriver COM class and its type library (32-bit view).
+
+  The type library is required: the control raises its events through
+  interfaces it describes, and without it the game never receives its
+  per-frame tick (black window). Builds regtlb.exe on first use.
+  """
   p = paths(local)
   env = wine_env(local)
   os.makedirs(os.path.dirname(p["prefix"]), exist_ok=True)  # Wine won't.
-  for cmd in registry_commands(p["runtime"], p["stage"]):
+  dll = to_wine_path(os.path.join(p["stage"],
+                                  *manifest.WEBDRIVER_DLL.split("/")))
+  commands = registry_commands(p["runtime"], p["stage"])
+  commands.append(helpers.regtlb_command(wine_bin(p["runtime"]),
+                                         helpers.build_regtlb(local), dll))
+  for cmd in commands:
     result = subprocess.run(cmd, env=env, capture_output=True, text=True)
     if result.returncode != 0:
-      raise RuntimeError(f"wine reg failed: {result.stderr[-400:]}")
+      raise RuntimeError(f"wine command failed: {' '.join(cmd[:3])}: "
+                         f"{result.stderr[-400:]}")
   # Flushes the registry to disk; a hard kill would lose the writes.
   subprocess.run([wine_bin(p["runtime"], "wineserver"), "-k"], env=env,
                  check=False)

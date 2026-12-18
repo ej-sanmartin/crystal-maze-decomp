@@ -113,7 +113,7 @@ Outcomes in order. Detail and evidence: `PROGRESS.md`, `docs/COMPATIBILITY.md`.
   `DllRegisterServer` (`67046d5b`) is `xor eax,eax; ret`. The COM class is
   therefore registered by `reg add ... /reg:32` (see `tools/launch`).
   `pkill wineserver` lost registry writes; use `wineserver -k`.
-- **Black output, investigated, not solved.** `+ddraw`: ~1760 Flip and
+- **Black output (SOLVED, see "Root cause" below).** `+ddraw`: ~1760 Flip and
   ~3530 DrawIndexedPrimitive in 40 s, windowed `DDSCL_NORMAL|MULTITHREADED`
   presenting a back surface by `Blt` through a clipper. `+file`: level list,
   fonts, particles and all 49 scenes load, then no more file access.
@@ -151,3 +151,19 @@ Outcomes in order. Detail and evidence: `PROGRESS.md`, `docs/COMPATIBILITY.md`.
   deleted; one sandbox-blocked `osascript` call. See AGENTS.md notes.
 - DXVK and D3DMetal in the Sikarugir template cover D3D 9-12 only; this
   game uses DirectDraw 7 / Direct3D 7 (and 5), which only wined3d serves.
+- **Root cause of the black window: unregistered type library.** `+reg`
+  showed `Typelib\{00000000-...}` opened ~3280 times, i.e. COM looked up the
+  event interface without an IID mapping. The control's events (DISPIDs
+  `0x13ec` tick, `0x13ee`, `0x13ef`) use the MSFT type library embedded in
+  `webdriver.dll` (file offset `0x78a60`, `_IWTEvents`). `reg add` of only
+  the CLSID (the earlier approach) never delivered them. Fix:
+  `LoadTypeLibEx` + `RegisterTypeLib` (`tools/launch/regtlb/regtlb.c`).
+  Verified on a fresh prefix with default Mac driver settings; the
+  `OpenGLSurfaceMode`/`RetinaMode` values are not needed.
+- **Failed/confounded approaches for the black window:** Mac driver values
+  (tested while the content was black, so inconclusive), front-buffer /
+  `SwapBuffers` theory, surface order and backing store, child window,
+  threading, flip-chain mode (all disproved by `ddraw_probe`).
+- **Debugger attempts:** `winedbg` crashes with a page fault in this wow64
+  build (also with `--file`); `lldb` attach needs macOS Developer Mode,
+  which was left disabled. Static RE plus `+reg` found the cause instead.

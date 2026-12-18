@@ -157,7 +157,7 @@ exe (`0x4097c0` music selection by theme; `0x40c030`, `0x4251c0` effects) [P].
 
 ## 6. Update and render cycle
 
-Evidence is indirect; no frame function was identified. [P/U]
+The game-side per-frame entry is identified (below); what delivers it is not.
 
 * `Maze.exe` has a plain `GetMessage`/`DispatchMessage` loop (`0x402370`),
   not a polling `PeekMessage` game loop, and its only timing calls
@@ -169,9 +169,38 @@ Evidence is indirect; no frame function was identified. [P/U]
   (`_beginthread` at `0x66253117`), and `webdriver.dll` `SetTimer`
   (`0x670185a0`) and `PeekMessageA` (`0x67017844`) [C].
 * Therefore the update/render cycle is most probably **driven by the
-  WebDriver/engine through COM callbacks into game objects**, with the game
-  reacting to ticks and input events [P]. The callback registration and the
-  per-frame entry point in `Maze.exe` remain **unidentified (U)**.
+  WebDriver/engine through COM callbacks into game objects** [P]. The
+  engine-to-game delivery path remains **unidentified (U)**.
+* **Game object (`FUN_0040e3f0`, ctor; created in `0x401020`).** A node of an
+  intrusive doubly linked list (`prev +4`, `next +8`, head
+  `_DAT_004724ec`, append `0x41ab80`) [C]. Fields: `+0x10` countdown timer
+  in ms, `+0x14` state, `+0x20..+0x4c` current screen objects, `+0x54` pause
+  object (`0x40af90`), `+0x58` = 700, `+0x60` flag [C]. Base ctor
+  `0x41a820` (vtable `0x45b6d0`), game vtable `0x45b518`: slot 1 `0x41aaf0`
+  Reset (`state=-1`, `timer=0`), slot 2 `0x40e580` event(id), slot 3
+  `0x40e820` key(code, down), slot 5 `0x40ec20` **update(dt_ms)** [C by code;
+  slot roles P]. Slots 2/3/5 were not auto-created by Ghidra;
+  `ExportDecompile.java` now creates them in memory.
+* **update(dt)** first runs the pause object (`0x40b660`) and a countdown
+  `0x41aab0(this, dt)` (subtract, true when `<= 0`) [C]. If true it switches
+  on the state [C]. Transitions (screen ctor in parentheses, role [P]):
+  `0` init (engine call at `[DAT_004724f8]+0xe4`, `srand(time)`) -> `0x65`
+  intro (`0x40d0c0`, 4000 ms) -> `0x66` logo/loading (`0x40fe50`) -> `0x67`
+  -> title (`0x41acb0`) in state `100`. From `100`, events 6/7/8/9/10 go to
+  `0x72` best scores (`0x416940`), `0x75` options (`0x419740`), `0x77` help
+  (`0x4151e0`), `0x79`, `0x7b` (-> `0x7c`, `0x410b70`). Event 3 -> `0x71`,
+  5 -> `0x66`, 2 -> `0x6a` -> `0x6b` level select (`0x40f700`), `0x6e/0x6f`
+  start level (`0x412da0`) -> `0x70` in level, `0x74` name entry
+  (`0x4171c0`), `0x7e` ending (`0x412070`). Keys: Esc `0x1b`, `F` `0x46`,
+  `H` `0x48` (help, only in state `0x70`) and others [P].
+* **Frame delivery path** [C by code, roles P]: control event pump
+  `webdriver.dll 6701391d` -> ATL sink `0x401a60` (DISPID `0x13ec`) ->
+  `0x4015e0` -> tick `0x4046f0` -> manager `0x41ac50` -> slot 5 `0x40ec20`.
+  The events are described by the type library embedded in `webdriver.dll`
+  (`_IWTEvents`); if it is not registered (Wine), COM cannot marshal them,
+  `update` never runs and only the engine's own mesh plus quad is drawn
+  (black window). After registering it, `media/intro`, `media/ui` and
+  `media/audio` load and the game plays [C, user-observed].
 * Game "screens" are separate large functions keyed by UI text: pause
   `0x40af90`, level complete `0x40d8a0`, level select `0x40f700`, intro
   `0x40d0c0`, ending/credits `0x412070`, tutorial/help `0x4151e0`, best scores

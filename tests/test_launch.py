@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools", "launch"))
@@ -13,6 +14,7 @@ sys.path.insert(0, os.path.join(ROOT, "tests", "fixtures"))
 
 import cmr_launch  # noqa: E402
 import diagnose  # noqa: E402
+import helpers  # noqa: E402
 import macos  # noqa: E402
 import manifest  # noqa: E402
 import synthetic  # noqa: E402
@@ -149,12 +151,17 @@ class MacosTest(unittest.TestCase):
         with open(path, "w") as handle:
           handle.write(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n")
         os.chmod(path, 0o755)
-      macos.register_webdriver(local)
+      with mock.patch.object(helpers, "build_regtlb",
+                             return_value="/x/regtlb.exe"):
+        macos.register_webdriver(local)
       self.assertTrue(os.path.isdir(os.path.join(local, "wine")))
       lines = open(calls).read().splitlines()
-      self.assertEqual(len(lines), 3)  # two reg adds, one wineserver -k
+      # two reg adds, the type library registration, wineserver -k
+      self.assertEqual(len(lines), 4)
       self.assertTrue(lines[0].startswith("reg add"))
-      self.assertEqual(lines[2], "-k")
+      self.assertTrue(lines[2].startswith("/x/regtlb.exe Z:"))
+      self.assertTrue(lines[2].endswith("webdriver.dll"))
+      self.assertEqual(lines[3], "-k")
 
   def test_register_failure_reports_stderr(self):
     with tempfile.TemporaryDirectory() as base:
@@ -166,8 +173,10 @@ class MacosTest(unittest.TestCase):
       with open(path, "w") as handle:
         handle.write("#!/bin/sh\necho boom >&2\nexit 1\n")
       os.chmod(path, 0o755)
-      with self.assertRaisesRegex(RuntimeError, "boom"):
-        macos.register_webdriver(local)
+      with mock.patch.object(helpers, "build_regtlb",
+                             return_value="/x/regtlb.exe"):
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+          macos.register_webdriver(local)
 
   def test_stage_refuses_source_equal_to_stage(self):
     with tempfile.TemporaryDirectory() as base:
@@ -175,6 +184,42 @@ class MacosTest(unittest.TestCase):
       os.makedirs(macos.paths(local)["stage"])
       with self.assertRaises(ValueError):
         macos.stage_install(macos.paths(local)["stage"], local, True)
+
+
+class HelpersTest(unittest.TestCase):
+
+  def test_compile_command_targets_32bit_windows(self):
+    cmd = helpers.compile_command("py", "a.c", "a.exe")
+    self.assertIn("x86-windows-gnu", cmd)
+    self.assertEqual(cmd[-3:], ["-lole32", "-loleaut32", "-luuid"])
+
+  def test_regtlb_command(self):
+    self.assertEqual(helpers.regtlb_command("wine", "r.exe", "Z:\\w.dll"),
+                     ["wine", "r.exe", "Z:\\w.dll"])
+
+  def test_build_runs_venv_pip_and_compile_then_skips_when_fresh(self):
+    steps = []
+
+    def fake_run(cmd, **_kwargs):
+      steps.append(cmd)
+      if cmd[-1].endswith("-luuid"):  # compile step creates the output
+        out = cmd[cmd.index("-o") + 1]
+        open(out, "w").close()
+      return mock.Mock(returncode=0, stderr="")
+
+    with tempfile.TemporaryDirectory() as local:
+      exe = helpers.build_regtlb(local, run=fake_run)
+      self.assertEqual(len(steps), 3)  # venv, pip install, compile
+      self.assertIn(helpers.ZIG_PACKAGE, steps[1])
+      os.utime(exe, (4102444800, 4102444800))  # newer than the source
+      helpers.build_regtlb(local, run=fake_run)
+      self.assertEqual(len(steps), 3)
+
+  def test_build_failure_reports_stderr(self):
+    fail = mock.Mock(returncode=1, stderr="no network")
+    with tempfile.TemporaryDirectory() as local:
+      with self.assertRaisesRegex(RuntimeError, "no network"):
+        helpers.build_regtlb(local, run=lambda *a, **k: fail)
 
 
 class WindowsAndCliTest(unittest.TestCase):

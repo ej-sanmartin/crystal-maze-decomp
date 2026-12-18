@@ -1,8 +1,10 @@
 # Progress
 
 Tags: **[C]** confirmed by observation, **[P]** probable, **[U]** unknown.
-The game is **not claimed playable** on any platform: no title or menu
-screen has been observed. Details: `docs/COMPATIBILITY.md`.
+**macOS Apple Silicon: playable under Wine** [C]. The user played the
+first level and then the full game on a fresh prefix with default driver
+settings. Windows is untested. The end goal is a native build per platform
+(`experiments/`); Wine is only a bridge. Details: `docs/COMPATIBILITY.md`.
 
 ## Verified milestones (macOS Apple Silicon M3, macOS 27.2)
 
@@ -17,32 +19,29 @@ screen has been observed. Details: `docs/COMPATIBILITY.md`.
 | 7 | Per-frame render loop: ~44 Flip/s, draw calls, textures | [C] `+ddraw` |
 | 8 | Reproducible launcher: validate, stage (APFS clone), register, launch, diagnose; fresh-prefix run passes | [C] `tools/launch`, 41 tests |
 | 9 | Probe `ddraw_probe` (own code) shows colour+D3D7 triangle: windowed Blt, and exclusive-fullscreen flip chain | [C] user-observed |
-| 10 | Game window shows content | **[C] black** (user-observed, default and with `OpenGLSurfaceMode=transparent` + `ForceOpenGLBackingStore=y`) |
-| 11 | Visible title/menu on screen | **[U] not observed** |
+| 10 | Root cause of the black window found: WebDriver type library was not registered, so control events (per-frame tick) never reached the game | [C] `+reg`, fix verified |
+| 11 | `register` also registers the type library (own `regtlb.c`, built with pinned zig) | [C] `tools/launch`, 45 tests |
+| 12 | Title/menu, first level and full game, keyboard input, on a fresh prefix with default Mac driver settings | **[C] user-observed** |
 
 ## Blockers
 
-1. **Game window is black, cause unknown.** The platform presents
-   equivalent DirectDraw 7 / Direct3D 7 output correctly (milestone 9), and
-   the game draws every frame (a textured mesh plus an untextured quad, then
-   `Blt` to the primary). So the fault is game-side state or content, not
-   the Wine/macOS presentation path [P]. Candidates: a stuck fade overlay,
-   a wait on the WebDriver control (`Maze.wtgc` is never opened), missing
-   `scripts/prodinfo.dat`. See `docs/OPEN_QUESTIONS.md` 15.
+1. COM class `{FA13A9FA-...}` and its type library must be registered
+   externally (`DllRegisterServer` is a no-op, `67046d5b`); done by
+   `register` (class keys plus `regtlb.exe`).
 2. wined3d Vulkan/MoltenVK: `dlopen("libMoltenVK.dylib")` fails inside Wine
-   (works outside). Dead end for now.
-3. COM class `{FA13A9FA-...}` must be registered externally
-   (`DllRegisterServer` is a no-op, `67046d5b`); done by `register`.
-4. Windows x86-64 path untested. DRM client path untested, out of scope.
+   (works outside). Not needed: OpenGL path works.
+3. Windows x86-64 path untested (needs `build-helpers`, `regtlb.exe`,
+   `regfile`). DRM client path untested, out of scope.
+4. Audio and shutdown behaviour not yet confirmed by the user.
 
 ## Next actions
 
-1. Find what the game waits for after the 49 scenes: Phase 3 RE of the
-   frame-loop state machine around the render (`d3d_device7_Clear` caller)
-   and of the WebDriver start-up that should open `Maze.wtgc`.
-2. Phase 3: `+reg` reads, `prodinfo.dat`/`settings` behaviour, shutdown
-   path, WLD3 encoding nature (headers only).
-3. Test on real Windows; Phase 4 QoL options kept separate and opt-in.
+1. Windows: run the same register steps on real Windows and confirm.
+2. Phase 3 for the native build: use the documented state machine and
+   events (`docs/ARCHITECTURE.md` 6) to feed `experiments/core` and the
+   viewer; file-format headers only, never decode WLD3 payloads.
+3. Open: `+reg` reads, `prodinfo.dat`/`settings`, shutdown path.
+4. Phase 4 QoL options stay separate and opt-in (none added yet).
 
 ## Runtime pins (downloaded into gitignored `local/tools`)
 

@@ -60,7 +60,7 @@ tools/analysis/ghidra.sh import <exe>            # import + analyze + export
 tools/analysis/ghidra.sh export <program>        # re-export TSVs
 tools/analysis/ghidra.sh script <program> <Script.java> [args]
 python3 tools/analysis/query.py <program> summary|func|callers|callees|tree|strings|imp|stringsin
-python3 tools/launch/cmr_launch.py validate|setup-runtime|stage|register|launch|diagnose|regfile
+python3 tools/launch/cmr_launch.py validate|setup-runtime|stage|register|build-helpers|launch|diagnose|regfile
 (cd experiments && cmake --preset macos-arm64 && cmake --build --preset macos-arm64 \
   && ctest --preset macos-arm64)
 ```
@@ -89,5 +89,8 @@ python3 tools/launch/cmr_launch.py validate|setup-runtime|stage|register|launch|
   sandbox. Use `wineserver -k` (never `pkill`) to flush the registry, avoid
   `+relay` in `WINEDEBUG`, and keep waits long: tool calls can take minutes,
   so use generous `timeout` values.
+- `register` also registers the WebDriver type library (needed for game
+ events; without it the window stays black) via `local/tools/regtlb.exe`,
+ built from `tools/launch/regtlb/regtlb.c` with `ziglang` in `local/venv`.
 - Never capture full-display or region screenshots (they capture unrelated
   windows); use window-scoped capture only.

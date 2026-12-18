@@ -1,4 +1,5 @@
-// Decompiles selected functions to text files (local use only).
+// Decompiles selected functions to text files (local use only). Creates
+// a function at an address that has none (in memory only).
 // Usage: -postScript ExportDecompile.java <output-dir> <addr> [<addr>...]
 // Output: <output-dir>/<program-name>/decomp/<addr>.c
 // Pseudocode is an imperfect reconstruction; never commit the output.
@@ -22,6 +23,12 @@ public class ExportDecompile extends GhidraScript {
     di.openProgram(currentProgram);
     for (int i = 1; i < args.length; i++) {
       Function f = getFunctionContaining(toAddr(args[i]));
+      if (f == null) {
+        // Vtable-only methods are often missed by auto-analysis. The
+        // headless project is read-only, so this change is not persisted.
+        disassemble(toAddr(args[i]));
+        f = createFunction(toAddr(args[i]), null);
+      }
       if (f == null) {
         println("no function at " + args[i]);
         continue;

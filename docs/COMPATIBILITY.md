@@ -16,7 +16,8 @@ observation, **[P]** probable, **[U]** unknown. Status of the game itself:
 | With that CLSID registered the engine loads and initializes | C | `+file`: level list, fonts, particles, 49 scenes read |
 | The engine renders every frame via ddraw/d3d7 | C | `+ddraw`: ~44 Flip/s, draw calls, textures |
 | Presentation mode: windowed, flip chain, `Blt` through a clipper | C | `+ddraw` (`SetCooperativeLevel` 0x408) |
-| The screen content is correct / visible | **U** | only black or alpha-0 window captures |
+| Title, menu, first level and full game are visible and playable on macOS | **C** | user-observed, fresh prefix, default driver settings |
+| The WebDriver type library must be registered, or events (per-frame tick) are never delivered | **C** | `+reg`: `Typelib\{0000...}` opened ~3280 times before; media/ui, media/audio loaded after |
 | `{a62fa99e-...}` is an optional helper | P | `6701d193` ignores failure |
 | `scripts/prodinfo.dat` is optional | P | opened and not found; game proceeds |
 | DRM client path works | U | `wtap.dll` is never opened in a 40 s run; out of scope |
@@ -72,7 +73,7 @@ vs. access protection is **not assumed**), `Maze.wtgc`, `wdcaps.ded`,
   in `tools/launch/macos.py`), a Wine prefix, ad hoc re-signing and an
   rpath added to the local `wine` loader.
 - **Original (user-supplied, never modified):** everything under the install.
-- **Unresolved:** visible output on macOS; Windows verification; DRM client
+- **Unresolved:** Windows verification; audio/shutdown confirmation; DRM client
   behaviour; WebDriver helper CLSID; `prodinfo.dat`.
 
 ## 7. Run it
@@ -86,21 +87,30 @@ softwareupdate --install-rosetta --agree-to-license   # once
 python3 tools/launch/cmr_launch.py validate "/path/to/Crystal Maze"
 python3 tools/launch/cmr_launch.py setup-runtime      # downloads ~275 MB
 python3 tools/launch/cmr_launch.py stage "/path/to/Crystal Maze"
-python3 tools/launch/cmr_launch.py register           # COM class in prefix
+python3 tools/launch/cmr_launch.py register           # COM class + typelib
 python3 tools/launch/cmr_launch.py launch             # --seconds N to limit
 python3 tools/launch/cmr_launch.py diagnose local/run/logs/launch.log
 ```
 
 Wine does not start inside restricted sandboxes. `stage` makes an APFS
 copy-on-write clone in `local/run/game`; the original is untouched.
-Tested end to end on a fresh prefix (register 21 s, launch ran 40 s).
+`register` builds `local/tools/regtlb.exe` from `tools/launch/regtlb/regtlb.c`
+(own code, pinned `ziglang`, needs network once; `build-helpers` does only
+this) and runs it on the staged `webdriver.dll`. It calls `LoadTypeLibEx` +
+`RegisterTypeLib`, i.e. writes registry keys only; the DLL is not modified.
+Without it the window is black because the control's events are never
+marshalled. Tested end to end on a fresh prefix: register ~25 s, then the
+user played the first level and the full game with default driver settings.
 
 ### Windows x86-64 (untested)
 
 ```powershell
 python tools\launch\cmr_launch.py validate "C:\Games\Crystal Maze"
 python tools\launch\cmr_launch.py regfile "C:\Games\Crystal Maze" > wd.reg
-# review wd.reg, then import it (per-user, WOW6432Node), then:
+# review wd.reg, then import it (per-user, WOW6432Node), then register the
+# type library (needs a 32-bit regtlb.exe built from tools\launch\regtlb):
+local\tools\regtlb.exe "C:\Games\Crystal Maze\WebDriver\webdriver.dll"
+# then:
 python tools\launch\cmr_launch.py launch --install "C:\Games\Crystal Maze"
 ```
 
@@ -120,10 +130,12 @@ local/venv/bin/python -m ziglang cc -target x86-windows-gnu \
 
 Run it with the same Wine environment as the game. On the M3 test machine
 all three modes displayed correctly (user-observed), so the Wine/macOS
-presentation path works and the black game window is game-side [P].
+presentation path works [C]. The black game window turned out to be an
+unregistered type library, not presentation (see 1).
 
 ## 8. Blockers
 
-1. Game window is black on macOS although presentation is proven by the
-   probe (OPEN_QUESTIONS 15, 16).
-2. Windows path unverified (19). 3. Optional helpers (17, 18).
+1. None on macOS. History: black window was caused by the unregistered
+   WebDriver type library (fixed in `register`, ANALYSIS_LOG).
+2. Windows path unverified (OPEN_QUESTIONS 19); the Windows helper build
+   (`build-helpers` venv paths) is untested. 3. Optional helpers (17, 18).
