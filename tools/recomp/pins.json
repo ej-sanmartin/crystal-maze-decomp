@@ -1,0 +1,47 @@
+{
+  "comment": "Revisions investigated for docs/RECOMP_EVALUATION.md. Third-party code lives under local/ (gitignored).",
+  "frameworks": {
+    "x86recomp": {
+      "url": "https://github.com/Awis13/x86recomp",
+      "rev": "1c90fe3a5dad37d0cca551fc9c8ab66a106ede1e",
+      "license": "MIT",
+      "role": "primary: built, tested, used"
+    },
+    "recomp-toolkit": {
+      "url": "https://github.com/wraitii/recomp-toolkit",
+      "rev": "05392effc17c354a7315fd0102d2a304925be80d",
+      "license": "MIT",
+      "role": "inspected only"
+    },
+    "Recomp-Framework": {
+      "url": "https://github.com/NightSightProductions/Recomp-Framework",
+      "rev": "71aa9fae79a0b9bcdca6d847e604cc7819c933ec",
+      "license": "MIT",
+      "role": "inspected only"
+    },
+    "SR": {
+      "url": "https://github.com/M-HT/SR",
+      "rev": "ac690ddf3010bc3d2c875cb1b5e8da4f53a8d5b3",
+      "license": "see repository",
+      "role": "inspected only"
+    },
+    "remill": {
+      "url": "https://github.com/lifting-bits/remill",
+      "rev": "66c488c9911fd9b368e4d0c9647d74239f8bba8b",
+      "license": "Apache-2.0",
+      "role": "inspected only"
+    }
+  },
+  "fetched_by_x86recomp_cmake": {
+    "zydis": "a2278f1d254e492f6a6b39f6cb5d1f5d515659dc",
+    "berkeley-softfloat-3": "5c06db33fc1e2130f67c045327b0ec949032df1d",
+    "core-math": "74fcd1094a316164c94481f40f5c9658439bee63"
+  },
+  "homebrew": {
+    "llvm@22": "22.1.8",
+    "glslang": "16.7.0",
+    "spirv-cross": "1.4.370.0",
+    "sdl3": "3.4.18",
+    "ffmpeg": "9.0.2"
+  }
+}

@@ -1,0 +1,484 @@
+diff --git a/src/runtime/dispatch.cpp b/src/runtime/dispatch.cpp
+index 2c6a3af..dac35e4 100644
+--- a/src/runtime/dispatch.cpp
++++ b/src/runtime/dispatch.cpp
+@@ -170,6 +170,7 @@ const bool kFatalReportSet = (g_fatal_report = FatalReport, true);
+ // functions are named f_<guest va>) and exits.
+ namespace hle {
+ bool RaiseAccessViolation(Ctx& c, bool write, uint32_t addr);
++bool RaiseGuestException(Ctx& c, uint32_t code, uint32_t eip);
+ extern thread_local int t_hle_depth;
+ }
+ 
+@@ -406,9 +407,17 @@ void Trap(Ctx& c, uint32_t va) {
+   FatalF("breakpoint/trap instruction at %08X", va);
+ }
+ 
++bool g_lift_never = false;
++void LiftNeverReached() { FatalF("lifted code reached a path that never runs"); }
++
+ void RaiseDivideError(Ctx& c, uint32_t va) {
+-  (void)c;
+-  FatalF("integer divide error (#DE) at %08X", va);
++  // STATUS_INTEGER_DIVIDE_BY_ZERO (also what Windows reports for the
++  // INT_MIN / -1 overflow, which is the same #DE) goes to the guest's SEH
++  // chain. A handler that unwinds (__except) never returns here.
++  if (!hle::RaiseGuestException(c, 0xC0000094u, va))
++    FatalF("unhandled integer divide error (#DE) at %08X", va);
++  FatalF("a handler continued execution after #DE at %08X: re-executing the "
++         "instruction is not supported", va);
+ }
+ 
+ // The x64 guest CPU (ARCHITECTURE.md, "64-bit guests"): AMD family 16h
+diff --git a/src/runtime/hle/kernel32_seh.cpp b/src/runtime/hle/kernel32_seh.cpp
+index db1da39..1e3cc5c 100644
+--- a/src/runtime/hle/kernel32_seh.cpp
++++ b/src/runtime/hle/kernel32_seh.cpp
+@@ -224,6 +224,14 @@ bool RaiseAccessViolation(Ctx& c, bool write, uint32_t addr) {
+   return cont;
+ }
+ 
++// A synchronous exception raised by lifted code itself (#DE from div/idiv):
++// walks the guest SEH chain with the spilled registers. Returns true if a
++// handler asked to continue execution (the caller decides what that means:
++// re-executing the instruction is not supported).
++bool RaiseGuestException(Ctx& c, uint32_t code, uint32_t eip) {
++  return DispatchException(c, code, 0, 0, nullptr, eip);
++}
++
+ bool EnsureReadable(Ctx& c, gaddr va, uint64_t len) {
+   if (!len) return true;
+   GuestMemory& mem = g_proc->mem;
+diff --git a/src/runtime/lifted.h b/src/runtime/lifted.h
+index 5641814..1b80fdd 100644
+--- a/src/runtime/lifted.h
++++ b/src/runtime/lifted.h
+@@ -8,6 +8,7 @@
+ #include <cstring>
+ 
+ #include "runtime/ctx.h"
++#include "runtime/mmx.h"
+ #include "runtime/sse.h"
+ #include "runtime/x87.h"
+ 
+@@ -70,8 +71,20 @@ void Xgetbv(Ctx& c);                           // ecx in, edx:eax out
+ void Cpuid(Ctx& c);                            // eax/ecx in, eax..edx out
+ uint64_t Rdtsc(Ctx& c);
+ 
++extern bool g_lift_never;     // always false; see LIFT_MAY_UNWIND
++void LiftNeverReached();      // not noexcept on purpose
++
+ namespace lift {
+ 
++// A function that clang can prove makes no throwing call is marked
++// nounwind, and its callers' try blocks then drop the call from the
++// call-site table: a guest fault inside it (an access violation delivered
++// to an SEH frame further up) could not be caught. Every lifted function
++// and every out-of-line access (RdT/WrT) therefore holds a call that may
++// throw, on a path that never runs.
++#define LIFT_MAY_UNWIND                                  \
++  if (__builtin_expect(::recomp::g_lift_never, 0)) ::recomp::LiftNeverReached();
++
+ // ---- memory -----------------------------------------------------------
+ template <typename T>
+ inline T Rd(const uint8_t* b, uint32_t a) {
+@@ -94,6 +107,29 @@ template <typename T>
+ inline void Wr(uint8_t* b, uint64_t a, T v) {
+   std::memcpy(b + a, &v, sizeof(T));
+ }
++// Out-of-line forms for functions with a try/catch (lifter/emit.cpp,
++// MakeFaultsCatchable): a faulting access must sit in a callee for the
++// unwinder to reach the caller's catch.
++template <typename T>
++__attribute__((noinline)) T RdT(const uint8_t* b, uint32_t a) {
++  LIFT_MAY_UNWIND
++  return Rd<T>(b, a);
++}
++template <typename T>
++__attribute__((noinline)) void WrT(uint8_t* b, uint32_t a, T v) {
++  LIFT_MAY_UNWIND
++  Wr<T>(b, a, v);
++}
++template <typename T>
++__attribute__((noinline)) T RdT(const uint8_t* b, uint64_t a) {
++  LIFT_MAY_UNWIND
++  return Rd<T>(b, a);
++}
++template <typename T>
++__attribute__((noinline)) void WrT(uint8_t* b, uint64_t a, T v) {
++  LIFT_MAY_UNWIND
++  Wr<T>(b, a, v);
++}
+ inline x87::F80 RdF80(const uint8_t* b, uint64_t a) {
+   x87::F80 v;
+   std::memcpy(&v.sig, b + a, 8);
+diff --git a/src/runtime/mmx.h b/src/runtime/mmx.h
+new file mode 100644
+index 0000000..fd1c052
+--- /dev/null
++++ b/src/runtime/mmx.h
+@@ -0,0 +1,193 @@
++#pragma once
++// MMX for lifted code. MM0..MM7 alias the x87 physical registers R0..R7
++// exactly as on hardware: an MMX write stores the 64-bit value in the
++// register's significand and sets sign+exponent to 0xFFFF; any MMX
++// instruction (EMMS excepted) sets TOP to 0 and marks every register valid;
++// EMMS marks every register empty. All operations are plain integer math on
++// uint64_t lanes, so results are identical on every host.
++//
++// Implemented: the MMX instruction set (Intel SDM vol. 2, "MMX"): PADD,
++// PSUB (wrapping, signed- and unsigned-saturating), PMULLW, PMULHW,
++// PMADDWD, PCMPEQ, PCMPGT, PACKSS/PACKUS, PUNPCK, PAND/PANDN/POR/PXOR,
++// PSLL/PSRL/PSRA, MOVD, MOVQ, EMMS. SSE-era additions on MM registers
++// (PMULHUW, PAVGB, PSADBW, ...) are not implemented: the lifter reports
++// them as unimplemented.
++
++#include <algorithm>
++#include <cstdint>
++#include <limits>
++#include <type_traits>
++
++#include "runtime/ctx.h"
++
++namespace recomp::mmx {
++
++enum Op : uint8_t {
++  kPaddb, kPaddw, kPaddd, kPaddsb, kPaddsw, kPaddusb, kPaddusw,
++  kPsubb, kPsubw, kPsubd, kPsubsb, kPsubsw, kPsubusb, kPsubusw,
++  kPmullw, kPmulhw, kPmaddwd,
++  kPcmpeqb, kPcmpeqw, kPcmpeqd, kPcmpgtb, kPcmpgtw, kPcmpgtd,
++  kPacksswb, kPackssdw, kPackuswb,
++  kPunpcklbw, kPunpcklwd, kPunpckldq, kPunpckhbw, kPunpckhwd, kPunpckhdq,
++  kPand, kPandn, kPor, kPxor,
++  kPsllw, kPslld, kPsllq, kPsrlw, kPsrld, kPsrlq, kPsraw, kPsrad,
++};
++
++namespace detail {
++
++template <typename T>
++constexpr T Lane(uint64_t v, int i) {
++  return T(v >> (i * 8 * sizeof(T)));
++}
++template <typename T>
++constexpr uint64_t Put(uint64_t v, int i, T x) {
++  using U = std::make_unsigned_t<T>;
++  const int sh = i * 8 * sizeof(T);
++  return (v & ~(uint64_t(U(~U(0))) << sh)) | (uint64_t(U(x)) << sh);
++}
++template <typename T>
++constexpr T SatS(int64_t v) {
++  constexpr int64_t lo = std::numeric_limits<T>::min(), hi = std::numeric_limits<T>::max();
++  return T(v < lo ? lo : v > hi ? hi : v);
++}
++template <typename T>
++constexpr T SatU(int64_t v) {
++  constexpr int64_t hi = std::numeric_limits<T>::max();
++  return T(v < 0 ? 0 : v > hi ? hi : v);
++}
++
++// Lane-wise map: r[i] = f(a[i], b[i]) over N lanes of type T.
++template <typename T, typename F>
++constexpr uint64_t Map(uint64_t a, uint64_t b, F f) {
++  uint64_t r = 0;
++  for (int i = 0; i < int(8 / sizeof(T)); i++) r = Put<T>(r, i, f(Lane<T>(a, i), Lane<T>(b, i)));
++  return r;
++}
++
++// Interleave: lanes of a and b from the low or high half.
++template <typename T>
++constexpr uint64_t Unpack(uint64_t a, uint64_t b, bool high) {
++  constexpr int n = int(8 / sizeof(T)), half = n / 2;
++  uint64_t r = 0;
++  for (int i = 0; i < half; i++) {
++    r = Put<T>(r, 2 * i, Lane<T>(a, i + (high ? half : 0)));
++    r = Put<T>(r, 2 * i + 1, Lane<T>(b, i + (high ? half : 0)));
++  }
++  return r;
++}
++
++// Shifts: a count above the lane width gives 0 (or the sign for PSRA).
++template <typename T>
++constexpr uint64_t Shift(uint64_t a, uint64_t cnt, int kind) {  // 0 sll, 1 srl, 2 sra
++  constexpr int bits = 8 * sizeof(T);
++  using S = std::make_signed_t<T>;
++  uint64_t r = 0;
++  for (int i = 0; i < int(8 / sizeof(T)); i++) {
++    const T x = Lane<T>(a, i);
++    T y;
++    if (kind == 2)
++      y = T(S(x) >> (cnt >= uint64_t(bits) ? bits - 1 : int(cnt)));
++    else if (cnt >= uint64_t(bits))
++      y = 0;
++    else
++      y = kind == 0 ? T(x << int(cnt)) : T(x >> int(cnt));
++    r = Put<T>(r, i, y);
++  }
++  return r;
++}
++
++}  // namespace detail
++
++// d = d op s (shift counts: s is the count operand, an imm8 zero-extended
++// or the low 64 bits of an MM register / m64).
++constexpr uint64_t Eval(Op op, uint64_t d, uint64_t s) {
++  using namespace detail;
++  switch (op) {
++    case kPaddb: return Map<uint8_t>(d, s, [](uint8_t a, uint8_t b) { return uint8_t(a + b); });
++    case kPaddw: return Map<uint16_t>(d, s, [](uint16_t a, uint16_t b) { return uint16_t(a + b); });
++    case kPaddd: return Map<uint32_t>(d, s, [](uint32_t a, uint32_t b) { return uint32_t(a + b); });
++    case kPaddsb: return Map<int8_t>(d, s, [](int8_t a, int8_t b) { return SatS<int8_t>(int(a) + b); });
++    case kPaddsw: return Map<int16_t>(d, s, [](int16_t a, int16_t b) { return SatS<int16_t>(int(a) + b); });
++    case kPaddusb: return Map<uint8_t>(d, s, [](uint8_t a, uint8_t b) { return uint8_t(std::min(int(a) + b, 255)); });
++    case kPaddusw: return Map<uint16_t>(d, s, [](uint16_t a, uint16_t b) { return uint16_t(std::min(int(a) + b, 65535)); });
++    case kPsubb: return Map<uint8_t>(d, s, [](uint8_t a, uint8_t b) { return uint8_t(a - b); });
++    case kPsubw: return Map<uint16_t>(d, s, [](uint16_t a, uint16_t b) { return uint16_t(a - b); });
++    case kPsubd: return Map<uint32_t>(d, s, [](uint32_t a, uint32_t b) { return uint32_t(a - b); });
++    case kPsubsb: return Map<int8_t>(d, s, [](int8_t a, int8_t b) { return SatS<int8_t>(int(a) - b); });
++    case kPsubsw: return Map<int16_t>(d, s, [](int16_t a, int16_t b) { return SatS<int16_t>(int(a) - b); });
++    case kPsubusb: return Map<uint8_t>(d, s, [](uint8_t a, uint8_t b) { return uint8_t(std::max(int(a) - b, 0)); });
++    case kPsubusw: return Map<uint16_t>(d, s, [](uint16_t a, uint16_t b) { return uint16_t(std::max(int(a) - b, 0)); });
++    case kPmullw: return Map<int16_t>(d, s, [](int16_t a, int16_t b) { return int16_t(int(a) * b); });
++    case kPmulhw: return Map<int16_t>(d, s, [](int16_t a, int16_t b) { return int16_t((int(a) * b) >> 16); });
++    case kPmaddwd: {
++      uint64_t r = 0;
++      for (int i = 0; i < 2; i++) {
++        // Both sums fit in 32 bits except -32768*-32768 twice (wraps to
++        // 0x80000000, as hardware does).
++        const int64_t t = int64_t(Lane<int16_t>(d, 2 * i)) * Lane<int16_t>(s, 2 * i) +
++                          int64_t(Lane<int16_t>(d, 2 * i + 1)) * Lane<int16_t>(s, 2 * i + 1);
++        r = Put<uint32_t>(r, i, uint32_t(t));
++      }
++      return r;
++    }
++    case kPcmpeqb: return Map<uint8_t>(d, s, [](uint8_t a, uint8_t b) { return uint8_t(a == b ? 0xFF : 0); });
++    case kPcmpeqw: return Map<uint16_t>(d, s, [](uint16_t a, uint16_t b) { return uint16_t(a == b ? 0xFFFF : 0); });
++    case kPcmpeqd: return Map<uint32_t>(d, s, [](uint32_t a, uint32_t b) { return a == b ? 0xFFFFFFFFu : 0u; });
++    case kPcmpgtb: return Map<int8_t>(d, s, [](int8_t a, int8_t b) { return int8_t(a > b ? -1 : 0); });
++    case kPcmpgtw: return Map<int16_t>(d, s, [](int16_t a, int16_t b) { return int16_t(a > b ? -1 : 0); });
++    case kPcmpgtd: return Map<int32_t>(d, s, [](int32_t a, int32_t b) { return int32_t(a > b ? -1 : 0); });
++    case kPacksswb: case kPackuswb: {
++      uint64_t r = 0;
++      for (int i = 0; i < 4; i++) {
++        const int16_t lo = Lane<int16_t>(d, i), hi = Lane<int16_t>(s, i);
++        r = Put<uint8_t>(r, i, op == kPacksswb ? uint8_t(SatS<int8_t>(lo)) : SatU<uint8_t>(lo));
++        r = Put<uint8_t>(r, i + 4, op == kPacksswb ? uint8_t(SatS<int8_t>(hi)) : SatU<uint8_t>(hi));
++      }
++      return r;
++    }
++    case kPackssdw: {
++      uint64_t r = 0;
++      for (int i = 0; i < 2; i++) {
++        r = Put<int16_t>(r, i, SatS<int16_t>(Lane<int32_t>(d, i)));
++        r = Put<int16_t>(r, i + 2, SatS<int16_t>(Lane<int32_t>(s, i)));
++      }
++      return r;
++    }
++    case kPunpcklbw: return Unpack<uint8_t>(d, s, false);
++    case kPunpcklwd: return Unpack<uint16_t>(d, s, false);
++    case kPunpckldq: return Unpack<uint32_t>(d, s, false);
++    case kPunpckhbw: return Unpack<uint8_t>(d, s, true);
++    case kPunpckhwd: return Unpack<uint16_t>(d, s, true);
++    case kPunpckhdq: return Unpack<uint32_t>(d, s, true);
++    case kPand: return d & s;
++    case kPandn: return ~d & s;
++    case kPor: return d | s;
++    case kPxor: return d ^ s;
++    case kPsllw: return Shift<uint16_t>(d, s, 0);
++    case kPslld: return Shift<uint32_t>(d, s, 0);
++    case kPsllq: return s >= 64 ? 0 : d << s;
++    case kPsrlw: return Shift<uint16_t>(d, s, 1);
++    case kPsrld: return Shift<uint32_t>(d, s, 1);
++    case kPsrlq: return s >= 64 ? 0 : d >> s;
++    case kPsraw: return Shift<uint16_t>(d, s, 2);
++    case kPsrad: return Shift<uint32_t>(d, s, 2);
++  }
++  return 0;
++}
++
++// ---- register file (aliased onto the x87 stack) ----------------------------
++
++// Every MMX instruction but EMMS: TOP = 0, all tags valid.
++inline void Enter(Ctx& c) {
++  c.fpu.top = 0;
++  c.fpu.empty = 0;
++}
++inline uint64_t Get(const Ctx& c, int i) { return c.fpu.r[i].sig; }
++inline void Set(Ctx& c, int i, uint64_t v) {
++  c.fpu.r[i].sig = v;
++  c.fpu.r[i].se = 0xFFFF;
++}
++// EMMS: every tag empty.
++inline void Emms(Ctx& c) { c.fpu.empty = 0xFF; }
++
++}  // namespace recomp::mmx
+diff --git a/tools/lifter/emit.cpp b/tools/lifter/emit.cpp
+index 6d451b9..00d5c36 100644
+--- a/tools/lifter/emit.cpp
++++ b/tools/lifter/emit.cpp
+@@ -193,6 +193,34 @@ const char* X87OpName(ZydisMnemonic m) {
+   }
+ }
+ 
++// MMX (runtime/mmx.h): the mnemonic's `::recomp::mmx::Op` enumerator, or
++// null. Shifts by an immediate use the same enumerators.
++const char* MmxOp(ZydisMnemonic m) {
++  switch (m) {
++#define MMX_OP(M, N) case ZYDIS_MNEMONIC_##M: return "k" #N;
++    MMX_OP(PADDB, Paddb) MMX_OP(PADDW, Paddw) MMX_OP(PADDD, Paddd)
++    MMX_OP(PADDSB, Paddsb) MMX_OP(PADDSW, Paddsw)
++    MMX_OP(PADDUSB, Paddusb) MMX_OP(PADDUSW, Paddusw)
++    MMX_OP(PSUBB, Psubb) MMX_OP(PSUBW, Psubw) MMX_OP(PSUBD, Psubd)
++    MMX_OP(PSUBSB, Psubsb) MMX_OP(PSUBSW, Psubsw)
++    MMX_OP(PSUBUSB, Psubusb) MMX_OP(PSUBUSW, Psubusw)
++    MMX_OP(PMULLW, Pmullw) MMX_OP(PMULHW, Pmulhw) MMX_OP(PMADDWD, Pmaddwd)
++    MMX_OP(PCMPEQB, Pcmpeqb) MMX_OP(PCMPEQW, Pcmpeqw) MMX_OP(PCMPEQD, Pcmpeqd)
++    MMX_OP(PCMPGTB, Pcmpgtb) MMX_OP(PCMPGTW, Pcmpgtw) MMX_OP(PCMPGTD, Pcmpgtd)
++    MMX_OP(PACKSSWB, Packsswb) MMX_OP(PACKSSDW, Packssdw) MMX_OP(PACKUSWB, Packuswb)
++    MMX_OP(PUNPCKLBW, Punpcklbw) MMX_OP(PUNPCKLWD, Punpcklwd)
++    MMX_OP(PUNPCKLDQ, Punpckldq) MMX_OP(PUNPCKHBW, Punpckhbw)
++    MMX_OP(PUNPCKHWD, Punpckhwd) MMX_OP(PUNPCKHDQ, Punpckhdq)
++    MMX_OP(PAND, Pand) MMX_OP(PANDN, Pandn) MMX_OP(POR, Por) MMX_OP(PXOR, Pxor)
++    MMX_OP(PSLLW, Psllw) MMX_OP(PSLLD, Pslld) MMX_OP(PSLLQ, Psllq)
++    MMX_OP(PSRLW, Psrlw) MMX_OP(PSRLD, Psrld) MMX_OP(PSRLQ, Psrlq)
++    MMX_OP(PSRAW, Psraw) MMX_OP(PSRAD, Psrad)
++#undef MMX_OP
++    default:
++      return nullptr;
++  }
++}
++
+ // SSE/SSE2 instructions, lifted onto runtime/sse.h. Their MMX-register
+ // forms share the ISA sets and are rejected in EmitSse.
+ bool IsSse(const ZydisDecodedInstruction& d) {
+@@ -614,6 +642,7 @@ class InsnEmitter {
+   void EmitString64(int n, StringKind kind);
+   void EmitX87();
+   void EmitSse();
++  void EmitMmx();
+   void EmitAvx();
+   // ---- AVX: VEX operands by 128-bit half (h = 0: c.xmm, 1: c.ymm_hi) ----
+   static int VecIndex(ZydisRegister r) {
+@@ -1478,6 +1507,56 @@ bool InsnEmitter::EmitX87Double(X87Sim& sim, const std::string& fail, bool* can_
+   }
+ }
+ 
++// MMX instructions (runtime/mmx.h): MM registers alias the x87 stack. Only
++// forms with an MM destination/source plus MOVD/MOVQ with GPR or memory are
++// handled; anything else is reported as unimplemented.
++void InsnEmitter::EmitMmx() {
++  const auto m = d_.mnemonic;
++  auto is_mm = [&](int i) {
++    return IsReg(i) && ZydisRegisterGetClass(Op(i).reg.value) == ZYDIS_REGCLASS_MMX;
++  };
++  auto mm_idx = [&](int i) { return int(Op(i).reg.value - ZYDIS_REGISTER_MM0); };
++  if (X64() || !PrepareMem()) return Unimpl();
++  if (m == ZYDIS_MNEMONIC_EMMS) {
++    L("::recomp::mmx::Emms(c);");
++    return;
++  }
++  L("::recomp::mmx::Enter(c);");
++  // Value of source operand i as uint64_t.
++  auto src = [&](int i) -> std::string {
++    if (is_mm(i)) return Fmt("::recomp::mmx::Get(c, %d)", mm_idx(i));
++    if (IsMem(i))  // PUNPCKL* read only 32 bits
++      return Fmt("uint64_t(::recomp::lift::Rd<uint%d_t>(B, m%d))", Bytes(i) == 4 ? 32 : 64, i);
++    if (IsImm(i)) return Hex(Op(i).imm.value.u & 0xFF);
++    return "";
++  };
++  if (m == ZYDIS_MNEMONIC_MOVD) {
++    if (is_mm(0)) {
++      L(Fmt("::recomp::mmx::Set(c, %d, uint64_t(%s));", mm_idx(0), Read(1, 4).c_str()));
++    } else if (is_mm(1)) {
++      L(Write(0, Fmt("uint32_t(::recomp::mmx::Get(c, %d))", mm_idx(1)), 4));
++    } else {
++      Unimpl();
++    }
++    return;
++  }
++  if (m == ZYDIS_MNEMONIC_MOVQ) {
++    if (is_mm(0) && (is_mm(1) || IsMem(1))) {
++      L(Fmt("::recomp::mmx::Set(c, %d, %s);", mm_idx(0), src(1).c_str()));
++    } else if (IsMem(0) && is_mm(1)) {
++      L(Fmt("::recomp::lift::Wr<uint64_t>(B, m0, ::recomp::mmx::Get(c, %d));", mm_idx(1)));
++    } else {
++      Unimpl();
++    }
++    return;
++  }
++  const char* op = MmxOp(m);
++  if (!op || !is_mm(0) || Nvis() < 2 || src(1).empty()) return Unimpl();
++  L(Fmt("::recomp::mmx::Set(c, %d, ::recomp::mmx::Eval(::recomp::mmx::%s, "
++        "::recomp::mmx::Get(c, %d), %s));",
++        mm_idx(0), op, mm_idx(0), src(1).c_str()));
++}
++
+ void InsnEmitter::EmitSse() {
+   using namespace std::string_literals;
+   const auto m = d_.mnemonic;
+@@ -2566,6 +2645,7 @@ void InsnEmitter::Emit() {
+     return EmitX87();
+   }
+   if (d_.meta.isa_set == ZYDIS_ISA_SET_AVX) return EmitAvx();
++  if (d_.meta.isa_ext == ZYDIS_ISA_EXT_MMX) return EmitMmx();
+   if (IsSse(d_)) return EmitSse();
+   if (d_.meta.category == ZYDIS_CATEGORY_STRINGOP) return EmitString();
+ 
+@@ -2939,16 +3019,49 @@ void InsnEmitter::Emit() {
+ 
+ std::string FnName(uint64_t va) { return Fmt("f_%08llX", U(va)); }
+ 
++namespace {
++void ReplaceAll(std::string* s, size_t from, const std::string& a,
++                const std::string& b) {
++  for (size_t i = s->find(a, from); i != std::string::npos;
++       i = s->find(a, i + b.size()))
++    s->replace(i, a.size(), b);
++}
++
++// A function with a try/catch (an SEH frame, a setjmp caller) must catch
++// faults in the code it covers, but clang's call-site table has no entry
++// for a plain load or store (and none for a lifted callee inlined into it),
++// so the host unwinder would terminate. Inside such a function every guest
++// access and every call to another lifted function goes through an
++// out-of-line (noinline) callee, which the table does cover; the faulting
++// instruction then sits in a frame that has no handler of its own.
++void MakeFaultsCatchable(std::string* o, size_t from) {
++  ReplaceAll(o, from, "::recomp::lift::Rd<", "::recomp::lift::RdT<");
++  ReplaceAll(o, from, "::recomp::lift::Wr<", "::recomp::lift::WrT<");
++  // Calls: "f_XXXXXXXX(c);" -> "[[clang::noinline]] f_XXXXXXXX(c);"
++  // (a `return f_X(c);` keeps the attribute in front of the return).
++  for (size_t i = o->find("f_", from); i != std::string::npos;
++       i = o->find("f_", i + 2)) {
++    if (i > 0 && ((*o)[i - 1] == '_' || isalnum((*o)[i - 1]))) continue;
++    if (o->compare(i + 10, 4, "(c);") != 0) continue;
++    size_t b = i;
++    if (i >= 7 && o->compare(i - 7, 7, "return ") == 0) b = i - 7;
++    o->insert(b, "[[clang::noinline]] ");
++    i += 20;
++  }
++}
++}  // namespace
++
+ void Emitter::EmitFunction(const Function& f, std::string* out,
+                            std::set<uint64_t>* refs, EmitStats* stats) {
+   std::string& o = *out;
++  const size_t fn_start = o.size();
+   auto nm = p_.names.find(f.entry);
+   o += "// " + (nm != p_.names.end() ? nm->second : FnName(f.entry)) + "\n";
+   // A replaced function keeps its lifted body under another name, for the
+   // replacement to call or be diffed against; every call site still
+   // reaches f_X, which the game project defines.
+   o += "void " + FnName(f.entry) + (p_.replaced.count(f.entry) ? "_lifted" : "") +
+-       "(::recomp::Ctx& c) {\n  LIFT_ENTER\n";
++       "(::recomp::Ctx& c) {\n  LIFT_ENTER\n  LIFT_MAY_UNWIND\n";
+   // Functions that register an SEH frame (write fs:[0]) can be resumed into
+   // by their __except blocks, and setjmp callers by longjmp; see
+   // GuestResume.
+@@ -3046,6 +3159,7 @@ void Emitter::EmitFunction(const Function& f, std::string* out,
+          "    ::recomp::Resume(c, r);\n"
+          "    return;\n"
+          "  }\n";
++  if (resumable) MakeFaultsCatchable(&o, fn_start);
+   o += "}\n\n";
+ }
+ 

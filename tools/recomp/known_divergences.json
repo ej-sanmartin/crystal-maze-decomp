@@ -1,0 +1,35 @@
+{
+ "notes": [
+  {
+   "match": "x87_(fsin|fcos|fyl2x|f2xm1|fpatan|fptan)",
+   "category": "incorrect semantics (tolerated)",
+   "tolerance": {
+    "max_ulp": 1,
+    "ignore_sw": "0220"
+   },
+   "reason": "x87 transcendentals are not bit-exact across CPUs; the reference is Rosetta 2. Tolerance: 1 unit in the 64th significand bit, PE/C1 status bits ignored."
+  },
+  {
+   "match": "mmx_tag_no_emms",
+   "category": "reference unreliable",
+   "reason": "FNSTENV tag word after an MMX write without EMMS: Rosetta 2 reports all-empty (FFFF). The architectural value is not known here ([U]); the native value depends on stale register contents."
+  },
+  {
+   "match": "mmx_alias_x87",
+   "category": "reference unreliable",
+   "reason": "Rosetta 2 does not alias MMX onto the x87 stack. The native value 0xba1b7799a9f6c683 equals FNV-1a of eight 0x8000000000000000 words, which is what the architecture defines (SDM vol. 1, MMX state)."
+  },
+  {
+   "match": "seh_(soft_continue|chain_order|soft_unwind_cleanup)",
+   "input": "0*5",
+   "category": "exception handling",
+   "reason": "ExceptionAddress of a RaiseException call: Windows reports an address inside KERNELBASE; x86recomp reports the guest return address (in the image)."
+  },
+  {
+   "match": "seh_av_(read|write)",
+   "input": "0*5",
+   "category": "exception handling",
+   "reason": "ExceptionAddress of a hardware fault is 0 natively: the guest EIP of the faulting instruction is not tracked (docs/RECOMP_EVALUATION.md)."
+  }
+ ]
+}

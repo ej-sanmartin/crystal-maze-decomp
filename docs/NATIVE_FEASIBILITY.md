@@ -280,7 +280,7 @@ imports.
 |---|---|---|
 | A. Original x86 images on a replaced OS layer | Plays under Wine [C]. Import surface, backend chain (D3D7 via `dx7drv`, DirectSound) and file I/O pattern are now measured [C] | Works today; not "no Wine" |
 | B. Lift the PE32 images to x86-64 | Memory model works (8 of 8 bases, non-PIE). Lifters: 8 of 17 fixture kernels exact at best | No gain on Windows, where WoW64 should already run the originals [P]; on Apple Silicon it is still Rosetta |
-| C. Lift to arm64 | Identity mapping impossible (0 of 8); needs a guest-address base on every access; neither lifter emits it; data typing fails; 13 silent wrong results | **Not shown feasible.** Hard parts are data layout and memory, not instructions |
+| C. Lift to arm64 | Identity mapping impossible (0 of 8); needs a guest-address base on every access; neither lifter emits it; data typing fails; 13 silent wrong results | **Not shown feasible with these lifters.** x86recomp passes the same categories (`RECOMP_FINDINGS.md`) |
 | D. Reimplement the engine behind the 18 IIDs | Interface names and slots known; engine is Genesis3D-derived but 73-90% of its imports are non-public; no original assets may be decoded here | Not reachable to parity within the repository rules |
 | E. Original x86 DLLs under a thin native host (user-mode x86 execution plus native Win32/DDraw7/DSound/ATL shims) | Import lists and the backend chain give the shim surface; ABI test tooling exists (`pe_call_emu.py`) | **Best candidate [P]**; not built. Needs an x86 execution engine |
 
@@ -288,12 +288,8 @@ Nothing measured says C is impossible in principle, but every fixture
 category that matters here (absolute data, virtual dispatch, x87, MMX)
 failed in at least one tool, mostly silently.
 
-### Next experiments, ranked by uncertainty resolved per effort
+### Next experiments
 
-1. A third lifter (Remill or rev.ng) on the same fixtures via the shim:
-   are the failures tool-specific?
-2. Guest-memory translation in the shim (base + 32-bit offset per access)
-   on RetDec's `f1`/`f4`: is the memory limit removable generically?
-3. A raised-and-handled exception fixture (dispatch, not just the chain).
-4. Typed call-site binding (IID propagation) on `Maze.exe`.
-5. Windows x86-64: run `lowmap` `win64.exe` and `host_win64.exe` (user).
+Superseded by `RECOMP_FINDINGS.md` §3-4: x86recomp (guest-address arena)
+passed the fixture categories that failed here, on synthetic code only.
+Next: a no-execution coverage census of the real images (needs approval).

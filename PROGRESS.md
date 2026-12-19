@@ -33,6 +33,7 @@ Native-execution research (no change to the launcher), 62 Python tests:
 | 16 | 17 lifting fixtures through RetDec and Ghidra: best 8 of 17 exact, 13 silent wrong results | [C] `docs/LIFTING_EXPERIMENTS.md` |
 | 17 | Fixed-base mapping: arm64 0 of 8; x86-64 non-PIE 8 of 8 | [C] `experiments/lowmap` |
 | 18 | Runtime: D3D7 fixed-function, DirectSound, 104 game files opened at startup, `prodinfo.dat` absent and ignored | [C] `docs/RUNTIME_OBSERVATIONS.md` |
+| 19 | x86recomp (pinned, 2 patches): 17 fixtures 251/251 exact; 3699 regression records, 0 silent wrong; synthetic 3-module app runs as native arm64 (124/124 vs Wine), no Wine/Rosetta/JIT | [C] synthetic only, `docs/RECOMP_EVALUATION.md`, `docs/RECOMP_FINDINGS.md` |
 
 ## Blockers
 
@@ -53,9 +54,8 @@ Native-execution research (no change to the launcher), 62 Python tests:
 
 1. Launcher and packaging work is frozen. Wine stays the reference
    environment (`docs/PACKAGING.md` is a record, not a queue).
-2. Native execution: ranked strategies and the next experiments are in
-   `docs/NATIVE_FEASIBILITY.md` §6 (third lifter, guest-address
-   translation, exception dispatch, call-site binding). Do not decode
+2. Native execution: next milestone in `docs/RECOMP_FINDINGS.md` §4
+   (no-execution coverage census of the real images, needs approval). Do not decode
    `WLD3` payloads. Lifter results are for fixtures only, not the game.
 3. Windows: the user will test on a Windows build later (issue #4).
 4. Open on the reference run: shutdown path, credits page fault (not

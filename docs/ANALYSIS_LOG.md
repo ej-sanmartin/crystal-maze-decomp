@@ -256,3 +256,22 @@ Failed, discarded or confounded approaches (so they are not repeated):
   (cause unknown, not pursued).
 - **Wine run.** The harness blocked one Wine launch as "launcher work";
   repeated with approval since it is a trace, not a launcher change.
+
+## Recompilation evaluation (x86recomp), failed or abandoned approaches
+
+- **Wine reference for MMX/x87.** Rosetta 2 does not alias MMX onto x87
+  and gives non-architectural x87 transcendental bits; those records are
+  declared in `tools/recomp/known_divergences.json`, not "fixed".
+- **Offscreen 3DDEVICE target.** Draws silently went to the window back
+  buffer (`Lock` read zeros). A texture target plus readback works; the
+  offscreen case now fails explicitly. A real offscreen target was not
+  implemented.
+- **Hardware faults on arm64.** Hoisting the `try` or `-fno-inline` was
+  not enough: clang infers `nounwind` for call-free functions even at -O0.
+  Fix: noinline accessors with a never-taken may-unwind call.
+- **`case_resume` fixture.** `&&recovered` was folded to 1 and hung under
+  Wine; fixed with an opaque global plus `goto *f.resume`.
+- **Host arguments.** `<exe> [game_dir [args]]`: passing a group name first
+  made it the game directory. `cmr_recomp.py` now supplies the directory.
+- **Not built:** recomp-toolkit, Recomp-Framework, SR, remill (inspected
+  only: game-specific or library-only, see `docs/RECOMP_EVALUATION.md` §1).

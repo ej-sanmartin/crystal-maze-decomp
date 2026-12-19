@@ -120,3 +120,15 @@ See `docs/NATIVE_FEASIBILITY.md` for the measured blockers.
 31. **Licensing of the original binaries** (WildTangent/Eclipse terms) was
     not found; the public Genesis3D license is Genesis3D Public License
     1.01. Not legal advice. [U]
+32. **Recompilation on real images.** x86recomp was only run on synthetic
+    fixtures. Unimplemented sites, HLE gaps and `wtap.dll` on the play path
+    for `Maze.exe` and the engine DLLs are unmeasured
+    (`docs/RECOMP_FINDINGS.md` §4). [U]
+33. **D3D7 untextured default stage.** x86recomp samples an absent texture
+    as (0,0,0,1) so the default stage-0 MODULATE renders black; Wine renders
+    the vertex colour. Real D3D7 behaviour is unverified. [U]
+34. **x87/MMX reference.** The reference runs under Rosetta 2, which is
+    not architectural for transcendental last bits, MMX/x87 aliasing and the
+    tag word. 11 records are declared divergences. [U]
+35. **C++ EH (`_CxxFrameHandler`) and handled-`#DE` re-execution** are
+    untested/unsupported in x86recomp. [U]

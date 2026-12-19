@@ -25,6 +25,9 @@ Static reverse engineering and research on *Crystal Maze* (2003, WildTangent,
 - `tools/launch/` - validate, stage and launch a user-supplied install
   (macOS: Rosetta 2 + CrossOver-derived Wine; Windows: .reg helper).
   See `docs/COMPATIBILITY.md` and `PROGRESS.md`.
+- `tools/recomp/` - x86recomp evaluation: `cmr_recomp.py` (setup, lift,
+ build, diff), `regress.py`, `difftest.py`, pinned patches. Fixtures and
+ host in `experiments/recomp_*`. See `docs/RECOMP_EVALUATION.md`.
 - `tests/` - Python unit tests with synthetic in-memory fixtures
   (`tests/fixtures/synthetic.py`). Never put real game bytes in fixtures.
 - `experiments/` - original C++20 code (CMake + Ninja): `core/` library and
