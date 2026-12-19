@@ -6,8 +6,10 @@ not changed. The Ghidra project, TSV exports, and on-demand decompilations
 under `local/` were only read.
 
 Tags: **[C]** measured or already established in the other docs,
-**[P]** probable, **[U]** not tested. No static translator was run.
-No `WLD3.*` payload was decoded.
+**[P]** probable, **[U]** not tested. Lifters were run only on synthetic
+fixtures (§2a), never on game code. No `WLD3.*` payload was decoded.
+Later experiments: `LIFTING_EXPERIMENTS.md`, `GENESIS3D_COMPARISON.md`,
+`COM_INTERFACES.md`, `RUNTIME_OBSERVATIONS.md`.
 
 "Native" here means an arm64 (or other non-x86) process that does not
 host the original PE32 images under Wine or another x86 emulator.
@@ -102,10 +104,40 @@ compiled, and implement their external calls some other way.
    to lift. `local/analysis/unpacked/Maze_unpacked.exe` is a normal PE
    [C].
 
+### 2a. Measured on synthetic fixtures
+
+Tables and causes: `LIFTING_EXPERIMENTS.md`. 17 kernels, x86 PE from
+`zig cc`, checked against the PE under Wine and native references [C]:
+
+- Exact kernels: RetDec 3 (4 with support code), Ghidra plus support 7,
+  union 8. Remill, rev.ng, McSema and others were not run **[U]**.
+- 13 results compile and run but are **wrong** (RetDec 7, Ghidra 6):
+  silent miscompilation, not rejection, is the dominant failure.
+- Causes: lost register arguments, lost `EDX`, a dropped x87 body, untracked
+  MMX registers, unresolved intrinsics, and global data typed wrongly or
+  not materialized. Software `fs:[0]` made the frame chain exact; exception
+  dispatch was **not** tested [U]. x87 differs by up to 2 ulp even when the
+  lift is right [C].
+
+Fixed-address mapping, measured with `experiments/lowmap` [C] (8 images:
+`Maze.exe` at `0x400000` and the seven DLL bases):
+
+| Process | Images mappable at their bases |
+|---|---|
+| macOS arm64, default | 0 of 8 (`ENOMEM`) |
+| macOS arm64, `-pagezero_size 0x1000` | process is killed at start (exit 137) |
+| x86_64 under Rosetta, default | 0 of 8 |
+| x86_64, small `__PAGEZERO`, PIE | 7 of 8 (`0x400000` lost to the image slide) |
+| x86_64, small `__PAGEZERO`, `-no_pie` | **8 of 8**, 3 of 3 runs |
+| Windows x86-64 | probe builds; **not run** |
+
+So an identity-mapped lift can run as an x86-64 process (Intel Mac, or
+Rosetta on Apple Silicon, which is still translation) but never as an
+arm64 process; arm64 needs guest-address translation on every access, which
+neither lifter emits [C for the limit, P for the remedy].
+
 ### Not demonstrated
 
-- No translator was run (Remill, mcsema, rev.ng, RetDec, QEMU TCG, or
-  otherwise). "Tool X cannot lower this" is **[U]**.
 - Whether the live mixer is the MMX one (`WDR_MIXER_QUALITY_MMXP5` /
   `MMXP6` are names only) is **[U]**. The MMX bytes are in the image
   either way.
@@ -136,8 +168,11 @@ synthetic viewer). It does not contain recovered functions.
    The 1,208 `call [reg+disp]` sites are the calls a port would have
    to replace. The per-frame path is known
    (`00401a60` → `004015e0` → `004046f0` → `0041ac50` → `0040ec20`,
-   DISPID `0x13ec`) [C]. The COM methods those sites call are not
-   [U, OPEN_QUESTIONS 2].
+   DISPID `0x13ec`) [C]. The interface definitions are now known from
+   the type library (30 interfaces, 2,158 methods, names and vtable
+   slots), but a call site cannot be tied to its interface by
+   displacement alone: no site has a unique candidate
+   (`COM_INTERFACES.md`) [C]. Per-site binding is [U].
 4. **The audio boundary is small.** Game-range functions call nine
    functions in `00430070`–`004303e0` (88 call sites; init `00404080`
    calls `00430070`). They have no recovered names [C for the edges,
@@ -157,14 +192,20 @@ synthetic viewer). It does not contain recovered functions.
    [C]. `.ogg`, `.wav`, and `.png` are ordinary files and can be
    used as-is [C]. `font.dat` is a plain table and already has a
    parser in `experiments/core`.
-7. **`webdriver.dll` is tied to this engine build.** It imports 186
-   `wdengine.dll` symbols by name, including `geWorld_Create`,
+7. **`webdriver.dll` is tied to this engine build.** It imports 492
+   `wdengine.dll` symbols by name (181 C, 311 C++; an earlier "186" came
+   from the Ghidra export, which omits the C++ ones), including `geWorld_Create`,
    `geWorld_Frame`, `geResourceFactory_RegisterClass`,
    `geWorld_AddWTPortal`, and `geWorld_DeleteWTPortal` [C].
    `wdengine.dll` exports `WTTimer`, `WTTicker`, `WTMutex`,
-   `WTProfiler`, and `geWorld_RenderWTPortals` [C]. Whether any
-   public Genesis3D tree provides this set was not checked **[U]**.
-   The `WT*` names are specific to this build **[C as names]**.
+   `WTProfiler`, and `geWorld_RenderWTPortals` [C]. Compared with the
+   public Genesis3D tree (`GENESIS3D_COMPARISON.md`): 152 of 626 public
+   functions match by name and signature, 10 changed ABI, and 73-90% of
+   what each middleware DLL imports from `wdengine` is not public [C].
+   Where behavior was tested (Math, 86 functions) the code matches the
+   public source only under a padded struct layout (16-byte vectors,
+   4-wide matrix rows), with one different algorithm [C]. A public
+   Genesis3D build is **not** a drop-in replacement.
 
 ### Not demonstrated
 
@@ -198,13 +239,16 @@ imports.
    [C, ANALYSIS_LOG.md]. The Vulkan/MoltenVK path fails inside Wine
    and is unnecessary while OpenGL works [C].
 4. **A replacement engine has a concrete import list and still has
-   to be a COM server.** Satisfying the 186 `wdengine` imports would
+   to be a COM server.** Satisfying the 492 `wdengine` imports would
    not, by itself, replace `webdriver.dll`, the type library, or the
    `WLD3` reader. `ObjectBundle.dll`, `Sound.dll`, and the `dx*drv`
    DLLs are loaded dynamically on top of that [C].
 5. **Keyboard input and audio were observed through Wine**
-   [C, user-observed]. Which of waveOut, DirectSound, and ASIO was
-   selected, and which of `dx5drv` / `dx7drv`, was not recorded [U].
+   [C, user-observed]. A traced run (`RUNTIME_OBSERVATIONS.md`) shows
+   DirectSound (11 buffers, no waveOut), D3D7 fixed-function through
+   `dx7drv` (zero calls on older DirectDraw/D3D interfaces; `dx5drv` is
+   loaded, role [P] unused), `dinput` loaded but not called, and all
+   engine DLLs at their preferred bases [C].
 
 ### Not demonstrated
 
@@ -221,22 +265,35 @@ imports.
 |---|---|---|---|
 | PE32 cannot enter an arm64 address space | The lift is the point of the approach | Same, once the code is new source | [C] Still needs x86 execution. Wine already supplies it |
 | DirectDraw / D3D7, COM, ATL, DirectInput, audio APIs | [C] Still called | [C] Must be reimplemented behind the virtual calls | [C] wined3d OpenGL works. No other D3D7 host was tried [U] |
-| x87 in game and engine | [C] 1,386 in game functions, 21,349 in `wdengine` | Irrelevant if the math is rewritten | Irrelevant (still x86) |
-| MMX in `Maze.exe` audio | [C] bytes exist. Live mixer [U] | [C] Replace the library; seam is 9 functions | Irrelevant (still x86) |
-| MSVC EH (`fs:[0]`, 235 `FuncInfo`) | [C] Present. Lifter behavior [U] | [C] Visible in decompilations; not portable C | Irrelevant (still x86) |
-| `Maze.exe` relocations stripped | [C] Lifter must recover absolute VAs itself | Irrelevant | [C] Must stay at `0x400000` |
-| Unnamed COM methods (1,208 virtual calls in game code) | Indirect calls can stay indirect if data is kept | [C] Blocks a faithful port | Original vtables still used |
+| x87 in game and engine | [C] 1,386 in game functions, 21,349 in `wdengine`; fixtures: ST0 returns lost or dropped by one tool or the other, <=2 ulp loss | Irrelevant if the math is rewritten | Irrelevant (still x86) |
+| MMX in `Maze.exe` audio | [C] bytes exist; fixtures: no lifter handles it unaided. Live mixer [U] | [C] Replace the library; seam is 9 functions | Irrelevant (still x86) |
+| MSVC EH (`fs:[0]`, 235 `FuncInfo`) | [C] Frame chain lifts with a software TEB; dispatch [U] | [C] Visible in decompilations; not portable C | Irrelevant (still x86) |
+| `Maze.exe` relocations stripped | [C] Lifter must recover absolute VAs; fixtures: data typing fails in both tools | Irrelevant | [C] Must stay at `0x400000` (maps in x86-64 non-PIE only) |
+| Unnamed COM methods (1,208 virtual calls in game code) | Indirect calls can stay indirect if data is kept (fixture: both fail) | [C] Names/slots now known from the typelib; call-site binding [U] | Original vtables still used |
 | `WLD3.*` payload | Original reader can be lifted with the DLL | [C] Blocks original levels. Headers, `font.dat`, ogg/wav/png do not | Original reader still used |
-| This engine vs public Genesis3D | n/a | [U] 186 imports not compared; `WT*` exports exist [C] | Original DLLs still used |
+| This engine vs public Genesis3D | n/a | [C] Compared: public API covers 10-27% of imports; layout and algorithms differ | Original DLLs still used |
 | Encrypted `wtap.dll` | Out of scope. Required on the play path [U] | Same | Same |
 
-## 6. What would move a [U] to [C]
+## 6. Revised assessment of the strategies
 
-These were not done in this pass:
+| Strategy | Evidence so far | Verdict |
+|---|---|---|
+| A. Original x86 images on a replaced OS layer | Plays under Wine [C]. Import surface, backend chain (D3D7 via `dx7drv`, DirectSound) and file I/O pattern are now measured [C] | Works today; not "no Wine" |
+| B. Lift the PE32 images to x86-64 | Memory model works (8 of 8 bases, non-PIE). Lifters: 8 of 17 fixture kernels exact at best | No gain on Windows, where WoW64 should already run the originals [P]; on Apple Silicon it is still Rosetta |
+| C. Lift to arm64 | Identity mapping impossible (0 of 8); needs a guest-address base on every access; neither lifter emits it; data typing fails; 13 silent wrong results | **Not shown feasible.** Hard parts are data layout and memory, not instructions |
+| D. Reimplement the engine behind the 18 IIDs | Interface names and slots known; engine is Genesis3D-derived but 73-90% of its imports are non-public; no original assets may be decoded here | Not reachable to parity within the repository rules |
+| E. Original x86 DLLs under a thin native host (user-mode x86 execution plus native Win32/DDraw7/DSound/ATL shims) | Import lists and the backend chain give the shim surface; ABI test tooling exists (`pe_call_emu.py`) | **Best candidate [P]**; not built. Needs an x86 execution engine |
 
-- Run one lifter on `Maze_unpacked.exe` only, and record the first
-  feature it rejects (x87, `fs:[0]`, MMX, or an indirect call).
-- Compare the 186 `webdriver.dll` → `wdengine.dll` import names to a
-  Genesis3D header, without bringing that source into this repo.
-- Log, on a reference Wine run, which driver DLL and which audio
-  backend are loaded. That distinguishes shipped code from live code.
+Nothing measured says C is impossible in principle, but every fixture
+category that matters here (absolute data, virtual dispatch, x87, MMX)
+failed in at least one tool, mostly silently.
+
+### Next experiments, ranked by uncertainty resolved per effort
+
+1. A third lifter (Remill or rev.ng) on the same fixtures via the shim:
+   are the failures tool-specific?
+2. Guest-memory translation in the shim (base + 32-bit offset per access)
+   on RetDec's `f1`/`f4`: is the memory limit removable generically?
+3. A raised-and-handled exception fixture (dispatch, not just the chain).
+4. Typed call-site binding (IID propagation) on `Maze.exe`.
+5. Windows x86-64: run `lowmap` `win64.exe` and `host_win64.exe` (user).

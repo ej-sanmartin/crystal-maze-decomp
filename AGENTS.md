@@ -12,11 +12,16 @@ Static reverse engineering and research on *Crystal Maze* (2003, WildTangent,
 ### Structure
 
 - `docs/` - findings: OVERVIEW, BINARY_INVENTORY, ARCHITECTURE, DEPENDENCIES,
-  FILE_FORMATS, ANALYSIS_LOG (incl. failed approaches), OPEN_QUESTIONS.
+  FILE_FORMATS, ANALYSIS_LOG (incl. failed approaches), OPEN_QUESTIONS,
+  NATIVE_FEASIBILITY, GENESIS3D_COMPARISON, COM_INTERFACES,
+  LIFTING_EXPERIMENTS, RUNTIME_OBSERVATIONS.
 - `tools/binary_inspection/` - generic Python PE/hex/entropy/container tools
   (bounds-checked reader). CLI: `python3 tools/binary_inspection/bininspect.py`.
 - `tools/analysis/` - `inventory.py`, `survey_resources.py`, `query.py`,
-  `ghidra.sh`, `import_runtime.sh`, `ghidra_scripts/*.java`.
+  `ghidra.sh`, `import_runtime.sh`, `ghidra_scripts/*.java`; native
+  research: `g3d_compare.py`, `g3d_diff_test.py`, `pe_call_emu.py`
+  (Unicorn), `typelib_dump/`, `typelib_report.py`, `wine_run.py`,
+  `wine_trace_summary.py`, `wine_file_trace.py`.
 - `tools/launch/` - validate, stage and launch a user-supplied install
   (macOS: Rosetta 2 + CrossOver-derived Wine; Windows: .reg helper).
   See `docs/COMPATIBILITY.md` and `PROGRESS.md`.
@@ -24,7 +29,8 @@ Static reverse engineering and research on *Crystal Maze* (2003, WildTangent,
   (`tests/fixtures/synthetic.py`). Never put real game bytes in fixtures.
 - `experiments/` - original C++20 code (CMake + Ninja): `core/` library and
   tests, `viewer/` (SDL3, bgfx, GLM, Dear ImGui). Platform-specific code is
-  confined to `viewer/src/window.cpp`.
+  confined to `viewer/src/window.cpp`. Also C probes: `lift_fixtures/`
+  (x86 fixtures, lifter harness) and `lowmap/` (fixed-address mapping).
 - `local/` - everything derived from the game (extracted files, Ghidra
   project, exports, builds). Entirely gitignored; keep it that way.
 
@@ -61,6 +67,9 @@ tools/analysis/ghidra.sh export <program>        # re-export TSVs
 tools/analysis/ghidra.sh script <program> <Script.java> [args]
 python3 tools/analysis/query.py <program> summary|func|callers|callees|tree|strings|imp|stringsin
 python3 tools/launch/cmr_launch.py validate|setup-runtime|stage|register|build-helpers|launch|diagnose|regfile
+UC_IGNORE_REG_BREAK=1 local/venv/bin/python tools/analysis/g3d_diff_test.py \
+  <genesis-tree> <wdengine.dll> --layout padded4   # needs full permissions
+local/venv/bin/python experiments/lift_fixtures/lift_check.py <dir> --tool ghidra
 (cd experiments && cmake --preset macos-arm64 && cmake --build --preset macos-arm64 \
   && ctest --preset macos-arm64)
 ```
@@ -95,5 +104,10 @@ python3 tools/launch/cmr_launch.py validate|setup-runtime|stage|register|build-h
 - `register` also registers the WebDriver type library (needed for game
  events; without it the window stays black) via `local/tools/regtlb.exe`,
  built from `tools/launch/regtlb/regtlb.c` with `ziglang` in `local/venv`.
+- Native research environment: Unicorn (`pe_call_emu.py`), RetDec and
+  OpenSSL 1.1 builds live in `local/third_party` and `local/venv` and need
+  full permissions (JIT, `DYLD`). Count imports from PE tables, not the
+  Ghidra `imports.tsv` (it omits C++ names). Lifter results cover synthetic
+  fixtures only; do not commit decompiler output.
 - Never capture full-display or region screenshots (they capture unrelated
   windows); use window-scoped capture only.

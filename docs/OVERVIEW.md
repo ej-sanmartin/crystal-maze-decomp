@@ -21,7 +21,11 @@ Rules of the project (details in `AGENTS.md`):
 | `docs/FILE_FORMATS.md` | Container grammar, font table, settings file |
 | `docs/ANALYSIS_LOG.md` | Chronological log, including failed approaches |
 | `docs/OPEN_QUESTIONS.md` | What is still unknown |
-| `docs/NATIVE_FEASIBILITY.md` | Blockers for native execution, static recompilation, recovered code, middleware |
+| `docs/NATIVE_FEASIBILITY.md` | Blockers for native execution, static recompilation, recovered code, middleware; ranked strategies |
+| `docs/GENESIS3D_COMPARISON.md` | `wdengine.dll` vs public Genesis3D: interfaces, behavior, lineage |
+| `docs/COM_INTERFACES.md` | Type-library metadata, IID use per binary, ABI notes |
+| `docs/LIFTING_EXPERIMENTS.md` | RetDec and Ghidra on 17 x86 fixtures, per-failure causes |
+| `docs/RUNTIME_OBSERVATIONS.md` | Traced run: backends, DLL load order, file access |
 | `tools/binary_inspection/` | Generic bounds-checked PE/hex/entropy tooling (Python) |
 | `tools/analysis/` | Inventory, resource survey, Ghidra wrapper/scripts/query |
 | `tests/` | Unit tests on synthetic, in-memory fixtures |

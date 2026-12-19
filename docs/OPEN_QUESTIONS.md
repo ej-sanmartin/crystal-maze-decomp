@@ -7,17 +7,19 @@ Ordered roughly by value. Tags: **[U]** unknown, **[P]** probable.
    `004015e0` → `004046f0` → `0041ac50` → `0040ec20`
    (ARCHITECTURE.md §6). The COM methods called from inside `update`
    are still unnamed (question 2).
-2. **COM interface/vtable layout** of the WebDriver control (method names,
-   argument types). Calling-convention labels from Ghidra are heuristics.
-   Game-range code contains 1,208 `call [reg+disp]` sites
-   (`docs/NATIVE_FEASIBILITY.md`). [U]
+2. **[Partly resolved]** COM interface/vtable layout of the WebDriver
+   control. Names, slots, parameter and return types are known from the
+   type library (`docs/COM_INTERFACES.md`) [C]. Still open: which interface
+   each of the game's `call [reg+disp]` sites uses (displacement alone is
+   ambiguous). [U]
 3. **Scripting.** Level and screen logic may be data driven (`levels.wtxt`,
    `.js` files in `local_assets/`). How much logic is in the exe versus
    script/data is unmeasured. [U]
 4. **Role of `SaveFileDLL.dll`, `msvcp71.dll`, `msvcr71.dll`.** Shipped but
    not imported by the analyzed binaries. Possibly used by the launcher or
    the protection layer. [U]
-5. **`wdcaps.ded` format.** Not examined beyond its existence. [U]
+5. **`wdcaps.ded` format.** Opened at startup (4 reads, 14,256 bytes); the
+   content is not examined. [U]
 6. **dx6drv / dx8drv / wtvh.dll** are named in strings but not shipped.
    Which driver is selected at run time, and by what rule? [U]
 
@@ -71,9 +73,13 @@ Ordered roughly by value. Tags: **[U]** unknown, **[P]** probable.
     a plain x86_64 process; blocks wined3d's Vulkan renderer. [U]
 17. **Role of CLSID `{a62fa99e-922e-4eca-a1d9-b54ef294a3cc}`** created at
     `WM_CREATE` in `CWT_WindowProc` (`6701d193`, via `6701c4a3`). Failure is
-    skipped (`CoCreateInstance` result checked), so [P] optional. [U]
+    skipped (`CoCreateInstance` result checked), so [P] optional. Observed:
+    "class not registered" three times and the game keeps running [C]. Its
+    role is still [U].
 18. **`scripts/prodinfo.dat`** is opened by `Maze.exe` (thread 00c8) and does
-    not exist in the install; effect of its absence unknown. [U]
+    not exist in the install. Open fails (not found) and the game proceeds
+    [C, `docs/RUNTIME_OBSERVATIONS.md`]; whether anything depends on it
+    later is [U].
 19. **Windows x86-64 launch** is untested: only `tools/launch/windows.py`
     (`.reg` text and a direct launch) exists. [U]
 20. **Is `settings` (0 bytes in the shipped install) a blocker?** The reader
@@ -81,12 +87,36 @@ Ordered roughly by value. Tags: **[U]** unknown, **[P]** probable.
 
 ## Native execution
 See `docs/NATIVE_FEASIBILITY.md` for the measured blockers.
-21. **Static translation.** No lifter has been run on the unpacked image.
-    x87, MMX (audio library), and MSVC EH are present. Whether a given
-    tool lowers them is [U].
-22. **Genesis3D drop-in.** `webdriver.dll` imports 186 `wdengine.dll`
-    symbols, and that DLL exports `WTTimer` / `WTTicker` /
-    `geWorld_AddWTPortal`. Not compared to any public Genesis3D header. [U]
-23. **Which audio backend and which `dx*drv` the played session used.**
-    Sound and rendering worked. waveOut vs DirectSound vs ASIO, and
-    `dx5drv` vs `dx7drv`, were not recorded. [U]
+21. **[Partly resolved]** Static translation. Two lifters were run on
+    synthetic fixtures only (`docs/LIFTING_EXPERIMENTS.md`); no lifter has
+    run on the game image. Other lifters, exception dispatch and VC6
+    output are [U].
+22. **[Resolved, partly]** Genesis3D drop-in. `webdriver.dll` imports 492
+    `wdengine.dll` symbols (not 186; the Ghidra export omits the 311 C++
+    ones). Compared with public Genesis3D: not a drop-in
+    (`docs/GENESIS3D_COMPARISON.md`) [C]. Open: behavior of non-Math
+    functions, the changed ABIs, the Actor/Physics API's whereabouts. [U]
+23. **[Resolved]** Backends: DirectSound and D3D7 through `dx7drv`;
+    `dx5drv` loaded but no older-interface traffic
+    (`docs/RUNTIME_OBSERVATIONS.md`) [C]. Why `dx5drv` is loaded is [U].
+24. **Changed Genesis3D functions.** `geXForm3d_Orthonormalize` differs from
+    the public algorithm and the DLL also exports `..._PreserveZ`; the other
+    nine ABI-changed functions are unexplained. Non-Math modules were not
+    behavior-tested. [U]
+25. **Typelib return types vs the real ABI.** Methods are declared to
+    return values directly (not `HRESULT`); `float` in `ST0` and hidden
+    `VARIANT` return pointers are inferred, not checked in disassembly. [P]
+26. **Degenerate lock boxes.** wined3d warns `Box (0,0,0)-(N,0,0) is
+    invalid` about 1,075 times per size. Whether a native D3D back end
+    tolerates this is unknown. [U]
+27. **Lifting: next tests.** Third lifter, guest-address translation,
+    exception dispatch (`docs/NATIVE_FEASIBILITY.md` §6). [U]
+28. **Windows x86-64** low-address probe and fixture runs (`lowmap`
+    `win64.exe`, `host_win64.exe`) are built, not run. [U]
+29. **Rosetta `-image_base` >= 0x100000** gives "invalid Mach-O magic";
+    cause unknown. Non-PIE with a small `__PAGEZERO` works. [U]
+30. **Which ACM codecs the game uses.** Five load after DirectSound; use is
+    unobserved. [U]
+31. **Licensing of the original binaries** (WildTangent/Eclipse terms) was
+    not found; the public Genesis3D license is Genesis3D Public License
+    1.01. Not legal advice. [U]

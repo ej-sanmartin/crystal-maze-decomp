@@ -13,9 +13,9 @@ RT_NAMES = {1: "CURSOR", 2: "BITMAP", 3: "ICON", 4: "MENU", 5: "DIALOG",
             14: "GROUP_ICON", 16: "VERSION", 24: "MANIFEST"}
 
 
-def read_imports(pe: PE) -> Dict[str, List[str]]:
-  """Returns {dll: [function or '#ordinal', ...]} from the import table."""
-  out: Dict[str, List[str]] = {}
+def read_import_slots(pe: PE) -> List[Tuple[str, str, int]]:
+  """Returns [(dll, function or '#ordinal', iat_slot_rva)] in table order."""
+  out: List[Tuple[str, str, int]] = []
   if "import" not in pe.data_dirs:
     return out
   r = pe.reader()
@@ -31,20 +31,30 @@ def read_imports(pe: PE) -> Dict[str, List[str]]:
     if name_off is None:
       break
     dll = r.cstring(name_off).lower()
-    funcs = out.setdefault(dll, [])
     thunk = pe.rva_to_offset(ilt or iat)
+    slot = iat
     while thunk is not None:
       val = int.from_bytes(r.bytes_at(thunk, width), "little")
       if val == 0:
         break
       ordinal_flag = 1 << (width * 8 - 1)
       if val & ordinal_flag:
-        funcs.append(f"#{val & 0xffff}")
+        name = f"#{val & 0xffff}"
       else:
         hint_off = pe.rva_to_offset(val & 0x7fffffff)
-        funcs.append(r.cstring(hint_off + 2) if hint_off else "?")
+        name = r.cstring(hint_off + 2) if hint_off else "?"
+      out.append((dll, name, slot))
       thunk += width
+      slot += width
     off += 20
+  return out
+
+
+def read_imports(pe: PE) -> Dict[str, List[str]]:
+  """Returns {dll: [function or '#ordinal', ...]} from the import table."""
+  out: Dict[str, List[str]] = {}
+  for dll, name, _ in read_import_slots(pe):
+    out.setdefault(dll, []).append(name)
   return out
 
 

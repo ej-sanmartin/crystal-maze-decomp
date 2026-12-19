@@ -24,6 +24,16 @@ settings. Windows is untested. The end goal is a native build per platform
 | 12 | Title/menu, first level and full game, keyboard input, on a fresh prefix with default Mac driver settings | **[C] user-observed** |
 | 13 | Audio and sound effects work (Wine CoreAudio) | **[C] user-observed** |
 
+Native-execution research (no change to the launcher), 62 Python tests:
+
+| # | Milestone | Status |
+|---|-----------|--------|
+| 14 | Genesis3D vs `wdengine.dll`: 152 matching, 10 ABI-changed, public layout differs (padded structs); 86 Math functions behavior-tested | [C] `docs/GENESIS3D_COMPARISON.md` |
+| 15 | Type library dumped (30 interfaces, 2,158 methods); IID use per binary; `wdengine` is COM-free | [C] `docs/COM_INTERFACES.md` |
+| 16 | 17 lifting fixtures through RetDec and Ghidra: best 8 of 17 exact, 13 silent wrong results | [C] `docs/LIFTING_EXPERIMENTS.md` |
+| 17 | Fixed-base mapping: arm64 0 of 8; x86-64 non-PIE 8 of 8 | [C] `experiments/lowmap` |
+| 18 | Runtime: D3D7 fixed-function, DirectSound, 104 game files opened at startup, `prodinfo.dat` absent and ignored | [C] `docs/RUNTIME_OBSERVATIONS.md` |
+
 ## Blockers
 
 1. COM class `{FA13A9FA-...}` and its type library must be registered
@@ -43,12 +53,19 @@ settings. Windows is untested. The end goal is a native build per platform
 
 1. Launcher and packaging work is frozen. Wine stays the reference
    environment (`docs/PACKAGING.md` is a record, not a queue).
-2. Native execution: blockers and which of them are measured vs
-   untested are in `docs/NATIVE_FEASIBILITY.md`. Do not decode `WLD3`
-   payloads. Do not claim a translator failed until one has been run.
-3. Windows: the user will test on a Windows build later.
-4. Open on the reference run: `prodinfo.dat` / `settings`, which
-   driver and audio backend load, shutdown path, credits page fault.
+2. Native execution: ranked strategies and the next experiments are in
+   `docs/NATIVE_FEASIBILITY.md` §6 (third lifter, guest-address
+   translation, exception dispatch, call-site binding). Do not decode
+   `WLD3` payloads. Lifter results are for fixtures only, not the game.
+3. Windows: the user will test on a Windows build later (issue #4).
+4. Open on the reference run: shutdown path, credits page fault (not
+   reproduced in the traced runs), which `IWT*` methods are called.
+   Answered: `prodinfo.dat`/`settings`, driver and audio backend.
+
+Tracked on GitHub (ej-sanmartin/crystal-maze-decomp): #1 Ghidra export
+omits C++ imports, #2 credits page fault, #3 degenerate lock boxes, #4 Windows
+validation, #5 lifting follow-ups, #6 call-site binding, #7 Genesis3D changed
+functions, #8 `dx5drv` / ACM codecs.
 
 ## Runtime pins (downloaded into gitignored `local/tools`)
 
