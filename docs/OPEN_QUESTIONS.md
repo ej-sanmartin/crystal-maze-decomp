@@ -3,13 +3,14 @@
 Ordered roughly by value. Tags: **[U]** unknown, **[P]** probable.
 
 ## Architecture
-1. **Per-frame entry point.** Where does game logic run each frame? No
-   timer/callback registration was found in `Maze.exe`; the engine owns the
-   clock (`webdriver.dll` `SetTimer` 0x670185a0, `PeekMessage` 0x67017844,
-   `WTTimer`/`WTTicker` in `wdengine.dll`). Need the COM interface that
-   `Maze.exe` hands callbacks to (see the control created at 0x401e60). [U]
+1. **[Resolved]** Per-frame entry. DISPID `0x13ec` → `00401a60` →
+   `004015e0` → `004046f0` → `0041ac50` → `0040ec20`
+   (ARCHITECTURE.md §6). The COM methods called from inside `update`
+   are still unnamed (question 2).
 2. **COM interface/vtable layout** of the WebDriver control (method names,
-   argument types). Calling-convention labels from Ghidra are heuristics. [U]
+   argument types). Calling-convention labels from Ghidra are heuristics.
+   Game-range code contains 1,208 `call [reg+disp]` sites
+   (`docs/NATIVE_FEASIBILITY.md`). [U]
 3. **Scripting.** Level and screen logic may be data driven (`levels.wtxt`,
    `.js` files in `local_assets/`). How much logic is in the exe versus
    script/data is unmeasured. [U]
@@ -77,3 +78,15 @@ Ordered roughly by value. Tags: **[U]** unknown, **[P]** probable.
     (`.reg` text and a direct launch) exists. [U]
 20. **Is `settings` (0 bytes in the shipped install) a blocker?** The reader
     at `0x404a90` is tolerant of it so far; not proven. [U]
+
+## Native execution
+See `docs/NATIVE_FEASIBILITY.md` for the measured blockers.
+21. **Static translation.** No lifter has been run on the unpacked image.
+    x87, MMX (audio library), and MSVC EH are present. Whether a given
+    tool lowers them is [U].
+22. **Genesis3D drop-in.** `webdriver.dll` imports 186 `wdengine.dll`
+    symbols, and that DLL exports `WTTimer` / `WTTicker` /
+    `geWorld_AddWTPortal`. Not compared to any public Genesis3D header. [U]
+23. **Which audio backend and which `dx*drv` the played session used.**
+    Sound and rendering worked. waveOut vs DirectSound vs ASIO, and
+    `dx5drv` vs `dx7drv`, were not recorded. [U]

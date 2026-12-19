@@ -89,6 +89,9 @@ python3 tools/launch/cmr_launch.py validate|setup-runtime|stage|register|build-h
   sandbox. Use `wineserver -k` (never `pkill`) to flush the registry, avoid
   `+relay` in `WINEDEBUG`, and keep waits long: tool calls can take minutes,
   so use generous `timeout` values.
+- The Wine launcher is the reference environment. Do not rewrite it or
+  pursue the packaging gaps in `docs/PACKAGING.md` unless the user asks.
+  Native-execution limits are in `docs/NATIVE_FEASIBILITY.md`.
 - `register` also registers the WebDriver type library (needed for game
  events; without it the window stays black) via `local/tools/regtlb.exe`,
  built from `tools/launch/regtlb/regtlb.c` with `ziglang` in `local/venv`.

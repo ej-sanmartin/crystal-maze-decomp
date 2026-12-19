@@ -21,6 +21,7 @@ Rules of the project (details in `AGENTS.md`):
 | `docs/FILE_FORMATS.md` | Container grammar, font table, settings file |
 | `docs/ANALYSIS_LOG.md` | Chronological log, including failed approaches |
 | `docs/OPEN_QUESTIONS.md` | What is still unknown |
+| `docs/NATIVE_FEASIBILITY.md` | Blockers for native execution, static recompilation, recovered code, middleware |
 | `tools/binary_inspection/` | Generic bounds-checked PE/hex/entropy tooling (Python) |
 | `tools/analysis/` | Inventory, resource survey, Ghidra wrapper/scripts/query |
 | `tests/` | Unit tests on synthetic, in-memory fixtures |
@@ -40,6 +41,11 @@ Rules of the project (details in `AGENTS.md`):
   (about 45% of its code). [C]
 - Game data uses proprietary `WLD3.<kind>` text-header containers with an
   encoded payload. Header grammar validated on all 347 files. [C]
+- Native execution without Wine has measured obstacles: x87 and MSVC
+  exception handling, unnamed COM virtual calls, stripped relocations
+  in `Maze.exe`, and encoded `WLD3` payloads. No static translator has
+  been run, so a tool failure is not claimed. See
+  `docs/NATIVE_FEASIBILITY.md`. [C for the measurements]
 
 ## Reproduce
 

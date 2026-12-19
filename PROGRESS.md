@@ -41,15 +41,14 @@ settings. Windows is untested. The end goal is a native build per platform
 
 ## Next actions
 
-1. Windows: the user will test on a Windows build later; native macOS
-   build in progress (user-driven, no Wine).
-   Packaging gaps (user chose a double-click `.app`/Windows launcher):
-   `docs/PACKAGING.md`.
-2. Phase 3 for the native build: use the documented state machine and
-   events (`docs/ARCHITECTURE.md` 6) to feed `experiments/core` and the
-   viewer; file-format headers only, never decode WLD3 payloads.
-3. Open: `+reg` reads, `prodinfo.dat`/`settings`, shutdown path.
-4. Phase 4 QoL options stay separate and opt-in (none added yet).
+1. Launcher and packaging work is frozen. Wine stays the reference
+   environment (`docs/PACKAGING.md` is a record, not a queue).
+2. Native execution: blockers and which of them are measured vs
+   untested are in `docs/NATIVE_FEASIBILITY.md`. Do not decode `WLD3`
+   payloads. Do not claim a translator failed until one has been run.
+3. Windows: the user will test on a Windows build later.
+4. Open on the reference run: `prodinfo.dat` / `settings`, which
+   driver and audio backend load, shutdown path, credits page fault.
 
 ## Runtime pins (downloaded into gitignored `local/tools`)
 

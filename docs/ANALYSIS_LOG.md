@@ -174,3 +174,30 @@ Outcomes in order. Detail and evidence: `PROGRESS.md`, `docs/COMPATIBILITY.md`.
 - **Debugger attempts:** `winedbg` crashes with a page fault in this wow64
   build (also with `--file`); `lldb` attach needs macOS Developer Mode,
   which was left disabled. Static RE plus `+reg` found the cause instead.
+
+## Native-execution feasibility (18 Dec 2026)
+
+Read-only. The Ghidra project and `local/analysis/ghidra_export/` were
+not modified, re-imported, or deleted. The launcher was not modified.
+No lifter was executed. No `WLD3` payload was decoded. Write-up:
+`docs/NATIVE_FEASIBILITY.md`.
+
+Measurements (export TSVs, PE data directories, `objdump --arch-name=x86`):
+
+- `Maze_unpacked.exe` characteristics `0x10f` (`RELOCS_STRIPPED`);
+  reloc directory size 0. Engine DLLs have reloc directories and
+  distinct preferred bases.
+- Game-range functions (`00404080`–`0042c820`): 1,386 x87 ops, 649
+  `%fs` accesses, 1,208 `call [reg+disp]`, 42 `call reg`, 562
+  `call [abs]`. Audio-range functions: 577 MMX uses (`pmaddwd`,
+  `packssdw`, …) and 2,842 x87 ops. `wdengine.dll`: 21,349 x87 ops,
+  no MMX, 69 SSE ops in `662701d6`–`662706aa`.
+- Game code reaches the audio library only through nine functions in
+  `00430070`–`004303e0`. Decompiled C exists for 30 of 2,356 Maze
+  functions. `classes.tsv` is empty.
+- `webdriver.dll` imports 186 `wdengine.dll` symbols by name,
+  including `geWorld_AddWTPortal`. `wdengine.dll` exports `WTTimer`,
+  `WTTicker`, `WTMutex`, `WTProfiler`.
+
+Not done, so not claimed: any translator failing, a Genesis3D header
+match, which `dx*drv` and which audio backend the played session used.
