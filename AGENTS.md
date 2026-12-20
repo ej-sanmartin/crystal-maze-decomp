@@ -62,8 +62,8 @@ Static reverse engineering and research on *Crystal Maze* (2003, WildTangent,
 - Ghidra pseudocode is imperfect. Do not invent semantics without evidence.
   Tag claims **[C]** confirmed, **[P]** probable, **[U]** unknown, and cite
   addresses (VA, 8 hex digits, e.g. `00455cba`).
-- Record failed approaches in `docs/ANALYSIS_LOG.md` and unknowns in
-  `docs/OPEN_QUESTIONS.md`.
+- Record failed approaches in `docs/analysis_log/` (index:
+  `docs/ANALYSIS_LOG.md`) and unknowns in `docs/OPEN_QUESTIONS.md`.
 - Keep files under 300 lines; flag any that grow past it.
 
 ### Tooling
