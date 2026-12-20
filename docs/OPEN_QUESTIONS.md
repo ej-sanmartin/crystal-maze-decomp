@@ -161,3 +161,29 @@ See `docs/NATIVE_FEASIBILITY.md` for the measured blockers.
   adopted as-is, not checked on Windows [P].
 - Registry enumeration order and name case differ from Windows (see
   `docs/NATIVE_APP.md`) [C].
+
+## Sprint 4
+
+- Can Wine's lifted `msvcp60.dll` stand in for the game's? Strings pass 20/20
+  records; exceptions across the boundary, iostream/locale and the
+  licensing/bundling question are open (`docs/MSVCP60.md`) [U].
+- Windows semantics of msvcrt behaviours matched to Wine only: scanf EOF
+  rules, `_wcsicmp` difference value, `_stat` layout, `%p` width, decimal
+  tie rounding [U for real Windows].
+- Host libm vs the CRT for `sin`, `cos`, `exp`, `log`, `log10`, `pow` in the
+  last bit; msvcrt's math is not the UCRT's correctly rounded one [U].
+- Deliberate gaps: `__setusermatherr` handlers are never called,
+  `_XcptFilter` returns 0, `_tzset` is a no-op, `operator new` never
+  throws, non-finite `printf` under msvcrt is fatal, `_wcsicmp` folds ASCII
+  only [P].
+- `InitializeCriticalSectionEx` ignores its flags (a DebugInfo block is
+  always allocated) [C].
+- Is `liberty` conflict-free with patches 0003-0017? Not diffed
+  (`docs/UPSTREAM_REVIEW.md`) [U].
+- Remaining census gaps ranked by call sites are in
+  `docs/COMPAT_CENSUS.md`; how many are on the live path of `Maze.exe` is [U].
+- A long-running background `cmr-native --group all` (started before the
+  final rebuild) crashed once on `ddraw::FormatFromPixelFormat` (unsupported
+  pixel format, a named fatal). It did not reproduce on the current build
+  (`--group all` completes; smoke 18/18); the cause was not identified [U].
+- Windows hardware validation of everything above: not run.

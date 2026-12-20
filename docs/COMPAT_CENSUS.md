@@ -45,9 +45,17 @@ in five images (235 FuncInfo magics in `Maze.exe`), `_except_handler3`,
 216 implemented, 15 partial, 46 stub, 39 alias candidates, 231 name
 missing, 164 in unmodelled DLLs, 1123 internal (cross-archive).
 Unmodelled DLLs: msvcp60, wininet, shlwapi, msacm32, avifil32, atl,
-dinput, iphlpapi. Name-missing hot spots: msvcrt (119 names, 80 without
-any HLE DLL), kernel32 (77), winmm (36 of 44), gdi32 (27 of 42), user32
-(25), advapi32 (22), oleaut32 (14), ole32 (14).
+iphlpapi (dinput is modelled since patch 0024). Name-missing hot spots,
+Sprint 4 end: kernel32 73 (plus 24 stubs), winmm 37, gdi32 27, user32 22,
+advapi32 17, ole32 11, ddraw 7, shell32 9, oleaut32 6, ws2_32 5, msvcrt 9.
+msvcrt went from 119 names without a handler to 15 (9 missing, 3 partial,
+3 stub: `type_info` dtor, `terminate`, `_purecall`, `_tempnam`,
+`_beginthread`, `raise`, `_setjmp3`, ...).
+
+Sprint 4 deltas (baseline diff): HLE entries implemented 972 to 1172,
+game imports verified by a fixture 22 to 50, regfix 3727 to 4314 records,
+interop suite (new) 390 records, synth 126 to 198, stage0/offscreen 38 to
+90. 160 gaps resolved or changed, 20 new or changed.
 
 Priority table (unique names): P0 398 (151 missing, 163 in unmodelled DLLs,
 39 alias, 10 partial, 35 stub), P1 24, P2 12, P3 13, P4 95.
@@ -57,14 +65,15 @@ Priority table (unique names): P0 398 (151 missing, 163 in unmodelled DLLs,
 1. **32-bit C++ exception handling [C], closed for the fixtures in
    Sprint 3** (patch 0013; gaps in `docs/OPEN_QUESTIONS.md`). Five images use
    `__CxxFrameHandler`/`_CxxThrowException`; not yet run on a real image.
-2. **msvcrt/msvcp60 ABI.** 119 plus 52 names, 696 and 934 call sites, no HLE
-   DLL; MSVC6 STL mangled names. msvcrt can partly alias ucrtbase [P].
+2. **msvcp60 ABI.** 52 names, 934 call sites, no HLE; MSVC6 STL mangled
+   names. A lifted Wine `msvcp60.dll` passes 20/20 string records
+   (`docs/MSVCP60.md`). msvcrt is now mostly covered (15 names left).
 3. **Win32 breadth** (kernel32, user32, advapi32, gdi32, winmm, oleaut32,
    ole32): many small P0 names; unknown how many are on the live path.
 4. **Legacy DirectDraw v1 interfaces and `IDirectDrawClipper`** [C]: seen
    thousands of times in the trace (`IDirectDrawSurface::Blt` 2451,
    `IDirectDrawClipper::GetClipList` 2740). `IDirectDrawClipper` itself is
-   implemented since Sprint 3 (patch 0016); the v1 interfaces are not). `TestCooperativeLevel` (11971
+   implemented since Sprint 3 (patch 0016); the v1 interfaces are implemented since patch 0021). `TestCooperativeLevel` (11971
    calls) and `IDirect3DVertexBuffer7::Unlock` (7314) are stubs; DirectSound
    `Lock` is partial (4671).
 5. **Out of scope by rule:** `wtap.dll` (protection layer, documented not

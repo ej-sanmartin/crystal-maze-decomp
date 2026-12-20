@@ -21,7 +21,7 @@ sources, the lifter or `--track-eip` change; CMake/Ninja does the rest.
 `--open` launches through Finder (`open`), as double-clicking does.
 
 Other commands: `verify` (arm64, `@rpath`/bundle dependencies, signature),
-`test` (14-check smoke suite), `symbolicate <crash>`, `lldb`.
+`test` (18-check smoke suite), `symbolicate <crash>`, `lldb`.
 
 Direct launch: `local/build/native/Release/CMRNative.app/Contents/MacOS/cmr-native`.
 
@@ -88,20 +88,27 @@ group; `--preflight` stops at `runtime.dispatch` by design.
 
 ## Unresolved (generic runtime)
 
-- **DirectDraw v1**: `DirectDrawCreate` and the v1 interfaces
-  (`DDSURFACEDESC` size 108, `SetDisplayMode` with 3 arguments) are not
-  implemented; the import is fatal and named [C].
+- DirectDraw v1 is implemented (patch 0021, 96 Wine-exact `dd1_*`
+  records); anything outside those records is fatal and named [C].
 - Clipper bound to a window (`SetHWnd`): `GetClipList` and
   `IsClipListChanged` report `DDERR_UNSUPPORTED` (the window's visible
   region is not modelled) [C].
 - C++ EH gaps: a `try` inside a catch handler of the same frame, pointer
   conversions in matching, exception specifications, `/EHa` translation,
   `terminate` handlers. See `docs/OPEN_QUESTIONS.md`.
-- msvcrt: no locale, stdio, `printf`/`scanf`, `strtod`, `qsort`, heap or
-  `msvcp60` (C++ library) implementations beyond the above [U].
+- msvcrt: broad since Sprint 4 (startup, exit, math, stdio, strings, files;
+  patches 0027-0033). Gaps: wide-character `printf`, locale beyond "C",
+  `__setusermatherr` handlers (never called), `_tzset` (no-op). `msvcp60`
+  has no HLE; reuse of Wine's is measured in `docs/MSVCP60.md` [U].
 - Registry keeps lower-case names and sorts enumeration by name; Windows
   keeps the case and lists values in creation order [C].
 - Direct3D 7 vertex-buffer synchronization, DirectSound lock/playback and
   windowed/offscreen paths are covered by the synthetic records only.
 - The census still lists P0 gaps in kernel32/user32/gdi32/winmm/ole32 that
   the synthetic workload never calls (`docs/COMPAT_CENSUS.md`).
+
+## Troubleshooting
+
+If `test` or `run` hangs after an app was killed, macOS shows a hidden
+"reopen windows" prompt. Disable it with
+`defaults write dev.cmr.native ApplePersistenceIgnoreState YES`.

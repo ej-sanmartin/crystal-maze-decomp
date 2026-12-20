@@ -63,8 +63,10 @@ what it shows and what is unresolved.
 
 1. Launcher and packaging work is frozen. Wine stays the reference
    environment (`docs/PACKAGING.md` is a record, not a queue).
-2. Native execution: next milestone in `docs/NATIVE_APP.md` (DirectDraw v1,
-   msvcrt/msvcp60 breadth, first lifted run of a real image). Do not decode `WLD3` payloads.
+2. Native execution: Sprint 4 closed DirectDraw v1, COM/typelibs, input,
+   sync and msvcrt breadth (patches 0017-0034; `docs/UPSTREAM_REVIEW.md`).
+   Next: decide on lifting Wine's `msvcp60.dll` (`docs/MSVCP60.md`), then
+   the first lifted run of a real image. Do not decode `WLD3` payloads.
    The census lifted the game images locally; nothing was executed.
 3. Windows: validation tooling is ready (`docs/WINDOWS_VALIDATION.md`);
    not run on hardware yet (issue #4).

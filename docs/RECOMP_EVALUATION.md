@@ -154,16 +154,17 @@ original DLLs (this app does not import any).
 | Suite | Records | Exact | Close | Known | Silent wrong | Missing |
 |---|---:|---:|---:|---:|---:|---:|
 | `fixall` (17 fixtures) | 251 | 251 | 0 | 0 | 0 | 0 |
-| `regfix` | 3727 | 3720 | 4 | 3 | 0 | 0 |
-| `synth` (all groups) | 126 | 126 | 0 | 0 | 0 | 0 |
-| `synth_stage0` (repro, fixed) | 38 | 38 | 0 | 0 | 0 | 0 |
-| `synth_offscreen` (repro, fixed) | 38 | 38 | 0 | 0 | 0 | 0 |
+| `regfix` | 4314 | 4306 | 4 | 4 | 0 | 0 |
+| `interop` (Sprint 4) | 390 | 390 | 0 | 0 | 0 | 0 |
+| `synth` (all groups) | 198 | 198 | 0 | 0 | 0 | 0 |
+| `synth_stage0` (repro, fixed) | 90 | 90 | 0 | 0 | 0 | 0 |
+| `synth_offscreen` (repro, fixed) | 90 | 90 | 0 | 0 | 0 | 0 |
 
 Baselines on the same 17 fixtures (`NATIVE_FEASIBILITY.md` §2a): Ghidra
 and RetDec lifts reproduced at most 8 of 17 kernels exactly, with silent
 wrong results. x86recomp: 17 of 17 kernels, 251 of 251 records.
 
-The 4 close and 3 known are the declared divergences in
+The 4 close and 4 known are (the 4th known is `tan(e)`, an FPTAN limit) the declared divergences in
 `known_divergences.json`: x87 transcendental last-bit differences (the
 reference is Rosetta 2, not an x87) and three MMX cases where Rosetta does
 not alias MMX onto the x87 stack or reports a wrong FNSTENV tag; the last
@@ -171,3 +172,8 @@ two pin the architectural value with `expect`. The five `ExceptionAddress`
 divergences of sprint 1 are fixed. Real-x87 and Windows references are
 still [U] until `windows_bundle.py` output has been run on Windows (see
 `WINDOWS_VALIDATION.md`; not run yet).
+
+Sprint 4 added 18 patches (0017-0034): import diagnostics, COM and type
+libraries, DirectDraw v1, input, sync, watchdog, `HLE_ALIAS` and msvcrt
+breadth, each with a Wine-diffed test (`tools/recomp/patches/tests.json`).
+See `docs/UPSTREAM_REVIEW.md` (no migration) and `docs/MSVCP60.md`.
