@@ -76,19 +76,36 @@ def patches():
   return sorted(os.path.join(d, p) for p in os.listdir(d) if p.endswith(".patch"))
 
 
+GIT_ID = ["-c", "user.name=cmr-research", "-c",
+          "user.email=noreply@example.invalid"]
+
+
 def apply_patches():
-  """Applies tools/recomp/patches/*.patch to the pinned clone (idempotent)."""
+  """Puts the clone on branch `cmr` = pin + tools/recomp/patches (git am).
+
+  An existing `cmr` branch is kept as is: it may hold newer work than the
+  exported patches (see `export-patches`)."""
+  pin = PINS["frameworks"]["x86recomp"]["rev"]
+  have = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "cmr"],
+                        cwd=FW, capture_output=True).returncode == 0
+  if have:
+    n = subprocess.check_output(["git", "rev-list", "--count",
+                                 f"{pin}..cmr"], cwd=FW, text=True).strip()
+    sh(["git", "checkout", "--quiet", "cmr"], cwd=FW)
+    print(f"branch cmr kept: {n} commits over the pin")
+    return
+  sh(["git", "checkout", "--quiet", "-b", "cmr", pin], cwd=FW)
   for p in patches():
-    fwd = subprocess.run(["git", "apply", "--check", p], cwd=FW,
-                         capture_output=True)
-    if fwd.returncode == 0:
-      sh(["git", "apply", p], cwd=FW)
-      continue
-    rev = subprocess.run(["git", "apply", "-R", "--check", p], cwd=FW,
-                         capture_output=True)
-    if rev.returncode != 0:
-      sys.exit(f"patch {p} neither applies nor is applied")
-    print("already applied:", os.path.basename(p))
+    sh(["git"] + GIT_ID + ["am", "--quiet", p], cwd=FW)
+
+
+def cmd_export_patches(_args):
+  """Regenerates tools/recomp/patches from the commits of branch `cmr`."""
+  pin = PINS["frameworks"]["x86recomp"]["rev"]
+  for p in patches():
+    os.remove(p)
+  sh(["git", "format-patch", "--quiet", "--no-signature", "-o",
+      os.path.join(HERE, "patches"), f"{pin}..cmr"], cwd=FW)
 
 
 def cmd_setup(args):
@@ -96,7 +113,7 @@ def cmd_setup(args):
   pin = PINS["frameworks"]["x86recomp"]
   if not os.path.isdir(FW):
     sh(["git", "clone", pin["url"], FW])
-  sh(["git", "checkout", "--quiet", pin["rev"]], cwd=FW)
+  sh(["git", "fetch", "--quiet", "--tags", "origin"], cwd=FW, check=False)
   apply_patches()
   sh(["cmake", "-S", FW, "-B", FW_BUILD] + COMMON)
   sh(["cmake", "--build", FW_BUILD, "-j8"])
@@ -134,6 +151,8 @@ def cmd_lift(args):
          args.manifest or empty]
   for dll, d in zip(args.module, syms[1:]):
     cmd += ["--module", dll, "--symbols", d, "--manifest", empty]
+  if args.track_eip:
+    cmd.append("--track-eip")
   cmd += ["--out", gen]
   sh(cmd)
   reg = load_registry()
@@ -207,12 +226,15 @@ def main():
   sub = ap.add_subparsers(dest="cmd", required=True)
   p = sub.add_parser("setup")
   p.add_argument("--no-tests", action="store_true")
+  sub.add_parser("export-patches")
   p = sub.add_parser("lift")
   p.add_argument("app")
   p.add_argument("exe")
   p.add_argument("--module", action="append", default=[])
   p.add_argument("--libs", default="")
   p.add_argument("--manifest")
+  p.add_argument("--track-eip", action="store_true",
+                 help="lifter: report the faulting EIP of access violations")
   p = sub.add_parser("build")
   p.add_argument("apps", nargs="*")
   p = sub.add_parser("ref")
@@ -233,7 +255,7 @@ def main():
       p.add_argument("app")
     p.add_argument("rest", nargs=argparse.REMAINDER)
   args = ap.parse_args()
-  return globals()["cmd_" + args.cmd](args) or 0
+  return globals()["cmd_" + args.cmd.replace("-", "_")](args) or 0
 
 
 if __name__ == "__main__":

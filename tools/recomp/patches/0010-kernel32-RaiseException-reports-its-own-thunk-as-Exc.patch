@@ -1,0 +1,29 @@
+From 013e2725790e4b4d4317ae408a2edf2ffc9d79db Mon Sep 17 00:00:00 2001
+From: cmr-research <noreply@example.invalid>
+Date: Sat, 19 Dec 2026 23:37:29 -0500
+Subject: [PATCH 10/11] kernel32: RaiseException reports its own thunk as
+ ExceptionAddress
+
+Windows reports an address inside the module that exports RaiseException,
+never the caller's return address. Use the function's thunk (outside the
+guest image), so a handler that classifies the address sees a system
+address, as natively.
+---
+ src/runtime/hle/kernel32_seh.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/runtime/hle/kernel32_seh.cpp b/src/runtime/hle/kernel32_seh.cpp
+index 637811d..15e962f 100644
+--- a/src/runtime/hle/kernel32_seh.cpp
++++ b/src/runtime/hle/kernel32_seh.cpp
+@@ -125,7 +125,9 @@ HLE64("kernel32.dll", RaiseException, 4) {
+     return c.rax;
+   }
+   uint32_t code = Arg(c, 0), flags = Arg(c, 1), n = Arg(c, 2), args = Arg(c, 3);
+-  uint32_t eip = Rd32(c.esp);  // return address: where Windows reports it
++  // Windows reports an address inside the exporting module (KERNELBASE),
++  // never in the caller's image: use the function's own thunk.
++  uint32_t eip = ThunkFor("kernel32.dll", "RaiseException");
+   uint32_t params[15] = {};
+   for (uint32_t i = 0; i < std::min<uint32_t>(n, 15); i++) params[i] = Rd32(args + 4 * i);
+   if (!DispatchException(c, code, flags & kExceptionNoncontinuable, n, params, eip))

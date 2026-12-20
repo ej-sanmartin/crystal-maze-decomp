@@ -1,56 +1,19 @@
-diff --git a/src/runtime/dispatch.cpp b/src/runtime/dispatch.cpp
-index 2c6a3af..dac35e4 100644
---- a/src/runtime/dispatch.cpp
-+++ b/src/runtime/dispatch.cpp
-@@ -170,6 +170,7 @@ const bool kFatalReportSet = (g_fatal_report = FatalReport, true);
- // functions are named f_<guest va>) and exits.
- namespace hle {
- bool RaiseAccessViolation(Ctx& c, bool write, uint32_t addr);
-+bool RaiseGuestException(Ctx& c, uint32_t code, uint32_t eip);
- extern thread_local int t_hle_depth;
- }
- 
-@@ -406,9 +407,17 @@ void Trap(Ctx& c, uint32_t va) {
-   FatalF("breakpoint/trap instruction at %08X", va);
- }
- 
-+bool g_lift_never = false;
-+void LiftNeverReached() { FatalF("lifted code reached a path that never runs"); }
-+
- void RaiseDivideError(Ctx& c, uint32_t va) {
--  (void)c;
--  FatalF("integer divide error (#DE) at %08X", va);
-+  // STATUS_INTEGER_DIVIDE_BY_ZERO (also what Windows reports for the
-+  // INT_MIN / -1 overflow, which is the same #DE) goes to the guest's SEH
-+  // chain. A handler that unwinds (__except) never returns here.
-+  if (!hle::RaiseGuestException(c, 0xC0000094u, va))
-+    FatalF("unhandled integer divide error (#DE) at %08X", va);
-+  FatalF("a handler continued execution after #DE at %08X: re-executing the "
-+         "instruction is not supported", va);
- }
- 
- // The x64 guest CPU (ARCHITECTURE.md, "64-bit guests"): AMD family 16h
-diff --git a/src/runtime/hle/kernel32_seh.cpp b/src/runtime/hle/kernel32_seh.cpp
-index db1da39..1e3cc5c 100644
---- a/src/runtime/hle/kernel32_seh.cpp
-+++ b/src/runtime/hle/kernel32_seh.cpp
-@@ -224,6 +224,14 @@ bool RaiseAccessViolation(Ctx& c, bool write, uint32_t addr) {
-   return cont;
- }
- 
-+// A synchronous exception raised by lifted code itself (#DE from div/idiv):
-+// walks the guest SEH chain with the spilled registers. Returns true if a
-+// handler asked to continue execution (the caller decides what that means:
-+// re-executing the instruction is not supported).
-+bool RaiseGuestException(Ctx& c, uint32_t code, uint32_t eip) {
-+  return DispatchException(c, code, 0, 0, nullptr, eip);
-+}
-+
- bool EnsureReadable(Ctx& c, gaddr va, uint64_t len) {
-   if (!len) return true;
-   GuestMemory& mem = g_proc->mem;
+From 8f2af8a22482da7a51506f15a24f3c38b34c2f4c Mon Sep 17 00:00:00 2001
+From: cmr-research <noreply@example.invalid>
+Date: Sat, 19 Dec 2026 00:51:21 -0500
+Subject: [PATCH 01/11] lifter: lift MMX instructions, aliased onto the x87
+ stack
+
+Adds src/runtime/mmx.h (tag word, EMMS, 64-bit lane ops).
+---
+ src/runtime/lifted.h  |   1 +
+ src/runtime/mmx.h     | 193 ++++++++++++++++++++++++++++++++++++++++++
+ tools/lifter/emit.cpp |  80 +++++++++++++++++
+ 3 files changed, 274 insertions(+)
+ create mode 100644 src/runtime/mmx.h
+
 diff --git a/src/runtime/lifted.h b/src/runtime/lifted.h
-index 5641814..1b80fdd 100644
+index 5641814..3adcadc 100644
 --- a/src/runtime/lifted.h
 +++ b/src/runtime/lifted.h
 @@ -8,6 +8,7 @@
@@ -61,57 +24,6 @@ index 5641814..1b80fdd 100644
  #include "runtime/sse.h"
  #include "runtime/x87.h"
  
-@@ -70,8 +71,20 @@ void Xgetbv(Ctx& c);                           // ecx in, edx:eax out
- void Cpuid(Ctx& c);                            // eax/ecx in, eax..edx out
- uint64_t Rdtsc(Ctx& c);
- 
-+extern bool g_lift_never;     // always false; see LIFT_MAY_UNWIND
-+void LiftNeverReached();      // not noexcept on purpose
-+
- namespace lift {
- 
-+// A function that clang can prove makes no throwing call is marked
-+// nounwind, and its callers' try blocks then drop the call from the
-+// call-site table: a guest fault inside it (an access violation delivered
-+// to an SEH frame further up) could not be caught. Every lifted function
-+// and every out-of-line access (RdT/WrT) therefore holds a call that may
-+// throw, on a path that never runs.
-+#define LIFT_MAY_UNWIND                                  \
-+  if (__builtin_expect(::recomp::g_lift_never, 0)) ::recomp::LiftNeverReached();
-+
- // ---- memory -----------------------------------------------------------
- template <typename T>
- inline T Rd(const uint8_t* b, uint32_t a) {
-@@ -94,6 +107,29 @@ template <typename T>
- inline void Wr(uint8_t* b, uint64_t a, T v) {
-   std::memcpy(b + a, &v, sizeof(T));
- }
-+// Out-of-line forms for functions with a try/catch (lifter/emit.cpp,
-+// MakeFaultsCatchable): a faulting access must sit in a callee for the
-+// unwinder to reach the caller's catch.
-+template <typename T>
-+__attribute__((noinline)) T RdT(const uint8_t* b, uint32_t a) {
-+  LIFT_MAY_UNWIND
-+  return Rd<T>(b, a);
-+}
-+template <typename T>
-+__attribute__((noinline)) void WrT(uint8_t* b, uint32_t a, T v) {
-+  LIFT_MAY_UNWIND
-+  Wr<T>(b, a, v);
-+}
-+template <typename T>
-+__attribute__((noinline)) T RdT(const uint8_t* b, uint64_t a) {
-+  LIFT_MAY_UNWIND
-+  return Rd<T>(b, a);
-+}
-+template <typename T>
-+__attribute__((noinline)) void WrT(uint8_t* b, uint64_t a, T v) {
-+  LIFT_MAY_UNWIND
-+  Wr<T>(b, a, v);
-+}
- inline x87::F80 RdF80(const uint8_t* b, uint64_t a) {
-   x87::F80 v;
-   std::memcpy(&v.sig, b + a, 8);
 diff --git a/src/runtime/mmx.h b/src/runtime/mmx.h
 new file mode 100644
 index 0000000..fd1c052
@@ -312,7 +224,7 @@ index 0000000..fd1c052
 +
 +}  // namespace recomp::mmx
 diff --git a/tools/lifter/emit.cpp b/tools/lifter/emit.cpp
-index 6d451b9..00d5c36 100644
+index 6d451b9..e072a89 100644
 --- a/tools/lifter/emit.cpp
 +++ b/tools/lifter/emit.cpp
 @@ -193,6 +193,34 @@ const char* X87OpName(ZydisMnemonic m) {
@@ -422,63 +334,4 @@ index 6d451b9..00d5c36 100644
 +  if (d_.meta.isa_ext == ZYDIS_ISA_EXT_MMX) return EmitMmx();
    if (IsSse(d_)) return EmitSse();
    if (d_.meta.category == ZYDIS_CATEGORY_STRINGOP) return EmitString();
- 
-@@ -2939,16 +3019,49 @@ void InsnEmitter::Emit() {
- 
- std::string FnName(uint64_t va) { return Fmt("f_%08llX", U(va)); }
- 
-+namespace {
-+void ReplaceAll(std::string* s, size_t from, const std::string& a,
-+                const std::string& b) {
-+  for (size_t i = s->find(a, from); i != std::string::npos;
-+       i = s->find(a, i + b.size()))
-+    s->replace(i, a.size(), b);
-+}
-+
-+// A function with a try/catch (an SEH frame, a setjmp caller) must catch
-+// faults in the code it covers, but clang's call-site table has no entry
-+// for a plain load or store (and none for a lifted callee inlined into it),
-+// so the host unwinder would terminate. Inside such a function every guest
-+// access and every call to another lifted function goes through an
-+// out-of-line (noinline) callee, which the table does cover; the faulting
-+// instruction then sits in a frame that has no handler of its own.
-+void MakeFaultsCatchable(std::string* o, size_t from) {
-+  ReplaceAll(o, from, "::recomp::lift::Rd<", "::recomp::lift::RdT<");
-+  ReplaceAll(o, from, "::recomp::lift::Wr<", "::recomp::lift::WrT<");
-+  // Calls: "f_XXXXXXXX(c);" -> "[[clang::noinline]] f_XXXXXXXX(c);"
-+  // (a `return f_X(c);` keeps the attribute in front of the return).
-+  for (size_t i = o->find("f_", from); i != std::string::npos;
-+       i = o->find("f_", i + 2)) {
-+    if (i > 0 && ((*o)[i - 1] == '_' || isalnum((*o)[i - 1]))) continue;
-+    if (o->compare(i + 10, 4, "(c);") != 0) continue;
-+    size_t b = i;
-+    if (i >= 7 && o->compare(i - 7, 7, "return ") == 0) b = i - 7;
-+    o->insert(b, "[[clang::noinline]] ");
-+    i += 20;
-+  }
-+}
-+}  // namespace
-+
- void Emitter::EmitFunction(const Function& f, std::string* out,
-                            std::set<uint64_t>* refs, EmitStats* stats) {
-   std::string& o = *out;
-+  const size_t fn_start = o.size();
-   auto nm = p_.names.find(f.entry);
-   o += "// " + (nm != p_.names.end() ? nm->second : FnName(f.entry)) + "\n";
-   // A replaced function keeps its lifted body under another name, for the
-   // replacement to call or be diffed against; every call site still
-   // reaches f_X, which the game project defines.
-   o += "void " + FnName(f.entry) + (p_.replaced.count(f.entry) ? "_lifted" : "") +
--       "(::recomp::Ctx& c) {\n  LIFT_ENTER\n";
-+       "(::recomp::Ctx& c) {\n  LIFT_ENTER\n  LIFT_MAY_UNWIND\n";
-   // Functions that register an SEH frame (write fs:[0]) can be resumed into
-   // by their __except blocks, and setjmp callers by longjmp; see
-   // GuestResume.
-@@ -3046,6 +3159,7 @@ void Emitter::EmitFunction(const Function& f, std::string* out,
-          "    ::recomp::Resume(c, r);\n"
-          "    return;\n"
-          "  }\n";
-+  if (resumable) MakeFaultsCatchable(&o, fn_start);
-   o += "}\n\n";
- }
  

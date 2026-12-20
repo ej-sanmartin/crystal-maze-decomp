@@ -74,6 +74,18 @@ static NOINLINE uint32_t tag_word_after_mmx(int do_emms) {
   __asm__ volatile("emms");
   return env[8] | (env[9] << 8) | ((uint32_t)env[4] << 16);  // tag word, status low byte
 }
+// All eight MMX registers written: each holds exponent 0xFFFF, so FNSTENV
+// rebuilds every tag as "special" (10b): 0xAAAA, whatever was there before.
+static NOINLINE uint32_t tag_all_written(void) {
+  uint8_t env[28];
+  uint64_t v = 0x1122334455667788ull;
+  __asm__ volatile(
+      "fninit; movq %1,%%mm0; movq %1,%%mm1; movq %1,%%mm2; movq %1,%%mm3\n\t"
+      "movq %1,%%mm4; movq %1,%%mm5; movq %1,%%mm6; movq %1,%%mm7\n\t"
+      "fnstenv %0; fldenv %0; emms"
+      : "=m"(env) : "m"(v) : "mm0", "mm1", "mm2", "mm3", "mm4", "mm5", "mm6", "mm7");
+  return env[8] | (env[9] << 8);
+}
 // 8 x87 loads fill R0..R7 with 1.0; the MMX view of every register is
 // then the significand 0x8000000000000000.
 static NOINLINE uint64_t alias_x87_to_mmx(void) {
@@ -116,6 +128,7 @@ void run_mmx(void) {
     }
   emit("mmx_tag_no_emms", 0, tag_word_after_mmx(0), 12);
   emit("mmx_tag_after_emms", 0, tag_word_after_mmx(1), 12);
+  emit("mmx_tag_all_written", 0, tag_all_written(), 8);
   emit("mmx_alias_x87", 0, alias_x87_to_mmx(), 16);
   emit("mmx_fpu_after_emms", 0, fpu_after_emms(), 16);
   for (int i = 0; i < 4; i++) emit("mmx_movd", vec[i], movd_forms((uint32_t)vec[i + 4]), 16);

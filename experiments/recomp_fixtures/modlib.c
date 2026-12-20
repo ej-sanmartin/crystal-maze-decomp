@@ -18,6 +18,18 @@ EXPORT int32_t a_chain(int32_t x) {
   int32_t (*compute)(int32_t) = (int32_t(*)(int32_t))GetProcAddress(b, "b_compute");
   return compute(x) + 7;
 }
+// Faults raised in this DLL's code, for handlers in the exe's SEH chain.
+EXPORT int32_t a_fault(int what, volatile int32_t* p, int32_t d) {
+  return what == 0 ? 100 / d : *p;
+}
+// The DLL calls an object the exe implements (COM-style, two interfaces).
+typedef struct iface { const struct ivt* vt; } iface;
+struct ivt { int32_t (WINAPI_* add)(iface*, int32_t); int32_t (WINAPI_* get)(iface*); };
+EXPORT int32_t a_use_iface(iface* p, int32_t n) {
+  int32_t s = 0;
+  for (int32_t i = 1; i <= n; i++) s += p->vt->add(p, i);
+  return s * 100 + p->vt->get(p);
+}
 int WINAPI_ mod_entry(void* h, uint32_t reason, void* r) {
   (void)h; (void)r;
   if (reason == 1) a_attach_count++;

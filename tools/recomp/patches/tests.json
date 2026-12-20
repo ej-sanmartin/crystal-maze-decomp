@@ -1,0 +1,71 @@
+{
+ "comment": "Minimal regression test per upstream patch: records of a suite that must not be silent-wrong/missing. `match` is a substring of the patch file name.",
+ "tests": [
+  {
+   "match": "lift-MMX",
+   "suite": "regfix",
+   "kernels": "mmx_.*",
+   "min": 2000
+  },
+  {
+   "match": "hardware-faults",
+   "suite": "regfix",
+   "kernels": "seh_av_.*",
+   "min": 4
+  },
+  {
+   "match": "deliver-DE",
+   "suite": "regfix",
+   "kernels": "seh_div_.*",
+   "min": 4
+  },
+  {
+   "match": "render-to-texture",
+   "suite": "synth",
+   "kernels": "gfx_px_.*",
+   "min": 10
+  },
+  {
+   "match": "unbound-texture",
+   "suite": "synth_stage0",
+   "kernels": "gfx_.*",
+   "min": 10
+  },
+  {
+   "match": "OFFSCREENPLAIN",
+   "suite": "synth_offscreen",
+   "kernels": "gfx_.*",
+   "min": 10
+  },
+  {
+   "match": "GetProcAddress-by-ordinal",
+   "suite": "synth",
+   "kernels": "audio_.*",
+   "min": 10
+  },
+  {
+   "match": "resume-after-a-handled",
+   "suite": "regfix",
+   "kernels": "seh_div_(retry|skip)",
+   "min": 12
+  },
+  {
+   "match": "RaiseException-reports",
+   "suite": "regfix",
+   "kernels": "seh_(soft_continue|chain_order|soft_unwind_cleanup)",
+   "min": 18
+  },
+  {
+   "match": "track-eip",
+   "suite": "regfix",
+   "kernels": "seh_av_.*",
+   "min": 12
+  },
+  {
+   "match": "fail-CreateDevice",
+   "suite": "synth",
+   "kernels": "gfx_nocaps_device_fails",
+   "min": 1
+  }
+ ]
+}

@@ -1,0 +1,137 @@
+From 031f2df325a431fb01f7d68b9f6606531c40195b Mon Sep 17 00:00:00 2001
+From: cmr-research <noreply@example.invalid>
+Date: Sat, 19 Dec 2026 23:37:29 -0500
+Subject: [PATCH 11/11] lifter: --track-eip reports the faulting EIP of access
+ violations
+
+With --track-eip (32-bit), lifted code stores the address of each
+instruction with an explicit memory operand in Ctx::fault_eip; the access
+violation path reports it as ExceptionAddress and CONTEXT.Eip (it was 0).
+One store per such instruction, so it is opt-in. Memory operands inside
+x87 runs and implicit stack accesses are not tracked (0 = unknown).
+---
+ src/runtime/ctx.h                |  4 ++++
+ src/runtime/hle/kernel32_seh.cpp |  2 +-
+ tools/lifter/emit.cpp            | 13 +++++++++++++
+ tools/lifter/main.cpp            |  5 +++++
+ tools/lifter/program.h           |  4 ++++
+ 5 files changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/src/runtime/ctx.h b/src/runtime/ctx.h
+index 6454efa..cff5471 100644
+--- a/src/runtime/ctx.h
++++ b/src/runtime/ctx.h
+@@ -53,6 +53,10 @@ struct Ctx {
+   Xmm xmm[16];
+   Xmm ymm_hi[16];
+   uint32_t mxcsr;
++  // EIP of the last instruction with a memory operand that lifted code
++  // started, when lifted with --track-eip (32-bit); 0 if unknown. An access
++  // violation reports it as ExceptionAddress.
++  uint32_t fault_eip = 0;
+   Thread* thread;    // runtime-owned per-thread data
+ };
+ 
+diff --git a/src/runtime/hle/kernel32_seh.cpp b/src/runtime/hle/kernel32_seh.cpp
+index 15e962f..35eb0c3 100644
+--- a/src/runtime/hle/kernel32_seh.cpp
++++ b/src/runtime/hle/kernel32_seh.cpp
+@@ -228,7 +228,7 @@ bool RaiseAccessViolation(Ctx& c, bool write, uint32_t addr) {
+            "(esp %08X, stack %08X-%08X)", addr, c.esp, uint32_t(t->stack_lo), uint32_t(t->stack_hi));
+   c.esp -= kGap;
+   uint32_t params[2] = {write ? 1u : 0u, addr};
+-  bool cont = DispatchException(c, 0xC0000005, 0, 2, params, 0);
++  bool cont = DispatchException(c, 0xC0000005, 0, 2, params, c.fault_eip);
+   if (cont) CompleteHostPage(c, addr);
+   c.esp = saved_esp;
+   return cont;
+diff --git a/tools/lifter/emit.cpp b/tools/lifter/emit.cpp
+index a637fbb..75ab7dd 100644
+--- a/tools/lifter/emit.cpp
++++ b/tools/lifter/emit.cpp
+@@ -3034,6 +3034,15 @@ void ReplaceAll(std::string* s, size_t from, const std::string& a,
+     s->replace(i, a.size(), b);
+ }
+ 
++// True if `in` reads or writes memory through an explicit operand (not LEA,
++// which only computes the address).
++bool AccessesMemory(const Insn& in) {
++  if (!in.ok || in.d.mnemonic == ZYDIS_MNEMONIC_LEA) return false;
++  for (int i = 0; i < in.d.operand_count_visible; i++)
++    if (in.ops[i].type == ZYDIS_OPERAND_TYPE_MEMORY) return true;
++  return false;
++}
++
+ // A function with a try/catch (an SEH frame, a setjmp caller) must catch
+ // faults in the code it covers, but clang's call-site table has no entry
+ // for a plain load or store (and none for a lifted callee inlined into it),
+@@ -3130,6 +3139,9 @@ void Emitter::EmitFunction(const Function& f, std::string* out,
+     } else {
+       stats->insns++;
+       o += Fmt("  { // %08llX %s\n", U(in.va), dec_.Format(in).c_str());
++      // --track-eip: a fault in this instruction reports its address.
++      if (p_.track_eip && AccessesMemory(in))
++        o += Fmt("    c.fault_eip = 0x%llXu;\n", U(in.va));
+       if (!in.ok) {
+         o += Fmt("    LIFT_SPILL; ::recomp::Unimplemented(c, 0x%llXu, \"undecodable\");\n",
+                  U(in.va));
+@@ -3263,6 +3275,7 @@ void Emitter::EmitX87Run(const Function& f, std::map<uint64_t, Insn>::const_iter
+     body += "  }\n";
+   }
+   o += Fmt("  { // x87 run %08llX..%08llX\n", U(first->first), U(last->first));
++  if (p_.track_eip) o += "  c.fault_eip = 0;  // not tracked inside runs\n";
+   o += Fmt("  if (::recomp::x87::run::Guard(c.fpu, 0x%02Xu, 0x%02Xu)) {\n", sim.need_valid,
+            sim.need_empty);
+   o += "  const uint32_t rcw = c.fpu.cw, rtop = c.fpu.top;\n";
+diff --git a/tools/lifter/main.cpp b/tools/lifter/main.cpp
+index 48432c5..b6da3a4 100644
+--- a/tools/lifter/main.cpp
++++ b/tools/lifter/main.cpp
+@@ -7,6 +7,8 @@
+ //            [--sse-test OUT.cpp]   (forms for tests/lift_sse_test.cpp)
+ //            [--module <game.dll> --symbols DIR [--manifest FILE]
+ //             [--base HEX]]...
++//            [--track-eip]   (record the EIP of memory accesses for
++//                             ExceptionAddress of access violations)
+ //            [--only VA[,VA...]]   (just these functions and their callees)
+ //
+ // Each --module adds a DLL the game loads itself, lifted into the same
+@@ -97,6 +99,7 @@ int main(int argc, char** argv) {
+   uint64_t dump = 0;
+   std::string x87_test, int_test, sse_test;
+   std::set<uint64_t> only;
++  bool track_eip = false;
+   for (int i = 1; i < argc; i++) {
+     std::string a = argv[i];
+     auto val = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
+@@ -105,6 +108,7 @@ int main(int argc, char** argv) {
+     else if (a == "--symbols") mods.back().symdir = val();
+     else if (a == "--manifest") mods.back().manifest = val();
+     else if (a == "--base") mods.back().base = std::stoull(val(), nullptr, 16);
++    else if (a == "--track-eip") track_eip = true;
+     else if (a == "--out") outdir = val();
+     else if (a == "--insns-per-file") per_file = std::stoull(val());
+     else if (a == "--dump") dump = std::stoull(val(), nullptr, 16);
+@@ -133,6 +137,7 @@ int main(int argc, char** argv) {
+   }
+ 
+   lifter::Program p;
++  p.track_eip = track_eip;
+   std::string err;
+   for (const ModuleArgs& m : mods) {
+     if (m.symdir.empty()) {
+diff --git a/tools/lifter/program.h b/tools/lifter/program.h
+index 1c35e5a..8a76420 100644
+--- a/tools/lifter/program.h
++++ b/tools/lifter/program.h
+@@ -27,6 +27,10 @@ struct Program {
+   recomp::GuestMemory mem;
+   std::vector<Module> modules;  // [0] is the EXE
+   bool x64 = false;  // PE32+ AMD64 images (all modules are one or the other)
++  // --track-eip (32-bit): lifted code stores the address of each instruction
++  // with an explicit memory operand in Ctx::fault_eip, so an access
++  // violation reports the faulting EIP. Costs one store per such insn.
++  bool track_eip = false;
+ 
+   std::set<uint64_t> entries;                 // function entry points
+   // Entries known only from pointer scans (a dword in data or an

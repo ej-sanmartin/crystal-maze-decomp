@@ -1,0 +1,103 @@
+From df36567937fe0869d78af46d73a8fa73a6bb37d3 Mon Sep 17 00:00:00 2001
+From: cmr-research <noreply@example.invalid>
+Date: Sat, 19 Dec 2026 23:32:32 -0500
+Subject: [PATCH 07/11] d3d7: unbound texture stage passes CURRENT through
+
+An untextured draw with the D3D7 default stage 0 (MODULATE of TEXTURE and
+CURRENT) rendered black, because the fixed-function shader samples an absent
+texture as (0,0,0,1). Mirror wined3d's is_invalid_op: a stage operation that
+reads TEXTURE with no texture bound acts as SELECTARG1(CURRENT). Applied only
+to the ddraw-created device (opt-in via SetUnboundTexturePassthrough), so
+D3D9 behaviour is unchanged. Real-hardware behaviour is unverified.
+---
+ src/runtime/gfx/device.h       |  6 ++++++
+ src/runtime/gfx/gpu_device.cpp | 32 ++++++++++++++++++++++++++++++++
+ src/runtime/hle/ddraw.cpp      |  1 +
+ 3 files changed, 39 insertions(+)
+
+diff --git a/src/runtime/gfx/device.h b/src/runtime/gfx/device.h
+index 6d8bb51..5b7c603 100644
+--- a/src/runtime/gfx/device.h
++++ b/src/runtime/gfx/device.h
+@@ -214,6 +214,12 @@ class Device {
+   virtual void SetTexture(uint32_t stage, TextureId t) = 0;
+   virtual void SetTransform(uint32_t type, const float m[16]) = 0;
+   virtual void SetViewport(const Viewport& v) = 0;
++  // With `on`, a texture stage whose colour or alpha operation reads TEXTURE
++  // while no texture is bound acts as SELECTARG1(CURRENT), as wined3d's
++  // is_invalid_op does, instead of reading (0,0,0,1). D3D7 default state
++  // (stage 0: MODULATE of TEXTURE and CURRENT) then draws untextured
++  // geometry in its vertex colour. Off by default.
++  virtual void SetUnboundTexturePassthrough(bool on) { (void)on; }
+   // In render-target pixels; used while SCISSORTESTENABLE (174) is set.
+   virtual void SetScissor(const Rect& r) = 0;
+   virtual void SetMaterial(const Material& m) = 0;
+diff --git a/src/runtime/gfx/gpu_device.cpp b/src/runtime/gfx/gpu_device.cpp
+index fba6b37..3cdadac 100644
+--- a/src/runtime/gfx/gpu_device.cpp
++++ b/src/runtime/gfx/gpu_device.cpp
+@@ -787,6 +787,27 @@ class GpuDevice final : public Device {
+     vs_dirty_ = fs_dirty_ = true;
+   }
+ 
++  void SetUnboundTexturePassthrough(bool on) override {
++    std::lock_guard<std::recursive_mutex> l(mu_);
++    unbound_passthrough_ = on;
++    fs_dirty_ = true;
++  }
++
++  // True if a stage operation (op, with arguments arg0..arg2) reads TEXTURE
++  // (D3DTA_TEXTURE = 2, flags in the high bits).
++  static bool StageReadsTexture(uint32_t op, uint32_t arg0, uint32_t arg1,
++                                uint32_t arg2) {
++    auto tex = [](uint32_t a) { return (a & 0xF) == 2; };
++    switch (op) {
++      case 0: case 1: return false;              // none / DISABLE
++      case 2: return tex(arg1);                  // SELECTARG1
++      case 3: return tex(arg2);                  // SELECTARG2
++      case 13: case 16: return true;             // BLENDTEXTUREALPHA(PM)
++      case 25: case 26: return tex(arg0) || tex(arg1) || tex(arg2);
++      default: return tex(arg1) || tex(arg2);
++    }
++  }
++
+   void SetTextureStageState(uint32_t stage, uint32_t type, uint32_t v) override {
+     std::lock_guard<std::recursive_mutex> l(mu_);
+     if (stage >= 8 || type >= 33) return;
+@@ -2391,6 +2412,16 @@ void r_color0(inout vec4 c) {
+         u.alpha[s][1] = int(t[5]);
+         u.alpha[s][2] = int(t[6]);
+         u.alpha[s][3] = int(t[27]);
++        if (unbound_passthrough_ && !textures_.count(stage_tex_[s])) {
++          if (StageReadsTexture(t[1], t[26], t[2], t[3])) {
++            u.color[s][0] = 2;  // SELECTARG1
++            u.color[s][1] = 1;  // CURRENT
++          }
++          if (StageReadsTexture(t[4], t[27], t[5], t[6])) {
++            u.alpha[s][0] = 2;
++            u.alpha[s][1] = 1;
++          }
++        }
+         u.stage[s][0] = int(t[28]);
+         u.stage[s][1] = textures_.count(stage_tex_[s]) ? 1 : 0;
+         uint32_t ttf = t[24], count = ttf & 0xFF;
+@@ -2608,6 +2639,7 @@ void r_color0(inout vec4 c) {
+   std::array<uint32_t, 256> rs_{};
+   std::array<std::array<uint32_t, 33>, 8> tss_{};
+   std::array<TextureId, 8> stage_tex_{};
++  bool unbound_passthrough_ = false;
+   std::array<Mat, 4> world_;
+   Mat view_, proj_;
+   std::array<Mat, 8> tex_;
+diff --git a/src/runtime/hle/ddraw.cpp b/src/runtime/hle/ddraw.cpp
+index 38f3800..57d73e6 100644
+--- a/src/runtime/hle/ddraw.cpp
++++ b/src/runtime/hle/ddraw.cpp
+@@ -77,6 +77,7 @@ gfx::Device* Gfx() {
+     SDL_Window* w = SdlWindowFor(s.hwnd);
+     if (!w) FatalF("ddraw: no SDL window for hwnd %08X", s.hwnd);
+     s.gfx = hle::CreateGfxDevice(w);
++    s.gfx->SetUnboundTexturePassthrough(true);  // D3D7 default stage state
+     s.gfx->ResetSwapChain(PrimaryWidth(), PrimaryHeight(), s.vsync);
+   }
+   return s.gfx.get();

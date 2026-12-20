@@ -70,6 +70,25 @@ static NOINLINE uint32_t touch(volatile uint32_t* p, int write) {
   return *p;
 }
 
+// #DE handler that continues: mode 0 fixes ECX so the instruction runs again,
+// mode 1 sets EAX and skips the 2-byte `div %ecx` (CONTEXT.Eax/Ecx/Eip).
+static int g_de_mode;
+static NOINLINE int __attribute__((cdecl)) h_de(exrec* er, frame* f, void* ctx, void* disp) {
+  (void)f; (void)disp;
+  record(er);
+  if (g_de_mode == 0) {
+    *(uint32_t*)((char*)ctx + 0xAC) = 5;
+  } else {
+    *(uint32_t*)((char*)ctx + 0xB0) = 0x77;
+    *(uint32_t*)((char*)ctx + 0xB8) += 2;
+  }
+  return 0;
+}
+static NOINLINE uint32_t divide_u(uint32_t a, uint32_t b) {
+  __asm__ volatile("xorl %%edx,%%edx; divl %%ecx" : "+a"(a) : "c"(b) : "edx", "cc");
+  return a;
+}
+
 static volatile int g_never;  // keeps `goto *` (and so the label) alive
 static void clear(void) {
   g_code = g_flags = g_nparams = g_info0 = g_info1 = g_addr_in_image = g_unwind_calls = 0;
@@ -109,6 +128,10 @@ static NOINLINE void case_chain(void) {
   set_fs0(outer.prev);
   report("chain_order", ebx);
 }
+typedef int32_t (*fault_fn)(int, volatile int32_t*, int32_t);
+static fault_fn dll_fault(void) {
+  return (fault_fn)GetProcAddress(LoadLibraryA("regdll_a.dll"), "a_fault");
+}
 // try/except with a hardware or software fault, resumed after unwinding.
 static NOINLINE void case_resume(const char* tag, int what) {
   frame f, mid;
@@ -123,12 +146,25 @@ static NOINLINE void case_resume(const char* tag, int what) {
   else if (what == 2) status = touch((volatile uint32_t*)0x20, 1);
   else if (what == 3) { static const uint32_t a[2] = {3, 4}; raise_ebx(0xE0003333u, a); }
   else if (what == 4) status = divide((int32_t)0x80000000, -1);
+  else if (what == 5) status = dll_fault()(0, 0, 0);
+  else if (what == 6) status = dll_fault()(1, (volatile int32_t*)0x10, 1);
   set_fs0(f.prev);
   report(g_tag, 0xFFFF);  // no exception: the code ran to completion
   return;
 recovered:
   set_fs0(f.prev);
   report(g_tag, 0xEE);
+}
+
+// A handled #DE resumes: re-executing the div (mode 0) or skipping it (1).
+static NOINLINE void case_de_continue(const char* tag, int mode) {
+  frame f;
+  clear();
+  g_de_mode = mode;
+  install(&f, h_de, 0);
+  uint32_t q = divide_u(100, 0);
+  set_fs0(f.prev);
+  report(tag, q);
 }
 
 // ----------------------------------------------------------------- xmod
@@ -144,6 +180,17 @@ static int32_t WINAPI_ exe_cb_nested(int32_t x) {
   void* a = LoadLibraryA("regdll_a.dll");
   return ((apply_fn)GetProcAddress(a, "a_apply"))(exe_cb, x + 1) + 1000;
 }
+
+// An exe object with two interfaces (second one adjusts `this`), called from
+// the DLL through both interface pointers.
+typedef struct iface { const struct ivt* vt; } iface;
+struct ivt { int32_t (WINAPI_* add)(iface*, int32_t); int32_t (WINAPI_* get)(iface*); };
+typedef struct { const struct ivt* vt1; const struct ivt* vt2; int32_t a, b; } comobj;
+static int32_t WINAPI_ i1_add(iface* s, int32_t x) { comobj* o = (comobj*)s; o->a += x; return o->a; }
+static int32_t WINAPI_ i1_get(iface* s) { return ((comobj*)s)->a; }
+static int32_t WINAPI_ i2_add(iface* s, int32_t x) { comobj* o = (comobj*)((char*)s - 4); o->b += 2 * x; return o->b; }
+static int32_t WINAPI_ i2_get(iface* s) { return ((comobj*)((char*)s - 4))->b + ((comobj*)((char*)s - 4))->a; }
+static const struct ivt kVt1 = {i1_add, i1_get}, kVt2 = {i2_add, i2_get};
 
 void run_xmod(void) {
   void* a = LoadLibraryA("regdll_a.dll");
@@ -172,6 +219,12 @@ void run_xmod(void) {
   emit("xmod_obj_magic", 0, (uint32_t)o->vt->magic, 8);
   int32_t* bat = (int32_t*)GetProcAddress(b, "b_attach_count");
   emit("xmod_dllmain_attach_b", 0, (uint32_t)*bat, 8);
+  typedef int32_t (*use_fn)(iface*, int32_t);
+  use_fn use = (use_fn)GetProcAddress(a, "a_use_iface");
+  comobj co = {&kVt1, &kVt2, 1, 10};
+  emit("xmod_dll_calls_iface1", 0, (uint32_t)use((iface*)&co, 4), 8);
+  emit("xmod_dll_calls_iface2", 0, (uint32_t)use((iface*)&co.vt2, 3), 8);
+  emit("xmod_iface_state", 0, ((uint64_t)(uint32_t)co.a << 32) | (uint32_t)co.b, 16);
   emit("xmod_exe_data_final", 0, (uint32_t)g_exe_data, 8);
 }
 
@@ -183,4 +236,8 @@ void run_seh(void) {
   case_resume("av_write", 2);
   case_resume("soft_unwind_cleanup", 3);
   case_resume("div_overflow", 4);
+  case_de_continue("div_retry", 0);
+  case_de_continue("div_skip", 1);
+  case_resume("dll_div_zero", 5);  // fault in a DLL, handler in the exe
+  case_resume("dll_av_read", 6);
 }

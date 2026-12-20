@@ -1,0 +1,56 @@
+From 70d1fd1d7be3059ef90c5808d30b063eca89edd8 Mon Sep 17 00:00:00 2001
+From: cmr-research <noreply@example.invalid>
+Date: Sat, 19 Dec 2026 00:51:21 -0500
+Subject: [PATCH 04/11] ddraw: read a render-to-texture surface back on Lock
+
+Lock on a 3DDEVICE texture returned the guest-memory mirror, which a GPU
+render never touches. Read the bound target back when it is the locked
+surface.
+---
+ src/runtime/hle/d3d7.cpp     | 1 +
+ src/runtime/hle/ddraw.cpp    | 5 +++++
+ src/runtime/hle/ddraw_impl.h | 3 +++
+ 3 files changed, 9 insertions(+)
+
+diff --git a/src/runtime/hle/d3d7.cpp b/src/runtime/hle/d3d7.cpp
+index 9e7191a..9e35f61 100644
+--- a/src/runtime/hle/d3d7.cpp
++++ b/src/runtime/hle/d3d7.cpp
+@@ -145,6 +145,7 @@ Device* Dev(Ctx& c) {
+ 
+ void BindTarget(Device& d) {
+   Surface* t = d.target;
++  St().bound_rt = t;
+   gfx::DepthId z = t && t->zbuffer ? t->zbuffer->depth : 0;
+   // Back buffer / primary: gfx render target 0.
+   Gfx()->SetRenderTarget(t && t->kind == Surface::Kind::Texture ? t->tex : 0, z);
+diff --git a/src/runtime/hle/ddraw.cpp b/src/runtime/hle/ddraw.cpp
+index deb16f8..38f3800 100644
+--- a/src/runtime/hle/ddraw.cpp
++++ b/src/runtime/hle/ddraw.cpp
+@@ -879,6 +879,11 @@ HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::Lock", DDS7_Lock, 5) {
+       r = {g.left, g.top, g.right, g.bottom};
+     }
+     s->shadow->Begin(r, flags & 0x10);
++  } else if (s->kind == Surface::Kind::Texture && s->mem &&
++             (s->desc.ddsCaps.dwCaps & DDSCAPS_3DDEVICE) && St().bound_rt == s) {
++    // Render-to-texture: the pixels live on the GPU, in the target the
++    // device has bound. A texture has no lazy mirror, so read it back now.
++    Gfx()->ReadBack({0, 0, s->width, s->height}, GPtr(s->mem), s->pitch, s->fmt);
+   }
+   s->locked = true;
+   DDSURFACEDESC2 d = s->desc;
+diff --git a/src/runtime/hle/ddraw_impl.h b/src/runtime/hle/ddraw_impl.h
+index a819564..bad4ee7 100644
+--- a/src/runtime/hle/ddraw_impl.h
++++ b/src/runtime/hle/ddraw_impl.h
+@@ -72,6 +72,9 @@ struct State {
+   int mode_w = 0, mode_h = 0, mode_bpp = 0;
+   std::unique_ptr<gfx::Device> gfx;
+   Surface* backbuffer = nullptr;  // first back buffer (render target)
++  // The surface the D3D7 device last bound as its render target. A texture
++  // render target is read back on Lock only while it is the bound target.
++  Surface* bound_rt = nullptr;
+   bool vsync = false;
+ };
+ State& St();

@@ -49,6 +49,15 @@ class DifftestTest(unittest.TestCase):
     rep = run(REF.replace("0000002a", "00000000"), [note])
     self.assertEqual(rep["total"]["silent-wrong"], 1)
 
+  def test_expect_pins_the_architectural_value(self):
+    note = {"match": "k_a", "input": "0*2", "reason": "reference is wrong",
+            "expect": "0000002c"}
+    rep = run(REF.replace("0000002b", "0000002c"), [note])
+    self.assertEqual(rep["total"]["known"], 1)
+    # differs from the reference and from the pinned value: not excused
+    rep = run(REF.replace("0000002b", "0000002d"), [note])
+    self.assertEqual(rep["total"]["silent-wrong"], 1)
+
   def test_x87_tolerance(self):
     note = {"match": "x87_.*", "tolerance": {"max_ulp": 1, "ignore_sw": "0020"}}
     near = REF.replace("e958 4020", "e959 4000")

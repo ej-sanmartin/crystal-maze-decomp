@@ -1,0 +1,48 @@
+From 416dcf6abdd197c4dece3db3819c8705ed87ce03 Mon Sep 17 00:00:00 2001
+From: cmr-research <noreply@example.invalid>
+Date: Sat, 19 Dec 2026 23:32:59 -0500
+Subject: [PATCH 08/11] ddraw: back OFFSCREENPLAIN|3DDEVICE surfaces with a GPU
+ target
+
+A plain offscreen surface created with DDSCAPS_3DDEVICE is a legal D3D7
+render target. It was memory-only, so CreateDevice had to reject it. Create
+it as a render-target texture (as DDSCAPS_TEXTURE|3DDEVICE already is), so
+device draws, Lock read-back and Blt behave as for texture targets.
+---
+ src/runtime/hle/d3d7.cpp  | 7 ++++---
+ src/runtime/hle/ddraw.cpp | 4 +++-
+ 2 files changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/src/runtime/hle/d3d7.cpp b/src/runtime/hle/d3d7.cpp
+index f87513f..13458a5 100644
+--- a/src/runtime/hle/d3d7.cpp
++++ b/src/runtime/hle/d3d7.cpp
+@@ -268,9 +268,10 @@ HLE_NAMED("ddraw.dll", "IDirect3D7::CreateDevice", D3D7_CreateDevice, 4) {
+   Surface* t = com::As<Surface>(surf);
+   if (!t) return D3DERR_INVALIDCALL;
+   if (t->kind == Surface::Kind::Offscreen || t->kind == Surface::Kind::ZBuffer) {
+-    // Only the back buffer and texture targets have a GPU target; drawing
+-    // to this one would silently land on the window back buffer instead.
+-    WarnF("d3d7: CreateDevice on an offscreen surface is not supported\n");
++    // Only GPU-backed targets (back buffer, 3DDEVICE surfaces) work; drawing
++    // to a memory-only surface would silently land on the back buffer.
++    WarnF("d3d7: CreateDevice on a surface without DDSCAPS_3DDEVICE "
++          "is not supported\n");
+     return DDERR_UNSUPPORTED;
+   }
+   auto d = std::make_shared<Device>();
+diff --git a/src/runtime/hle/ddraw.cpp b/src/runtime/hle/ddraw.cpp
+index 57d73e6..ba66078 100644
+--- a/src/runtime/hle/ddraw.cpp
++++ b/src/runtime/hle/ddraw.cpp
+@@ -354,7 +354,9 @@ uint32_t CreateSurfaceImpl(uint32_t desc_va, uint32_t* out) {
+   }
+   if (!w || !h) return DDERR_INVALIDPARAMS;
+ 
+-  if (caps & DDSCAPS_TEXTURE) {
++  // A 3DDEVICE surface that is not a texture (OFFSCREENPLAIN | 3DDEVICE) is
++  // a render target too: back it with the same GPU texture.
++  if (caps & (DDSCAPS_TEXTURE | DDSCAPS_3DDEVICE)) {
+     int levels = 1;
+     if (caps & DDSCAPS_MIPMAP) {
+       if (d.dwFlags & DDSD_MIPMAPCOUNT) {

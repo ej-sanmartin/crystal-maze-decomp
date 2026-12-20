@@ -1,0 +1,179 @@
+From c0607a1d111eb5b6d5797725c92ff873f4bd2d3f Mon Sep 17 00:00:00 2001
+From: cmr-research <noreply@example.invalid>
+Date: Sat, 19 Dec 2026 23:37:29 -0500
+Subject: [PATCH 09/11] lifter: resume after a handled #DE
+
+A guest SEH handler that returns ExceptionContinueExecution for a divide
+error now resumes: at the same div/idiv (re-executing it with the registers
+and flags the handler left in CONTEXT) or at the next instruction (Eip
+advanced). Any other Eip is a BadJump. RaiseDivideError (32-bit) returns the
+resume EIP; the runtime used to stop with a fatal error.
+---
+ src/runtime/dispatch.cpp         | 15 +++++++++------
+ src/runtime/hle/kernel32_seh.cpp | 21 +++++++++++++++------
+ src/runtime/lifted.h             |  3 ++-
+ tests/digital_reverb_test.cpp    |  2 +-
+ tests/fast2d_test.cpp            |  2 +-
+ tests/lift_int_test.cpp          |  2 +-
+ tools/lifter/emit.cpp            | 11 +++++++++--
+ 7 files changed, 38 insertions(+), 18 deletions(-)
+
+diff --git a/src/runtime/dispatch.cpp b/src/runtime/dispatch.cpp
+index dac35e4..c29f039 100644
+--- a/src/runtime/dispatch.cpp
++++ b/src/runtime/dispatch.cpp
+@@ -170,7 +170,8 @@ const bool kFatalReportSet = (g_fatal_report = FatalReport, true);
+ // functions are named f_<guest va>) and exits.
+ namespace hle {
+ bool RaiseAccessViolation(Ctx& c, bool write, uint32_t addr);
+-bool RaiseGuestException(Ctx& c, uint32_t code, uint32_t eip);
++bool RaiseGuestException(Ctx& c, uint32_t code, uint32_t eip,
++                         uint32_t* resume_eip);
+ extern thread_local int t_hle_depth;
+ }
+ 
+@@ -410,14 +411,16 @@ void Trap(Ctx& c, uint32_t va) {
+ bool g_lift_never = false;
+ void LiftNeverReached() { FatalF("lifted code reached a path that never runs"); }
+ 
+-void RaiseDivideError(Ctx& c, uint32_t va) {
++uint32_t RaiseDivideError(Ctx& c, uint32_t va) {
+   // STATUS_INTEGER_DIVIDE_BY_ZERO (also what Windows reports for the
+   // INT_MIN / -1 overflow, which is the same #DE) goes to the guest's SEH
+-  // chain. A handler that unwinds (__except) never returns here.
+-  if (!hle::RaiseGuestException(c, 0xC0000094u, va))
++  // chain. A handler that unwinds (__except) never returns here; one that
++  // continues resumes at CONTEXT.Eip with the registers it left (the
++  // lifted code retries the instruction or skips it).
++  uint32_t resume = 0;
++  if (!hle::RaiseGuestException(c, 0xC0000094u, va, &resume))
+     FatalF("unhandled integer divide error (#DE) at %08X", va);
+-  FatalF("a handler continued execution after #DE at %08X: re-executing the "
+-         "instruction is not supported", va);
++  return resume;
+ }
+ 
+ // The x64 guest CPU (ARCHITECTURE.md, "64-bit guests"): AMD family 16h
+diff --git a/src/runtime/hle/kernel32_seh.cpp b/src/runtime/hle/kernel32_seh.cpp
+index 1e3cc5c..637811d 100644
+--- a/src/runtime/hle/kernel32_seh.cpp
++++ b/src/runtime/hle/kernel32_seh.cpp
+@@ -58,7 +58,8 @@ void FillContext(uint32_t ctx, const Ctx& c, uint32_t eip, uint32_t esp) {
+ // continue execution, false if no handler took it. A handler that runs an
+ // __except block never returns here (GuestResume unwinds past us).
+ bool DispatchException(Ctx& c, uint32_t code, uint32_t flags, uint32_t nparams,
+-                       const uint32_t* params, uint32_t eip) {
++                       const uint32_t* params, uint32_t eip,
++                       uint32_t* resume_eip = nullptr) {
+   uint32_t teb = c.fs_base;
+   uint32_t saved_esp = c.esp;
+   // Scratch space for the records below the current stack.
+@@ -86,9 +87,16 @@ bool DispatchException(Ctx& c, uint32_t code, uint32_t flags, uint32_t nparams,
+       if (flags & kExceptionNoncontinuable)
+         FatalF("handler %08X continued a noncontinuable exception %08X",
+                handler, code);
+-      if (Rd32(ctx + 0xB8) != eip)
++      if (resume_eip) {
++        // Synchronous fault: the caller resumes at the handler's EIP with
++        // the handler's EAX and flags too.
++        *resume_eip = Rd32(ctx + 0xB8);
++        c.eax = Rd32(ctx + 0xB0);
++        c.eflags = Rd32(ctx + 0xC0);
++      } else if (Rd32(ctx + 0xB8) != eip) {
+         FatalF("handler %08X changed EIP to %08X: not supported", handler,
+                Rd32(ctx + 0xB8));
++      }
+       // Resume after RaiseException with the (possibly edited) registers.
+       c.edi = Rd32(ctx + 0x9C);
+       c.esi = Rd32(ctx + 0xA0);
+@@ -226,10 +234,11 @@ bool RaiseAccessViolation(Ctx& c, bool write, uint32_t addr) {
+ 
+ // A synchronous exception raised by lifted code itself (#DE from div/idiv):
+ // walks the guest SEH chain with the spilled registers. Returns true if a
+-// handler asked to continue execution (the caller decides what that means:
+-// re-executing the instruction is not supported).
+-bool RaiseGuestException(Ctx& c, uint32_t code, uint32_t eip) {
+-  return DispatchException(c, code, 0, 0, nullptr, eip);
++// handler asked to continue execution; `*resume_eip` is then the EIP it left
++// in CONTEXT (the caller retries or skips the instruction).
++bool RaiseGuestException(Ctx& c, uint32_t code, uint32_t eip,
++                         uint32_t* resume_eip) {
++  return DispatchException(c, code, 0, 0, nullptr, eip, resume_eip);
+ }
+ 
+ bool EnsureReadable(Ctx& c, gaddr va, uint64_t len) {
+diff --git a/src/runtime/lifted.h b/src/runtime/lifted.h
+index 1b80fdd..f9cd8ca 100644
+--- a/src/runtime/lifted.h
++++ b/src/runtime/lifted.h
+@@ -56,7 +56,8 @@ void Resume(Ctx& c, GuestResume r);
+ [[noreturn]] void BadJump(Ctx& c, uint32_t va, uint32_t target);
+ [[noreturn]] void Unreachable(Ctx& c, uint32_t va);
+ void Trap(Ctx& c, uint32_t va);                // int3 / int n
+-void RaiseDivideError(Ctx& c, uint32_t va);    // #DE from div/idiv
++// #DE from div/idiv. Returns the EIP a continuing handler resumed at.
++uint32_t RaiseDivideError(Ctx& c, uint32_t va);
+ void Probe(Ctx& c, uint32_t va, const char* name);  // manifest probes
+ #else
+ void Dispatch(Ctx& c, uint64_t target, uint64_t va);
+diff --git a/tests/digital_reverb_test.cpp b/tests/digital_reverb_test.cpp
+index a88b517..952468f 100644
+--- a/tests/digital_reverb_test.cpp
++++ b/tests/digital_reverb_test.cpp
+@@ -249,7 +249,7 @@ void Trap(Ctx&, uint32_t va) {
+   std::printf("trap %08X\n", va);
+   std::abort();
+ }
+-void RaiseDivideError(Ctx&, uint32_t va) {
++uint32_t RaiseDivideError(Ctx&, uint32_t va) {
+   std::printf("divide error %08X\n", va);
+   std::abort();
+ }
+diff --git a/tests/fast2d_test.cpp b/tests/fast2d_test.cpp
+index c64b9ca..bfb8b4f 100644
+--- a/tests/fast2d_test.cpp
++++ b/tests/fast2d_test.cpp
+@@ -357,7 +357,7 @@ void Trap(Ctx&, uint32_t va) {
+   std::printf("trap %08X\n", va);
+   std::abort();
+ }
+-void RaiseDivideError(Ctx&, uint32_t va) {
++uint32_t RaiseDivideError(Ctx&, uint32_t va) {
+   std::printf("divide error %08X\n", va);
+   std::abort();
+ }
+diff --git a/tests/lift_int_test.cpp b/tests/lift_int_test.cpp
+index 1b14079..3a3a3c0 100644
+--- a/tests/lift_int_test.cpp
++++ b/tests/lift_int_test.cpp
+@@ -35,7 +35,7 @@ void BadJump(Ctx&, uint32_t from, uint32_t to) {
+   std::abort();
+ }
+ // Trials that divide-fault natively are skipped before the lifted run.
+-void RaiseDivideError(Ctx&, uint32_t va) {
++uint32_t RaiseDivideError(Ctx&, uint32_t va) {
+   std::printf("lifted divide error at %08X where the CPU had none\n", va);
+   std::abort();
+ }
+diff --git a/tools/lifter/emit.cpp b/tools/lifter/emit.cpp
+index 00d5c36..a637fbb 100644
+--- a/tools/lifter/emit.cpp
++++ b/tools/lifter/emit.cpp
+@@ -2903,8 +2903,15 @@ void InsnEmitter::Emit() {
+     case ZYDIS_MNEMONIC_IDIV: {
+       int n = Bytes(0);
+       const char* fn = m == ZYDIS_MNEMONIC_DIV ? "Div" : "Idiv";
+-      std::string fail = Fmt("{ LIFT_SPILL; ::recomp::RaiseDivideError(c, %s); LIFT_RELOAD; }",
+-                             Hex(in_.va).c_str());
++      // A handler may continue: at this instruction (retry, with edited
++      // registers) or at the next one (skip); anything else is fatal.
++      std::string fail = Fmt(
++          "{ LIFT_SPILL; uint32_t r_ = ::recomp::RaiseDivideError(c, %s); "
++          "LIFT_RELOAD; if (r_ == %s) goto R_%08llX; "
++          "if (r_ != %s) ::recomp::BadJump(c, %s, r_); }",
++          Hex(in_.va).c_str(), Hex(in_.va).c_str(), U(in_.va),
++          Hex(in_.next()).c_str(), Hex(in_.va).c_str());
++      L(Fmt("R_%08llX:;", U(in_.va)));
+       if (n == 1) {
+         L("uint32_t lo = eax & 0xFFu, hi = (eax >> 8) & 0xFFu;");
+         L(Fmt("if (::recomp::lift::%s<1>(lo, hi, %s)) eax = ::recomp::lift::SetLo16(eax, lo | (hi << 8)); else %s",

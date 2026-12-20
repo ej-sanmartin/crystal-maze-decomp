@@ -131,6 +131,21 @@ void run_gfx(void) {
   }
   emit("gfx_readback_ok", 0, !bad, 2);
 
+  // A memory-only offscreen surface (no DDSCAPS_3DDEVICE) is no render target.
+  DDSURFACEDESC2 od;
+  for (unsigned i = 0; i < sizeof od; i++) ((char*)&od)[i] = 0;
+  od.dwSize = sizeof od;
+  od.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT;
+  od.dwWidth = od.dwHeight = 64;
+  od.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_SYSTEMMEMORY;
+  IDirectDrawSurface7* os = 0;
+  IDirect3DDevice7* odev = 0;
+  emit("gfx_nocaps_surface", 0, IDirectDraw7_CreateSurface(dd, &od, &os, 0) == 0, 2);
+  emit("gfx_nocaps_device_fails", 0,
+       (int32_t)IDirect3D7_CreateDevice(d3d, &IID_IDirect3DHALDevice, os, &odev) < 0, 2);
+  if (odev) IDirect3DDevice7_Release(odev);
+  if (os) IDirectDrawSurface7_Release(os);
+
   IDirect3DDevice7_Release(dev);
   IDirect3D7_Release(d3d);
   IDirectDrawSurface7_Release(rt);

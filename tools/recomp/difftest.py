@@ -14,7 +14,8 @@ lines). Every reference record gets one status:
   silent-wrong   differs with no annotation: the dangerous class
   missing        the candidate never produced the record (crash/hang)
 
-Annotations (tools/recomp/known_divergences.json) are the only way to
+Annotations (tools/recomp/known_divergences.json; an optional `expect` pins
+the architecturally defined value) are the only way to
 excuse a difference. Nothing is ever replaced by a no-op.
 
 Usage: difftest.py --reference R --candidate C [--label L] [--exit-code N]
@@ -113,7 +114,10 @@ def compare(ref, cand, notes):
       rec["status"] = "close"
       rec["note"] = note
     elif note and "tolerance" not in note:
-      rec["status"] = "known"
+      # `expect`: the architecturally defined value (SDM), for kernels whose
+      # reference is unreliable. The candidate must produce exactly it.
+      known = "expect" not in note or c[3] == note["expect"]
+      rec["status"] = "known" if known else "silent-wrong"
       rec["note"] = note
     else:
       rec["status"] = "silent-wrong"

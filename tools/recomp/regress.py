@@ -6,14 +6,19 @@ Each suite is a lifted app diffed against its Wine/x86 reference record
 known, classified failures (docs/RECOMP_EVALUATION.md): they must still
 diverge, so a fix shows up as a change here.
 
-Usage: regress.py [--refresh] [suite ...]
+Usage: regress.py [--rebuild] [--refresh] [--patches] [suite ...]
+  --rebuild   build the fixture images, lift them (regfix with --track-eip)
+              and build the host apps first.
   --refresh   regenerate the references under Wine first (slow; needs
               the Wine runtime and full permissions).
+  --patches   also check tools/recomp/patches/tests.json: every upstream
+              patch needs a test, and its records must pass.
 Exit 0 if every suite behaves as expected.
 """
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -27,8 +32,32 @@ SUITES = {
     "fixall": ("local/lift/out/wine_x86.txt", [], False),
     "regfix": ("local/regfix/wine.txt", [], False),
     "synth": ("local/synth/wine_all.txt", [], False),
-    "synth_stage0": ("local/synth_stage0/wine_gfx.txt", ["gfx"], True),
-    "synth_offscreen": ("local/synth_offscreen/wine_gfx.txt", ["gfx"], True),
+    "synth_stage0": ("local/synth_stage0/wine_gfx.txt", ["gfx"], False),
+    "synth_offscreen": ("local/synth_offscreen/wine_gfx.txt", ["gfx"],
+                        False),
+}
+
+
+# suite: (build script, build env, image dir, exe, DLLs, libs, lift flags)
+REBUILD = {
+    "regfix": ("experiments/recomp_fixtures/build.py", {}, "local/regfix",
+               "reg_all", ["regdll_a.dll", "regdll_b.dll"], "",
+               ["--track-eip"]),
+    "synth": ("experiments/recomp_synth/build.py", {}, "local/synth",
+              "synth", ["synth_geo.dll", "synth_io.dll"],
+              "recomp_d3d7,recomp_dsound", []),
+    "synth_stage0": (
+        "experiments/recomp_synth/build.py",
+        {"SYNTH_OUT": "local/synth_stage0",
+         "SYNTH_CFLAGS": "-DSYNTH_STAGE0_DEFAULT"},
+        "local/synth_stage0", "synth", ["synth_geo.dll", "synth_io.dll"],
+        "recomp_d3d7,recomp_dsound", []),
+    "synth_offscreen": (
+        "experiments/recomp_synth/build.py",
+        {"SYNTH_OUT": "local/synth_offscreen",
+         "SYNTH_CFLAGS": "-DSYNTH_RT_OFFSCREEN"},
+        "local/synth_offscreen", "synth", ["synth_geo.dll", "synth_io.dll"],
+        "recomp_d3d7,recomp_dsound", []),
 }
 
 
@@ -36,6 +65,28 @@ def drive(*args):
   """Runs cmr_recomp.py with `args`; returns the CompletedProcess."""
   return subprocess.run([sys.executable, DRIVER, *args], cwd=ROOT,
                         capture_output=True, text=True)
+
+
+def rebuild_suite(name):
+  """Builds the fixture images, lifts them and builds the host app.
+  Returns (ok, message). Suites without an entry are left alone."""
+  if name not in REBUILD:
+    return True, "nothing to rebuild"
+  script, env, outdir, exe, dlls, libs, flags = REBUILD[name]
+  r = subprocess.run([sys.executable, os.path.join(ROOT, script)], cwd=ROOT,
+                     env=dict(os.environ, **env), capture_output=True,
+                     text=True)
+  if r.returncode:
+    return False, "image build failed: " + r.stderr[-200:]
+  d = os.path.join(ROOT, outdir)
+  mods = [a for dll in dlls for a in ("--module", os.path.join(d, dll))]
+  r = drive("lift", name, os.path.join(d, exe + ".exe"), *mods,
+            "--libs", libs, "--manifest", os.path.join(d, exe + ".manifest"),
+            *flags)
+  if r.returncode:
+    return False, "lift failed: " + r.stderr[-200:]
+  r = drive("build", name)
+  return r.returncode == 0, "rebuilt" if not r.returncode else r.stderr[-200:]
 
 
 def run_suite(name, refresh):
@@ -56,16 +107,50 @@ def run_suite(name, refresh):
                                  else "") + line
 
 
+def check_patches():
+  """Checks patches/tests.json against the last diff.json of each suite.
+  Returns the number of failed checks (printed)."""
+  pdir = os.path.join(HERE, "patches")
+  tests = json.load(open(os.path.join(pdir, "tests.json")))["tests"]
+  bad = 0
+  for p in sorted(f for f in os.listdir(pdir) if f.endswith(".patch")):
+    ts = [t for t in tests if t["match"] in p]
+    if not ts:
+      print(f"FAIL {p}: no regression test declared")
+      bad += 1
+    for t in ts:
+      path = os.path.join(ROOT, "local/recomp", t["suite"], "diff.json")
+      recs = [r for r in json.load(open(path))["records"]
+              if re.fullmatch(t["kernels"], r["name"])]
+      wrong = [r for r in recs if r["status"] in ("silent-wrong", "missing")]
+      ok = len(recs) >= t["min"] and not wrong
+      print(f"{'PASS' if ok else 'FAIL'} {p[:48]}: {len(recs)} "
+            f"{t['suite']}/{t['kernels']} records, {len(wrong)} wrong")
+      bad += not ok
+  return bad
+
+
 def main():
   ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
   ap.add_argument("--refresh", action="store_true")
+  ap.add_argument("--rebuild", action="store_true",
+                  help="rebuild images, lift and build each suite first")
+  ap.add_argument("--patches", action="store_true")
   ap.add_argument("suites", nargs="*", default=list(SUITES))
   args = ap.parse_args()
   bad = 0
   for name in args.suites:
+    if args.rebuild:
+      ok, line = rebuild_suite(name)
+      print(f"{'PASS' if ok else 'FAIL'} {name}: {line}")
+      if not ok:
+        bad += 1
+        continue
     ok, line = run_suite(name, args.refresh)
     print(f"{'PASS' if ok else 'FAIL'} {name}: {line}")
     bad += not ok
+  if args.patches:
+    bad += check_patches()
   return 1 if bad else 0
 
 
