@@ -4,6 +4,8 @@
 //                data symbol, forwarded exports, GetProcAddress by name and
 //                ordinal, missing optional DLLs/functions, a DllMain that
 //                refuses to attach, imports that are never called.
+//   com          COM activation, BSTR/VARIANT and type libraries (grp_com.c,
+//                isrv.dll), diffed against Wine like "imp".
 //   fail_unimpl  calls a provided DLL's function that has no handler.
 //   fail_dll     calls a function of a DLL the runtime does not provide.
 //   fail_data    reads an imported data symbol with no data export.
@@ -28,6 +30,7 @@ IMPORT void WINAPI_ DragAcceptFiles(void*, int);
 IMPORT int32_t NlsMbCodePageTag;
 
 typedef int32_t (*fn1)(int32_t);
+void run_com(void);
 
 // The first four DllMain tags, 16 bits each (the order they ran in).
 static uint64_t tags4(void) {
@@ -94,6 +97,8 @@ void interop_start(void) {
     emit("fail_data_before", 0, 1, 1);
     emit("fail_data_value", 0, (uint32_t)NlsMbCodePageTag, 8);
   }
-  if (!(fu || fd || fv)) run_imp();
+  const int com = has_arg(" com"), imp = has_arg(" imp");
+  if (com) run_com();
+  if (imp || !(fu || fd || fv || com)) run_imp();
   ExitProcess(0);
 }

@@ -1,0 +1,5 @@
+LIBRARY oleaut32.dll
+EXPORTS
+  SysAllocStringLen@8 @4 NONAME
+  SysStringLen@4 @7 NONAME
+  VariantClear@4 @9 NONAME

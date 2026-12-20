@@ -110,6 +110,12 @@
       "min": 16
     },
     {
+      "match": "registry-driven-COM",
+      "suite": "interop",
+      "kernels": "com_.*",
+      "min": 57
+    },
+    {
       "match": "bind-imports-between-lifted",
       "suite": "native",
       "kernels": "smoke",

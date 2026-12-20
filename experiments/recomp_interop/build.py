@@ -6,6 +6,7 @@
   idep_a.dll    imports idep_b (functions and a data symbol)
   fwd.dll       forwarded exports into idep_b (by name and ordinal)
   ifail.dll     DllMain refuses to attach (loaded dynamically)
+  isrv.dll      in-process COM server (registers itself; oleaut32 by ordinal)
 
 Import libraries come from the linker (--out-implib) or dlltool .def files.
 Needs `python -m ziglang` in local/venv. Usage: build.py
@@ -26,6 +27,8 @@ DLLS = {
     "idep_a": ("MOD_A", "0x10000000", ["idep_b"]),
     "ifail": ("MOD_FAIL", "0x10300000", ["idep_b"]),
 }
+# The COM server is built from its own source, with oleaut32 by ordinal.
+ISRV_LIBS = ["-lole32", "-ladvapi32", os.path.join(HERE, "isrv.def")]
 
 
 def dll_lib(out, name):
@@ -59,15 +62,23 @@ def main():
                             dll_lib(OUT, "idep_b"), "-shared", "-nostdlib",
                             "-Wl,--entry=mod_entry@12", "-Wl,--no-dynamicbase"])
   fx.strip_relocs(f"{OUT}/fwd.dll")
+  fx.run(fx.ZIG + fx.X86 + [os.path.join(HERE, "isrv.c"),
+                            os.path.join(fx.HERE, "rt.c"), "-o", f"{OUT}/isrv.dll",
+                            "-Wl,--image-base=0x10400000",
+                            def_lib(OUT, "isrv_oleaut", "isrv_imports.def")] +
+         ISRV_LIBS + DLL)
+  fx.strip_relocs(f"{OUT}/isrv.dll")
   libs = [dll_lib(OUT, n) for n in ("idep_a", "idep_b", "fwd")]
+  libs.append(def_lib(OUT, "oleaut_names", "oleaut32_names.def"))
   libs += [def_lib(OUT, "unmodelled", "unmodelled.def"),
            def_lib(OUT, "ntdlldata", "ntdll_data.def"),
            def_lib(OUT, "shell32fn", "shell32_fn.def")]
   exe = f"{OUT}/interop.exe"
   fx.run(fx.ZIG + fx.X86 + [os.path.join(HERE, "imp_main.c"),
+                            os.path.join(HERE, "grp_com.c"),
                             os.path.join(fx.HERE, "rt.c"), *libs, "-o", exe,
                             "-nostdlib", "-lkernel32",
-                            "-Wl,--entry=interop_start", "-Wl,--subsystem,console",
+                            "-lole32", "-Wl,--entry=interop_start", "-Wl,--subsystem,console",
                             "-Wl,--no-dynamicbase", "-Wl,--image-base=0x400000"])
   fx.strip_relocs(exe)
   open(f"{OUT}/interop.manifest", "w").write("")

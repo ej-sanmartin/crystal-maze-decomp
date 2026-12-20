@@ -1,0 +1,690 @@
+From 3e044c88b1ed2ccd45a0a6a5f71364d89a1b066f Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Sun, 20 Dec 2026 01:54:24 -0500
+Subject: [PATCH 19/19] ole32: registry-driven COM activation and oleaut32
+ BSTR/VARIANT
+
+CoGetClassObject/CoCreateInstance activate an InprocServer32 named in the
+registry through the server's DllGetClassObject and class factory (the
+server is a lifted DLL; HLE classes are still tried first), with
+per-thread CoInitialize semantics (S_FALSE, RPC_E_CHANGED_MODE,
+CO_E_NOTINITIALIZED), CLSIDFromProgID/ProgIDFromCLSID and ProgIDs in
+CLSIDFromString. oleaut32 gains SysAlloc*/SysReAlloc*/SysStringLen/ByteLen
+and VariantInit/Clear/Copy (SAFEARRAYs are fatal and named), and an
+OrdinalName alias makes imports by name and by ordinal reach one handler.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ CMakeLists.txt                     |   2 +
+ src/runtime/hle/com.cpp            |  47 ++++++++
+ src/runtime/hle/com.h              |  18 ++-
+ src/runtime/hle/com_activation.cpp | 186 +++++++++++++++++++++++++++++
+ src/runtime/hle/hle.cpp            |  22 +++-
+ src/runtime/hle/hle.h              |   8 ++
+ src/runtime/hle/ole32.cpp          |  82 +------------
+ src/runtime/hle/oleaut32.cpp       | 142 ++++++++++++++++++++++
+ 8 files changed, 424 insertions(+), 83 deletions(-)
+ create mode 100644 src/runtime/hle/com_activation.cpp
+ create mode 100644 src/runtime/hle/oleaut32.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index fc04b11..dffc888 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -107,6 +107,8 @@ add_library(recomp_runtime SHARED
+   src/runtime/hle/advapi32.cpp
+   src/runtime/hle/registry.cpp
+   src/runtime/hle/ole32.cpp
++  src/runtime/hle/com_activation.cpp
++  src/runtime/hle/oleaut32.cpp
+   src/runtime/hle/generic_api.cpp
+   src/runtime/hle/user32_input.cpp
+   src/runtime/hle/user32_window.cpp
+diff --git a/src/runtime/hle/com.cpp b/src/runtime/hle/com.cpp
+index 6c0374c..e8ef160 100644
+--- a/src/runtime/hle/com.cpp
++++ b/src/runtime/hle/com.cpp
+@@ -1,5 +1,7 @@
+ #include "runtime/hle/com.h"
+ 
++#include <cctype>
++#include <cstdio>
+ #include <cstring>
+ #include <map>
+ #include <mutex>
+@@ -100,6 +102,15 @@ CreateFn FindCoClass(uint32_t clsid) {
+   return nullptr;
+ }
+ 
++uint32_t AllocBstrBytes(uint32_t data, uint32_t bytes) {
++  const uint32_t p = HeapAllocProcess(4 + bytes + 2, false);
++  Wr32(p, bytes);
++  if (data) std::memcpy(GPtr(p + 4), GPtr(data), bytes);
++  else std::memset(GPtr(p + 4), 0, bytes);
++  Wr16(p + 4 + bytes, 0);
++  return p + 4;
++}
++
+ uint32_t AllocBstr(const std::u16string& s) {
+   const uint32_t bytes = uint32_t(s.size() * 2);
+   const uint32_t p = HeapAllocProcess(4 + bytes + 2, false);
+@@ -109,6 +120,42 @@ uint32_t AllocBstr(const std::u16string& s) {
+   return p + 4;
+ }
+ 
++uint32_t BstrBytes(uint32_t bstr) { return bstr ? Rd32(bstr - 4) : 0; }
++
++std::string GuidString(uint32_t g) {
++  char buf[48];
++  const uint8_t* b = GPtr(g + 8);
++  std::snprintf(buf, sizeof buf,
++                "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", Rd32(g),
++                Rd16(g + 4), Rd16(g + 6), b[0], b[1], b[2], b[3], b[4], b[5],
++                b[6], b[7]);
++  return buf;
++}
++
++bool ParseGuidString(const std::string& s, uint32_t g) {
++  if (s.size() != 38 || s[0] != '{' || s[9] != '-' || s[14] != '-' ||
++      s[19] != '-' || s[24] != '-' || s[37] != '}')
++    return false;
++  for (size_t i = 1; i < 37; i++)
++    if (i != 9 && i != 14 && i != 19 && i != 24 && !std::isxdigit(uint8_t(s[i])))
++      return false;
++  auto hex = [&](size_t at, size_t n) {
++    return uint32_t(std::stoul(s.substr(at, n), nullptr, 16));
++  };
++  Wr32(g, hex(1, 8));
++  Wr16(g + 4, uint16_t(hex(10, 4)));
++  Wr16(g + 6, uint16_t(hex(15, 4)));
++  static const size_t at[8] = {20, 22, 25, 27, 29, 31, 33, 35};
++  for (int i = 0; i < 8; i++) Wr8(g + 8 + i, uint8_t(hex(at[i], 2)));
++  return true;
++}
++
++uint32_t GuestGuid(const guest::GUID& g) {
++  const uint32_t p = HeapAllocProcess(16, false);
++  std::memcpy(GPtr(p), &g, sizeof g);
++  return p;
++}
++
+ void FreeBstr(uint32_t bstr) {
+   if (bstr) HeapFreeProcess(bstr - 4);
+ }
+diff --git a/src/runtime/hle/com.h b/src/runtime/hle/com.h
+index 9b6dc0c..74d795c 100644
+--- a/src/runtime/hle/com.h
++++ b/src/runtime/hle/com.h
+@@ -63,11 +63,27 @@ struct CoClassRegistrar {
+   }
+ };
+ 
++// "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}" of the GUID at guest address g.
++std::string GuidString(uint32_t g);
++// Parses exactly the 38-character braced form into the GUID at g.
++bool ParseGuidString(const std::string& s, uint32_t g);
++// A guest copy of a well-known GUID (allocated once per call site: keep it).
++uint32_t GuestGuid(const guest::GUID& g);
++
+ // BSTRs (oleaut32 SysAllocString/SysFreeString): the byte length, then
+ // the characters and a NUL; the pointer is to the characters.
+ uint32_t AllocBstr(const std::u16string& s);
++// `bytes` bytes copied from guest `data` (zero-filled if data is 0).
++uint32_t AllocBstrBytes(uint32_t data, uint32_t bytes);
+ void FreeBstr(uint32_t bstr);
++// Byte length of a BSTR (0 for NULL).
++uint32_t BstrBytes(uint32_t bstr);
+ 
+-constexpr uint32_t kS_OK = 0, kE_NOINTERFACE = 0x80004002;
++constexpr uint32_t kS_OK = 0, kS_FALSE = 1, kE_NOINTERFACE = 0x80004002,
++                   kRegdbEClassNotReg = 0x80040154,
++                   kClassEClassNotAvailable = 0x80040111,
++                   kCoEClassString = 0x800401F3, kCoENotInitialized = 0x800401F0,
++                   kCoEDllNotFound = 0x800401F8, kCoEErrorInDll = 0x800401F9,
++                   kRpcEChangedMode = 0x80010106;
+ 
+ }  // namespace recomp::com
+diff --git a/src/runtime/hle/com_activation.cpp b/src/runtime/hle/com_activation.cpp
+new file mode 100644
+index 0000000..1e3b0c1
+--- /dev/null
++++ b/src/runtime/hle/com_activation.cpp
+@@ -0,0 +1,186 @@
++// ole32 COM initialisation and class activation: apartments per thread,
++// CoGetClassObject / CoCreateInstance through the registry (an in-process
++// server is a lifted DLL named by InprocServer32; its DllGetClassObject
++// runs as guest code), CLSIDFromProgID. HLE classes (com.h) are tried first
++// by CoCreateInstance, as before.
++//
++// Not modelled: out-of-process and remote servers (REGDB_E_CLASSNOTREG, as
++// when none is registered), threading-model marshalling (every object is
++// used directly: one address space, no apartments to cross), COM unloading
++// (a server DLL stays loaded: CoFreeUnusedLibraries is not provided).
++
++#include <set>
++
++#include "runtime/hle/com.h"
++#include "runtime/hle/hle.h"
++#include "runtime/hle/kernel32_state.h"
++#include "runtime/hle/registry.h"
++#include "runtime/hle/win32.h"
++#include "runtime/log.h"
++#include "runtime/modules.h"
++
++namespace recomp::hle {
++namespace {
++
++using namespace win32;
++
++constexpr uint32_t kClsctxInprocServer = 1, kClsctxInprocHandler = 2;
++constexpr uint32_t kCoinitApartmentThreaded = 2;
++constexpr guest::GUID kIidIClassFactory = {
++    0x00000001, 0x0000, 0x0000, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
++
++// This thread's COM apartment: the number of CoInitialize calls not yet
++// undone and the mode of the first (S_FALSE and RPC_E_CHANGED_MODE follow
++// from them, as on Windows).
++thread_local int t_com_inits = 0;
++thread_local bool t_com_sta = false;
++
++uint32_t CoInit(bool sta) {
++  if (t_com_inits > 0 && t_com_sta != sta) return com::kRpcEChangedMode;
++  const uint32_t hr = t_com_inits ? com::kS_FALSE : com::kS_OK;
++  t_com_sta = sta;
++  t_com_inits++;
++  return hr;
++}
++
++// Server DLLs COM has loaded (each holds one loader reference for good).
++std::set<std::string>& ComLoaded() {
++  static std::set<std::string> s;
++  return s;
++}
++
++// "C:\dir\x.dll" or "\"x.dll\" /arg" -> "x.dll".
++std::string ServerFile(std::string path) {
++  if (!path.empty() && path[0] == '"') {
++    const size_t q = path.find('"', 1);
++    path = path.substr(1, q == std::string::npos ? q : q - 1);
++  }
++  const size_t slash = path.find_last_of("\\/");
++  return slash == std::string::npos ? path : path.substr(slash + 1);
++}
++
++// CoGetClassObject for an in-process server named by the registry. On
++// success *out is the interface `riid` of the class object.
++uint32_t GetClassObjectInproc(Ctx& c, uint32_t clsid, uint32_t ctx, uint32_t riid,
++                              uint32_t out) {
++  const std::string key = "hkcr\\clsid\\" + com::GuidString(clsid);
++  std::string server;
++  if (!(ctx & (kClsctxInprocServer | kClsctxInprocHandler)) ||
++      !registry::ReadString(key + "\\inprocserver32", "", &server)) {
++    WarnF("CoGetClassObject(%s): no in-process server registered\n",
++          com::GuidString(clsid).c_str());
++    return com::kRegdbEClassNotReg;
++  }
++  const std::string file = ServerFile(server);
++  Module* m = loader::Find(file);
++  if (!m) {
++    WarnF("CoGetClassObject(%s): server %s is not a module of this process\n",
++          com::GuidString(clsid).c_str(), server.c_str());
++    return com::kCoEDllNotFound;
++  }
++  {
++    std::lock_guard<std::recursive_mutex> l(loader::Lock());
++    if (!ComLoaded().count(m->name)) {
++      uint32_t err = 0;
++      if (!loader::Acquire(c, *m, &err)) return com::kCoEDllNotFound;
++      ComLoaded().insert(m->name);
++    }
++  }
++  std::string why;
++  const gaddr fn = loader::ResolveExport(*m, "DllGetClassObject", &why);
++  if (!fn) {
++    WarnF("CoGetClassObject: %s has no DllGetClassObject (%s)\n", file.c_str(), why.c_str());
++    return com::kCoEErrorInDll;
++  }
++  return uint32_t(CallGuest(c, fn, {clsid, riid, out}));
++}
++
++// (rclsid, dwClsContext, pServerInfo, riid, ppv)
++HLE("ole32.dll", CoGetClassObject, 5) {
++  const uint32_t out = Arg(c, 4);
++  if (!out) return kEInvalidArg;
++  Wr32(out, 0);
++  if (!t_com_inits) return com::kCoENotInitialized;
++  return GetClassObjectInproc(c, Arg(c, 0), uint32_t(Arg(c, 1)), Arg(c, 3), out);
++}
++
++// (rclsid, pUnkOuter, dwClsContext, riid, ppv): the classes HLE modules
++// register (com.h), else the registry's in-process server through its
++// class factory. The others games create are optional and
++// REGDB_E_CLASSNOTREG reads as "not installed": DirectPlay8 (multiplayer),
++// the Zone update object and the Game Explorer (VerifyAccess: access is
++// then not denied).
++HLE("ole32.dll", CoCreateInstance, 5) {
++  const uint32_t clsid = Arg(c, 0), outer = Arg(c, 1), ctx = uint32_t(Arg(c, 2));
++  const uint32_t riid = Arg(c, 3), out = Arg(c, 4);
++  if (!out) return kEInvalidArg;
++  Wr32(out, 0);
++  if (com::CreateFn create = com::FindCoClass(clsid)) {
++    uint32_t obj = 0;
++    const uint32_t hr = create(riid, &obj);
++    Wr32(out, obj);
++    return hr;
++  }
++  if (!t_com_inits) return com::kCoENotInitialized;
++  static const uint32_t iid_factory = com::GuestGuid(kIidIClassFactory);
++  const uint32_t pfactory = HeapAllocProcess(4, true);
++  uint32_t hr = GetClassObjectInproc(c, clsid, ctx, iid_factory, pfactory);
++  if (hr == 0) {
++    const uint32_t factory = Rd32(pfactory);
++    const uint32_t vt = Rd32(factory);
++    // IClassFactory::CreateInstance(this, pUnkOuter, riid, ppvObject)
++    hr = uint32_t(CallGuest(c, Rd32(vt + 12), {factory, outer, riid, out}));
++    CallGuest(c, Rd32(vt + 8), {factory});  // Release
++  }
++  HeapFreeProcess(pfactory);
++  return hr;
++}
++
++HLE("ole32.dll", CoInitialize, 1) { return CoInit(true); }
++HLE("ole32.dll", CoInitializeEx, 2) {
++  return CoInit(uint32_t(Arg(c, 1)) & kCoinitApartmentThreaded);
++}
++HLE("ole32.dll", CoUninitialize, 0) {
++  if (t_com_inits > 0) t_com_inits--;
++  return 0;
++}
++
++// The CLSID a ProgID names (HKCR\<progid>\CLSID); false if not registered.
++bool ProgIdToClsid(const std::string& progid, uint32_t clsid_out) {
++  std::string text;
++  return registry::ReadString("hkcr\\" + progid + "\\clsid", "", &text) &&
++         com::ParseGuidString(text, clsid_out);
++}
++
++// (lpsz, pclsid): a braced CLSID string (NULL is CLSID_NULL), else a
++// ProgID looked up in the registry.
++HLE("ole32.dll", CLSIDFromString, 2) {
++  if (!Arg(c, 0)) {
++    std::memset(GPtr(Arg(c, 1)), 0, 16);
++    return 0;
++  }
++  const std::string s = Narrow(GWStr(Arg(c, 0)));
++  if (com::ParseGuidString(s, Arg(c, 1))) return 0;
++  return !s.empty() && s[0] != '{' && ProgIdToClsid(s, Arg(c, 1)) ? 0 : com::kCoEClassString;
++}
++
++// (lpszProgID, lpclsid)
++HLE("ole32.dll", CLSIDFromProgID, 2) {
++  const std::string s = Narrow(GWStr(Arg(c, 0)));
++  return ProgIdToClsid(s, Arg(c, 1)) ? 0 : com::kCoEClassString;
++}
++
++// (rclsid, lplpszProgID): the string is CoTaskMemAlloc'd.
++HLE("ole32.dll", ProgIDFromCLSID, 2) {
++  std::string progid;
++  if (!registry::ReadString("hkcr\\clsid\\" + com::GuidString(Arg(c, 0)) + "\\progid", "",
++                            &progid))
++    return com::kRegdbEClassNotReg;
++  const uint32_t p = HeapAllocProcess(2 * (progid.size() + 1), false);
++  PutWStr(p, progid);
++  Wr32(Arg(c, 1), p);
++  return 0;
++}
++
++}  // namespace
++}  // namespace recomp::hle
+diff --git a/src/runtime/hle/hle.cpp b/src/runtime/hle/hle.cpp
+index 2208df5..3d48993 100644
+--- a/src/runtime/hle/hle.cpp
++++ b/src/runtime/hle/hle.cpp
+@@ -39,6 +39,17 @@ std::map<std::string, std::set<std::string>>& DeclaredExports() {
+   return e;
+ }
+ 
++// (dll, export name) -> "#ordinal" (see OrdinalName).
++std::map<std::pair<std::string, std::string>, std::string>& OrdinalNames() {
++  static std::map<std::pair<std::string, std::string>, std::string> n;
++  return n;
++}
++// The registered spelling of dll!name.
++std::string Canon(const std::string& dll, const std::string& name) {
++  auto it = OrdinalNames().find({dll, name});
++  return it == OrdinalNames().end() ? name : it->second;
++}
++
+ struct Slot {
+   std::string dll, name;
+   const Def* def;  // nullptr: unimplemented
+@@ -78,7 +89,8 @@ const std::vector<std::string>& KnownDlls() {
+ gaddr ThunkBase() { return g_proc->x64 ? kThunkBase64 : kThunkBase; }
+ gaddr ModuleRegion() { return g_proc->x64 ? kModuleRegion64 : kModuleRegion; }
+ 
+-gaddr AddSlot(const std::string& dll, const std::string& name) {
++gaddr AddSlot(const std::string& dll, const std::string& export_name) {
++  const std::string name = Canon(dll, export_name);
+   std::lock_guard<std::mutex> l(g_slots_mu);
+   for (size_t i = 0; i < g_slots.size(); i++)
+     if (g_slots[i].dll == dll && g_slots[i].name == name)
+@@ -131,6 +143,10 @@ DataExport::DataExport(const char* dll, const char* name, uint32_t size, void (*
+   DataRegistry()[{dll, name}] = DataDef{size, init};
+ }
+ 
++OrdinalName::OrdinalName(const char* dll, const char* name, int ordinal) {
++  OrdinalNames()[{dll, name}] = "#" + std::to_string(ordinal);
++}
++
+ Exports::Exports(const char* dll, std::initializer_list<const char*> names) {
+   auto& s = DeclaredExports()[dll];
+   for (const char* n : names) s.insert(n);
+@@ -150,7 +166,7 @@ std::string NormaliseDll(std::string dll) {
+ gaddr ImportThunk(const std::string& dll, const std::string& name) {
+   std::string n = NormaliseDll(dll);
+   if (gaddr data = DataAddress(n, name)) return data;
+-  if (!Registry().count({n, name}))
++  if (!Registry().count({n, Canon(n, name)}))
+     RECOMP_TRACE("hle: import %s!%s has no handler\n", n.c_str(), name.c_str());
+   return AddSlot(n, name);
+ }
+@@ -276,7 +292,7 @@ gaddr ProcAddress(gaddr hmodule, const std::string& name) {
+   if (hmodule < ModuleRegion() || idx >= k.size()) return 0;
+   if (gaddr data = DataAddress(k[idx], name)) return data;
+   const std::string& dll = k[idx];
+-  if (!Registry().count({dll, name})) {
++  if (!Registry().count({dll, Canon(dll, name)})) {
+     auto ex = DeclaredExports().find(dll);
+     if (ex != DeclaredExports().end() && ex->second.count(name))
+       return AddSlot(dll, name);  // a real export; fatal if ever called
+diff --git a/src/runtime/hle/hle.h b/src/runtime/hle/hle.h
+index 37ca03b..67831f3 100644
+--- a/src/runtime/hle/hle.h
++++ b/src/runtime/hle/hle.h
+@@ -60,6 +60,14 @@ struct DataExport {
+   DataExport(const char* dll, const char* name, uint32_t size, void (*init)(gaddr) = nullptr);
+ };
+ 
++// A DLL whose retail exports are imported by ordinal ("#2") also answers to
++// the export's name: OrdinalName("oleaut32.dll", "SysAllocString", 2) makes
++// imports and GetProcAddress by either spelling resolve to the one handler
++// registered as "#2".
++struct OrdinalName {
++  OrdinalName(const char* dll, const char* name, int ordinal);
++};
++
+ // The full export table of a DLL we provide, for games that GetProcAddress
+ // every entry point up front and only call some (an engine's GL loader
+ // that resolves all of opengl32). GetProcAddress then returns a thunk for any listed name;
+diff --git a/src/runtime/hle/ole32.cpp b/src/runtime/hle/ole32.cpp
+index 38a0a16..409e47b 100644
+--- a/src/runtime/hle/ole32.cpp
++++ b/src/runtime/hle/ole32.cpp
+@@ -18,42 +18,6 @@ namespace {
+ 
+ using namespace win32;
+ 
+-constexpr uint32_t kCoEClassString = 0x800401F3;
+-
+-// "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}" of the GUID at guest address g.
+-std::string FormatGuid(uint32_t g) {
+-  char buf[48];
+-  const uint8_t* b = GPtr(g + 8);
+-  std::snprintf(buf, sizeof buf,
+-                "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", Rd32(g),
+-                Rd16(g + 4), Rd16(g + 6), b[0], b[1], b[2], b[3], b[4], b[5],
+-                b[6], b[7]);
+-  return buf;
+-}
+-
+-// Parses exactly the 38-character braced form into the GUID at g.
+-bool ParseGuid(const std::string& s, uint32_t g) {
+-  if (s.size() != 38 || s[0] != '{' || s[9] != '-' || s[14] != '-' ||
+-      s[19] != '-' || s[24] != '-' || s[37] != '}')
+-    return false;
+-  for (size_t i = 1; i < 37; i++)
+-    if (i != 9 && i != 14 && i != 19 && i != 24 && !std::isxdigit(uint8_t(s[i])))
+-      return false;
+-  auto hex = [&](size_t at, size_t n) {
+-    return uint32_t(std::stoul(s.substr(at, n), nullptr, 16));
+-  };
+-  Wr32(g, hex(1, 8));
+-  Wr16(g + 4, uint16_t(hex(10, 4)));
+-  Wr16(g + 6, uint16_t(hex(15, 4)));
+-  static const size_t at[8] = {20, 22, 25, 27, 29, 31, 33, 35};
+-  for (int i = 0; i < 8; i++) Wr8(g + 8 + i, uint8_t(hex(at[i], 2)));
+-  return true;
+-}
+-
+-HLE("ole32.dll", CoInitialize, 1) { return 0; }  // S_OK
+-HLE("ole32.dll", CoInitializeEx, 2) { return 0; }
+-HLE("ole32.dll", CoUninitialize, 0) { return 0; }
+-
+ // The COM task allocator: the process heap (a NULL free is a no-op).
+ HLE64("ole32.dll", CoTaskMemAlloc, 1) { return HeapAllocProcess(Arg(c, 0), false); }
+ HLE64("ole32.dll", CoTaskMemFree, 1) {
+@@ -61,24 +25,6 @@ HLE64("ole32.dll", CoTaskMemFree, 1) {
+   return 0;
+ }
+ 
+-// (rclsid, pUnkOuter, dwClsContext, riid, ppv): the classes HLE modules
+-// register (com.h). The others games create are optional and
+-// REGDB_E_CLASSNOTREG reads as "not installed", as on a system without
+-// them: DirectPlay8 (multiplayer), the Zone update object and the Game
+-// Explorer (VerifyAccess: access is then not denied).
+-HLE("ole32.dll", CoCreateInstance, 5) {
+-  uint32_t clsid = Arg(c, 0), out = Arg(c, 4);
+-  if (com::CreateFn create = com::FindCoClass(clsid)) {
+-    uint32_t obj = 0;
+-    uint32_t hr = create(Arg(c, 3), &obj);
+-    if (out) Wr32(out, obj);
+-    return hr;
+-  }
+-  WarnF("CoCreateInstance({%08X-...}): class not available\n", Rd32(clsid));
+-  if (out) Wr32(out, 0);
+-  return 0x80040154;
+-}
+-
+ // (pProxy, dwAuthnSvc, dwAuthzSvc, pServerPrincName, dwAuthnLevel,
+ // dwImpLevel, pAuthInfo, dwCapabilities): the objects are in-process, so
+ // there is no proxy security to set.
+@@ -93,7 +39,7 @@ HLE("ole32.dll", CoCreateGuid, 1) {
+ }
+ 
+ HLE("ole32.dll", StringFromGUID2, 3) {
+-  std::string s = FormatGuid(Arg(c, 0));
++  std::string s = com::GuidString(Arg(c, 0));
+   uint32_t out = Arg(c, 1), cap = Arg(c, 2);
+   if (cap < s.size() + 1) return 0;
+   PutWStr(out, s);
+@@ -101,23 +47,12 @@ HLE("ole32.dll", StringFromGUID2, 3) {
+ }
+ 
+ HLE("ole32.dll", IIDFromString, 2) {
+-  return ParseGuid(Narrow(GWStr(Arg(c, 0))), Arg(c, 1)) ? 0 : kEInvalidArg;
+-}
+-
+-// (lpsz, pclsid): a braced CLSID string (NULL is CLSID_NULL). ProgIDs are
+-// looked up in the registry on Windows; none are registered here, so
+-// anything else is CO_E_CLASSSTRING.
+-HLE("ole32.dll", CLSIDFromString, 2) {
+-  if (!Arg(c, 0)) {
+-    std::memset(GPtr(Arg(c, 1)), 0, 16);
+-    return 0;
+-  }
+-  return ParseGuid(Narrow(GWStr(Arg(c, 0))), Arg(c, 1)) ? 0 : kCoEClassString;
++  return com::ParseGuidString(Narrow(GWStr(Arg(c, 0))), Arg(c, 1)) ? 0 : kEInvalidArg;
+ }
+ 
+ // (rclsid, lplpsz): the string is CoTaskMemAlloc'd.
+ HLE("ole32.dll", StringFromCLSID, 2) {
+-  std::string s = FormatGuid(Arg(c, 0));
++  std::string s = com::GuidString(Arg(c, 0));
+   uint32_t p = HeapAllocProcess(2 * (s.size() + 1), false);
+   PutWStr(p, s);
+   Wr32(Arg(c, 1), p);
+@@ -139,16 +74,5 @@ HLE("ole32.dll", CoTaskMemRealloc, 2) {
+   return p;
+ }
+ 
+-// ---- oleaut32 (imported by ordinal) -----------------------------------------
+-
+-HLE_NAMED("oleaut32.dll", "#2", SysAllocString, 1) {
+-  return Arg(c, 0) ? com::AllocBstr(GWStr(Arg(c, 0))) : 0;
+-}
+-
+-HLE_NAMED("oleaut32.dll", "#6", SysFreeString, 1) {
+-  com::FreeBstr(Arg(c, 0));
+-  return 0;
+-}
+-
+ }  // namespace
+ }  // namespace recomp::hle
+diff --git a/src/runtime/hle/oleaut32.cpp b/src/runtime/hle/oleaut32.cpp
+new file mode 100644
+index 0000000..af15bd3
+--- /dev/null
++++ b/src/runtime/hle/oleaut32.cpp
+@@ -0,0 +1,142 @@
++// oleaut32: BSTRs and the VARIANT lifetime functions. Retail binaries
++// import them by ordinal; the names are aliases (OrdinalName). Ordinals
++// are those of Windows' oleaut32 (checked against Wine's export table).
++// SAFEARRAYs and VARIANT conversion are not modelled: a VARIANT that owns
++// one is fatal to clear or copy, and named, rather than leaked or faked.
++
++#include "runtime/hle/com.h"
++#include "runtime/hle/hle.h"
++#include "runtime/hle/kernel32_state.h"
++#include "runtime/log.h"
++
++namespace recomp::hle {
++namespace {
++
++enum Vt : uint16_t {
++  kVtEmpty = 0, kVtNull = 1, kVtI2 = 2, kVtI4 = 3, kVtR4 = 4, kVtR8 = 5,
++  kVtCy = 6, kVtDate = 7, kVtBstr = 8, kVtDispatch = 9, kVtError = 10,
++  kVtBool = 11, kVtVariant = 12, kVtUnknown = 13, kVtDecimal = 14,
++  kVtI1 = 16, kVtUi1 = 17, kVtUi2 = 18, kVtUi4 = 19, kVtI8 = 20, kVtUi8 = 21,
++  kVtInt = 22, kVtUint = 23, kVtRecord = 36,
++  kVtByRef = 0x4000, kVtArray = 0x2000, kVtVector = 0x1000,
++};
++constexpr uint32_t kDispEBadVarType = 0x80020008;
++
++// Plain data types a VARIANT may hold by value (no ownership).
++bool IsPlain(uint16_t t) {
++  switch (t) {
++    case kVtEmpty: case kVtNull: case kVtI2: case kVtI4: case kVtR4:
++    case kVtR8: case kVtCy: case kVtDate: case kVtError: case kVtBool:
++    case kVtDecimal: case kVtI1: case kVtUi1: case kVtUi2: case kVtUi4:
++    case kVtI8: case kVtUi8: case kVtInt: case kVtUint:
++      return true;
++  }
++  return false;
++}
++
++// Calls IUnknown method `slot` (1 AddRef, 2 Release) of a guest object.
++void CallUnknown(Ctx& c, uint32_t obj, int slot) {
++  if (obj) CallGuest(c, Rd32(Rd32(obj) + 4 * slot), {obj});
++}
++
++HLE_NAMED("oleaut32.dll", "#2", SysAllocString, 1) {
++  return Arg(c, 0) ? com::AllocBstr(GWStr(Arg(c, 0))) : 0;
++}
++static ::recomp::hle::OrdinalName n2{"oleaut32.dll", "SysAllocString", 2};
++
++// (pbstr, psz): replaces *pbstr with a copy of psz.
++HLE_NAMED("oleaut32.dll", "#3", SysReAllocString, 2) {
++  const uint32_t pb = Arg(c, 0), psz = Arg(c, 1);
++  const uint32_t fresh = psz ? com::AllocBstr(GWStr(psz)) : 0;
++  com::FreeBstr(Rd32(pb));
++  Wr32(pb, fresh);
++  return fresh != 0 || !psz;
++}
++static ::recomp::hle::OrdinalName n3{"oleaut32.dll", "SysReAllocString", 3};
++
++// (psz, len): len characters of psz (zero-filled if psz is NULL).
++HLE_NAMED("oleaut32.dll", "#4", SysAllocStringLen, 2) {
++  return com::AllocBstrBytes(Arg(c, 0), uint32_t(Arg(c, 1)) * 2);
++}
++static ::recomp::hle::OrdinalName n4{"oleaut32.dll", "SysAllocStringLen", 4};
++
++HLE_NAMED("oleaut32.dll", "#5", SysReAllocStringLen, 3) {
++  const uint32_t pb = Arg(c, 0);
++  const uint32_t fresh = com::AllocBstrBytes(Arg(c, 1), uint32_t(Arg(c, 2)) * 2);
++  com::FreeBstr(Rd32(pb));
++  Wr32(pb, fresh);
++  return 1;
++}
++static ::recomp::hle::OrdinalName n5{"oleaut32.dll", "SysReAllocStringLen", 5};
++
++HLE_NAMED("oleaut32.dll", "#6", SysFreeString, 1) {
++  com::FreeBstr(Arg(c, 0));
++  return 0;
++}
++static ::recomp::hle::OrdinalName n6{"oleaut32.dll", "SysFreeString", 6};
++
++HLE_NAMED("oleaut32.dll", "#7", SysStringLen, 1) { return com::BstrBytes(Arg(c, 0)) / 2; }
++static ::recomp::hle::OrdinalName n7{"oleaut32.dll", "SysStringLen", 7};
++
++HLE_NAMED("oleaut32.dll", "#149", SysStringByteLen, 1) { return com::BstrBytes(Arg(c, 0)); }
++static ::recomp::hle::OrdinalName n149{"oleaut32.dll", "SysStringByteLen", 149};
++
++// (psz, bytes): bytes bytes of psz (an odd count is allowed).
++HLE_NAMED("oleaut32.dll", "#150", SysAllocStringByteLen, 2) {
++  return com::AllocBstrBytes(Arg(c, 0), uint32_t(Arg(c, 1)));
++}
++static ::recomp::hle::OrdinalName n150{"oleaut32.dll", "SysAllocStringByteLen", 150};
++
++// VARIANT (16 bytes): vt at +0, the value at +8.
++HLE_NAMED("oleaut32.dll", "#8", VariantInit, 1) {
++  Wr16(Arg(c, 0), kVtEmpty);
++  return 0;
++}
++static ::recomp::hle::OrdinalName n8{"oleaut32.dll", "VariantInit", 8};
++
++// Frees what the VARIANT owns and makes it VT_EMPTY.
++uint32_t ClearVariant(Ctx& c, uint32_t v) {
++  const uint16_t vt = Rd16(v);
++  if (vt & (kVtArray | kVtVector) || (vt & ~kVtByRef) == kVtRecord)
++    FatalF("VariantClear of an unsupported VARIANT (vt %04X): SAFEARRAY and "
++           "record VARIANTs are not modelled", vt);
++  const uint16_t base = vt & ~kVtByRef;
++  const bool known = IsPlain(base) || base == kVtBstr || base == kVtDispatch ||
++                     base == kVtUnknown || base == kVtVariant;
++  if (!known) return kDispEBadVarType;
++  if (!(vt & kVtByRef)) {
++    if (base == kVtBstr) com::FreeBstr(Rd32(v + 8));
++    else if (base == kVtUnknown || base == kVtDispatch) CallUnknown(c, Rd32(v + 8), 2);
++  }
++  Wr16(v, kVtEmpty);
++  return 0;
++}
++
++HLE_NAMED("oleaut32.dll", "#9", VariantClear, 1) { return ClearVariant(c, Arg(c, 0)); }
++static ::recomp::hle::OrdinalName n9{"oleaut32.dll", "VariantClear", 9};
++
++// (pvargDest, pvargSrc): the destination is cleared first; strings are
++// copied, interface pointers gain a reference.
++HLE_NAMED("oleaut32.dll", "#10", VariantCopy, 2) {
++  const uint32_t dst = Arg(c, 0), src = Arg(c, 1);
++  if (dst == src) return 0;
++  const uint16_t vt = Rd16(src);
++  if (vt & (kVtArray | kVtVector) || (vt & ~kVtByRef) == kVtRecord)
++    FatalF("VariantCopy of an unsupported VARIANT (vt %04X): SAFEARRAY and "
++           "record VARIANTs are not modelled", vt);
++  if (uint32_t hr = ClearVariant(c, dst)) return hr;
++  std::memcpy(GPtr(dst), GPtr(src), 16);
++  if (!(vt & kVtByRef)) {
++    if (vt == kVtBstr) {
++      const uint32_t b = Rd32(src + 8);
++      Wr32(dst + 8, b ? com::AllocBstrBytes(b, com::BstrBytes(b)) : 0);
++    } else if (vt == kVtUnknown || vt == kVtDispatch) {
++      CallUnknown(c, Rd32(src + 8), 1);
++    }
++  }
++  return 0;
++}
++static ::recomp::hle::OrdinalName n10{"oleaut32.dll", "VariantCopy", 10};
++
++}  // namespace
++}  // namespace recomp::hle
