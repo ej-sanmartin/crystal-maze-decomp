@@ -2,8 +2,9 @@
 
 Companion of `RECOMP_EVALUATION.md` (tools, fixtures, numbers). Tags:
 **[C]** measured here, **[P]** probable, **[U]** not tested. Everything
-below concerns synthetic fixtures. Nothing was lifted from or run against
-`Maze.exe` or any engine DLL.
+below concerns synthetic fixtures. Sprint 2 ran the lifter on the game
+images for the census (`COMPAT_CENSUS.md`); generated source was discarded
+and nothing was executed.
 
 ## 1. Classified failures (minimal repros)
 
@@ -12,13 +13,13 @@ below concerns synthetic fixtures. Nothing was lifted from or run against
 | 1 | unsupported instruction | MMX not lifted (unimplemented site) | `regfix` group `mmx`, 2816 records | **Fixed** (patch 0001); 2814 exact, 2 reference-unreliable |
 | 2 | exception handling | `#DE` (div by zero, `INT_MIN/-1`) was fatal, not delivered to the guest SEH chain | `seh_div_*` | **Fixed** (0001) |
 | 3 | exception handling | Hardware fault (null read/write) skipped guest handlers on arm64: clang `nounwind` inference plus uncovered trapping accesses | `seh_av_read`, `seh_av_write` | **Fixed** (0001) |
-| 4 | exception handling | `ExceptionAddress` of a hardware fault is 0; of `RaiseException` it is the guest return address, not a KERNELBASE address | `seh_*` input 5 | Open, declared known; guest code that reads it differs |
-| 5 | exception handling | A handler that returns "continue" after `#DE` (re-execute) is unsupported: explicit fatal error | by reading `RaiseDivideError` | Open; explicit, not silent |
+| 4 | exception handling | `ExceptionAddress` of a hardware fault is 0; of `RaiseException` it is the guest return address, not a KERNELBASE address | `seh_*` input 5 | **Fixed** (0010, 0011). `RaiseException` reports its thunk (outside the image). Hardware faults report the EIP with the opt-in `--track-eip`; not tracked inside x87 runs or implicit stack accesses [C] for the fixtures |
+| 5 | exception handling | A handler that returns "continue" after `#DE` (re-execute) is unsupported: explicit fatal error | `seh_div_retry`, `seh_div_skip` | **Fixed** (0009): retry with edited registers, or skip with Eip advanced; any other Eip is a `BadJump` |
 | 6 | Win32 API coverage | `GetProcAddress` by ordinal returned NULL for HLE modules; `LoadLibrary("dsound.dll")` failed | `synth` group `audio` | **Fixed** (0002); 17/17 |
 | 7 | graphics compatibility | `Lock` on a render-to-texture surface returned zeros (GPU target never read back) | `synth` group `gfx` | **Fixed** (0002); 36/36 |
-| 8 | graphics compatibility | D3D7 device on an offscreen `3DDEVICE` surface drew into the window back buffer: silently no render | `synth_offscreen` | Now an explicit error (`DDERR_UNSUPPORTED` plus warning); rendering to it is **unsupported** |
-| 9 | graphics compatibility | Untextured draw with default stage state (stage 0 `MODULATE`, no texture) renders black; Wine renders the vertex colour | `synth_stage0` (11 of 36 records) | Open. Upstream samples an absent texture as (0,0,0,1). Which one matches real D3D7 is **[U]** |
-| 10 | reference quality | Rosetta 2 gives non-architectural x87 last-bit results, no MMX/x87 aliasing, wrong FNSTENV tag after MMX | `regfix` `x87_*`, `mmx_*` | Declared in `known_divergences.json` |
+| 8 | graphics compatibility | D3D7 device on an offscreen `3DDEVICE` surface drew into the window back buffer: silently no render | `synth_offscreen` | **Fixed** (0008): `OFFSCREENPLAIN\|3DDEVICE` is a GPU render target, 38/38. A memory-only surface is still an explicit error (0005, `gfx_nocaps_device_fails`) |
+| 9 | graphics compatibility | Untextured draw with default stage state (stage 0 `MODULATE`, no texture) renders black; Wine renders the vertex colour | `synth_stage0` (11 of 36 records) | **Fixed** (0007) by mirroring wined3d's `is_invalid_op`: a stage reading TEXTURE with none bound acts as `SELECTARG1(CURRENT)`. Opt-in for the ddraw device only. Agreement with real D3D7 hardware is **[U]**: recomp-toolkit (MIT, read as a reference, no code copied) documents the same Wine rule |
+| 10 | reference quality | Rosetta 2 gives non-architectural x87 last-bit results, no MMX/x87 aliasing, wrong FNSTENV tag after MMX | `regfix` `x87_*`, `mmx_*` | Declared in `known_divergences.json`; `expect` now pins the architectural value (`mmx_alias_x87`, new `mmx_tag_all_written` = 0xAAAA [P]) |
 | 11 | address translation / calling convention / control-flow recovery / PE loading | No failures in absolute addresses (31), guest-to-host memory (19), aliasing (8), function pointers (19), virtual dispatch (6), COM (5), cross-module callbacks (21), three PE images with fixed bases | `regfix`, `synth` | None found **[C]** for these fixtures |
 
 Hazards found in passing: upstream's own CPU tests run on x86-64 only;
@@ -52,9 +53,8 @@ synthetic fixtures only.
 | This engine vs Genesis3D | **Not applicable** | Unchanged |
 | Native without any x86 execution | **Demonstrated** for the synthetic app | `file`: Mach-O arm64; `otool -L`: no Wine/Rosetta libraries; the code is clang-compiled lifted C++ |
 
-Nothing was found that is **demonstrably unsupported** except rendering
-to an offscreen-plain D3D7 target (#8) and re-executing after a handled
-`#DE` (#5), both explicit errors.
+Nothing was found that is **demonstrably unsupported** on the fixtures
+after patches 0007 to 0011; #8 and #5 of sprint 1 are fixed.
 
 ## 3. Revised assessment
 
@@ -69,24 +69,34 @@ on the original `ddraw`/`dsound`; and the engine's size (≈2300 to 3000
 functions per image, 21k x87 sites) has not been tried. Strategy E (x86
 under a native host) is not needed if C holds for the real images.
 
+## 3b. Sprint 2 (generic runtime improvements)
+
+New fixtures passed on first run, i.e. found no bug: a fault inside a DLL
+handled by an exe frame (`seh_dll_div_zero`, `seh_dll_av_read`) and a
+COM-style exe object with two interfaces (second adjusts `this`) called
+from a DLL (`xmod_dll_calls_iface1/2`). 3727 `regfix` records: 3720 exact,
+4 close (x87 ulp), 3 known (MMX, reference unreliable and pinned), 0 wrong.
+Eleven patches now (`tools/recomp/patches/`), each with a test mapping.
+
 ## 4. Recommendation for the next milestone
 
-1. **Coverage census without running anything.** Lift the unpacked
-   `Maze.exe` and the engine DLLs to C++ in `local/` only (no execution, no
-   asset access, nothing committed) and report: unimplemented instruction
-   sites, unresolved indirect jumps, and imports with no HLE entry. This
-   needs the user's approval to run the lifter on game images, so it was
-   not done. Expected blockers [P]: `wtap.dll` (encrypted, outside the rules),
-   `CoCreateInstance` of the WebDriver class, ATL, DirectInput.
-2. **Close the D3D7 questions (#8, #9)** with a Windows or Wine
-   reference for stage 0 without a texture, and decide whether to
-   support offscreen 3D targets (upstream-compatible change, small).
-3. **Exception completeness:** `_CxxFrameHandler` C++ EH fixture and the
-   `ExceptionAddress` fields (#4), since MSVC EH is used by the game.
-4. **Real x87 reference** (a Windows x86 run by the user, issue #4) to
-   replace Rosetta for the 11 declared divergences.
-5. Upstream the two patches as separate pull requests once the user
-   approves; no commit or push has been made.
+The sprint-1 census is done (`COMPAT_CENSUS.md`). D3D7 stage 0 and
+offscreen targets, and `ExceptionAddress`, are fixed on fixtures.
+Remaining work, in order:
 
-Not recommended: a new translator, or further work on Ghidra/RetDec
-lifts, until step 1 shows what the real images need.
+1. **32-bit MSVC C++ EH.** Fixture with hand-built FuncInfo tables
+   (throw/catch, unwinding destructors, rethrow across modules), then
+   implement `__CxxFrameHandler` / `_CxxThrowException` for PE32.
+2. **msvcrt and msvcp60.** Alias msvcrt names that match ucrtbase; add
+   the MSVC6 C++ ABI only as far as the live path needs it.
+3. **Win32 and DirectDraw v1.** Fill the P0 names that a first lifted
+   boot actually calls; add the observed legacy `IDirectDraw` /
+   `IDirectDrawSurface` / clipper methods.
+4. **Windows hardware reference** (`WINDOWS_VALIDATION.md`) when a
+   Windows x86-64 machine is available. Not run yet.
+5. Upstream the eleven patches as separate pull requests once the user
+   approves. Nothing has been pushed upstream.
+
+A first native boot of the real images is not the next step: C++ EH,
+msvcrt and the protection layer (`wtap.dll`, out of scope) would stop it
+immediately. Do not decode `WLD3` payloads.

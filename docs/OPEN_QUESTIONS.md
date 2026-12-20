@@ -132,3 +132,20 @@ See `docs/NATIVE_FEASIBILITY.md` for the measured blockers.
     tag word. 11 records are declared divergences. [U]
 35. **C++ EH (`_CxxFrameHandler`) and handled-`#DE` re-execution** are
     untested/unsupported in x86recomp. [U]
+
+## x86recomp (sprint 2)
+
+- Is the unbound-texture rule (patch 0007) what real D3D7 hardware does,
+  or only wined3d? Needs a Windows x86-64 run of `synth_stage0` [U].
+- Are the Rosetta-attributed x87/MMX divergences really Rosetta's? The
+  `expect` values are derived from the SDM; a Windows hardware run
+  (`docs/WINDOWS_VALIDATION.md`) would confirm [U].
+- How many of the 398 P0 gaps are on the live path? kernel32, user32 and
+  msvcrt are not observable in the existing trace; needs a call trace
+  (e.g. `+relay` replacement) or a lifted run [U].
+- Does the engine use its own `dx7drv.dll` D3D7 path or the HLE `ddraw`?
+  Affects which of the observed `ddraw` gaps matter [U].
+- 32-bit C++ EH (`__CxxFrameHandler`, `_CxxThrowException`, FuncInfo v1) is
+  not in x86recomp and is used by five images; scope of a patch [U].
+- Does `--track-eip` cost matter for the real images (one store per memory
+  instruction)? Not measured [U].

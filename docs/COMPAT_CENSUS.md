@@ -1,0 +1,78 @@
+# Compatibility census and gap priorities (x86recomp)
+
+Aggregate results of `tools/recomp/census.py` and `census_priority.py`
+(sprint 2, phases 2 and 3). Full machine-readable output is
+`local/census/{census,priority}.json` plus `census.md` and `priority.md`
+(gitignored: derived from the game). Tags: **[C]** measured, **[P]**
+probable, **[U]** unknown. Re-run with `compat_report.py --refresh`.
+
+## Method
+
+- Inputs: Ghidra exports (function ranges), PE tables (named, ordinal,
+  delay imports and forwarded exports), the `recomp_lift` report per image
+  (generated source discarded, nothing executed), a source scan of the
+  x86recomp HLE (`hle_registry.py`), and the earlier Wine trace and load
+  order. Instruction families come from capstone over function ranges.
+- Status per imported name: `implemented`, `partial`, `stub`, `declared`
+  (named, no handler: fatal when called), `alias-candidate` (an HLE module
+  with the same function under another DLL name, e.g. msvcrt to
+  ucrtbase), `name missing`, `DLL unmodelled`, `internal` (provided by an
+  archive module). **A stub or partial entry is never counted as support.**
+  The status comes from a source heuristic, not from behaviour.
+- Observed vs inferred: kernel32, user32 and msvcrt calls are not in the
+  trace (`+relay` is excluded), so "not observed" means unknown, never
+  "unreachable". Priorities: P0 process init (statically imported before
+  `ddraw` loads), P1 graphics/middleware init, P2 seen during normal play,
+  P3 string-only (dynamic) evidence, P4 no evidence of runtime use (modules
+  never seen loaded: `SaveFileDLL`, `GDF`, `wtap`, `msvcp71`, `msvcr71`).
+
+## Lifter coverage [C]
+
+All nine analysed images lift: 149 to 4643 functions each, 7.2k to 174k
+instructions. Unimplemented sites: `Maze.exe` has 2 (one `aas`, one
+undecodable byte run at `00454455`); the other eight images have none.
+Indirect control flow is plentiful (e.g. `Maze.exe` 1705 indirect calls, 19
+jump tables); how many resolve at run time is [U].
+
+Instruction families (static): x87 sites `Maze.exe` 5732, `wdengine.dll`
+21068; MMX `Maze.exe` 580, `wdengine.dll` 1; SSE only in `wdengine.dll`
+(71). Exception handling [C]: `__CxxFrameHandler` and `_CxxThrowException`
+in five images (235 FuncInfo magics in `Maze.exe`), `_except_handler3`,
+`_setjmp3`, `RtlUnwind` in `SaveFileDLL`.
+
+## Imports (distinct names over all images)
+
+216 implemented, 15 partial, 46 stub, 39 alias candidates, 231 name
+missing, 164 in unmodelled DLLs, 1123 internal (cross-archive).
+Unmodelled DLLs: msvcp60, wininet, shlwapi, msacm32, avifil32, atl,
+dinput, iphlpapi. Name-missing hot spots: msvcrt (119 names, 80 without
+any HLE DLL), kernel32 (77), winmm (36 of 44), gdi32 (27 of 42), user32
+(25), advapi32 (22), oleaut32 (14), ole32 (14).
+
+Priority table (unique names): P0 398 (151 missing, 163 in unmodelled DLLs,
+39 alias, 10 partial, 35 stub), P1 24, P2 12, P3 13, P4 95.
+
+## Highest-impact gaps (ranked by priority, impact and effort)
+
+1. **32-bit C++ exception handling [C].** Five images use
+   `__CxxFrameHandler`/`_CxxThrowException`; the x86recomp HLE has them for
+   x64 only (`vcruntime_eh.cpp`). Needs the v1 FuncInfo unwinder.
+2. **msvcrt/msvcp60 ABI.** 119 plus 52 names, 696 and 934 call sites, no HLE
+   DLL; MSVC6 STL mangled names. msvcrt can partly alias ucrtbase [P].
+3. **Win32 breadth** (kernel32, user32, advapi32, gdi32, winmm, oleaut32,
+   ole32): many small P0 names; unknown how many are on the live path.
+4. **Legacy DirectDraw v1 interfaces and `IDirectDrawClipper`** [C]: seen
+   thousands of times in the trace (`IDirectDrawSurface::Blt` 2451,
+   `IDirectDrawClipper::GetClipList` 2740). `TestCooperativeLevel` (11971
+   calls) and `IDirect3DVertexBuffer7::Unlock` (7314) are stubs; DirectSound
+   `Lock` is partial (4671).
+5. **Out of scope by rule:** `wtap.dll` (protection layer, documented not
+   analysed) and the `WLD3.*` payloads.
+
+Dependency structure [C]: `webdriver.dll` imports from `wdengine`,
+`objectbundle`, `actorobject`; those import from `wdengine`; no
+unresolved cross-module imports. `dx7drv.dll` carries its own D3D7 driver
+path, so whether the HLE `ddraw` or the engine's DLL is used is [U].
+
+Per-module numbers change when the HLE changes; use the baseline diff
+(`compat_report.py`), not this text, for trends.

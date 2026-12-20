@@ -41,7 +41,11 @@ python3 tools/recomp/cmr_recomp.py setup      # clone, pin, patch, build, ctest
 python3 experiments/recomp_fixtures/build.py  # regression fixtures
 python3 experiments/recomp_synth/build.py     # synthetic app
 python3 tools/recomp/regress.py               # all suites vs references
+python3 tools/recomp/regress.py --rebuild     # build images, lift, build host
 python3 tools/recomp/regress.py --refresh     # regenerate Wine references
+python3 tools/recomp/regress.py --patches     # every patch has a passing test
+python3 tools/recomp/compat_report.py         # three-axis report + baseline diff
+python3 tools/recomp/windows_bundle.py        # bundle for real Windows
 ```
 
 Lift and build one app (options go before the positionals):
@@ -62,24 +66,31 @@ were not validated upstream [C]; this harness does it.
 
 ## 3. What was changed in x86recomp
 
-Two patches, kept out of the pinned clone and applied by `setup`
-(`tools/recomp/patches/`, regenerate with `git add -N` then `git diff`):
+Eleven patches on a `cmr` branch of the pinned clone, exported by
+`cmr_recomp.py export-patches` to `tools/recomp/patches/` and applied by
+`setup` with `git am`. `patches/tests.json` maps each to a minimal test
+(`regress.py --patches` fails if one has none). Each is independent of the
+project tooling and meant to be upstreamable (nothing is pushed):
 
-- `0001-cmr-mmx-div-fault-catch.patch`: (a) MMX instructions were not
-  lifted: `src/runtime/mmx.h` implements them aliased onto the x87 stack
-  (tag word and `EMMS` included) and the lifter emits them; (b) `#DE`
-  (divide by zero and `INT_MIN / -1`) was fatal; it now dispatches
-  `0xC0000094` to the guest SEH chain; (c) hardware faults (null read or
-  write) could not reach guest handlers on arm64 because clang infers
-  `nounwind` for call-free functions, dropping the call from the caller's
-  call-site table. Lifted functions that use try/catch now route loads,
-  stores and calls through `noinline` accessors that begin with a
-  never-taken `LIFT_MAY_UNWIND` call.
-- `0002-cmr-ddraw-rt-readback-dsound-ordinal.patch`: `Lock` on a
-  render-target texture reads the GPU target back; `CreateDevice` on an
-  offscreen surface fails explicitly instead of drawing to the window;
-  `GetProcAddress` by ordinal works for HLE exports (`dsound` ordinal 11)
-  and `LoadLibrary("dsound.dll")` resolves.
+| # | Patch | Test |
+|---|---|---|
+| 0001 | lift MMX aliased onto the x87 stack (`mmx.h`, tag word, EMMS) | `mmx_*` |
+| 0002 | hardware faults reach guest SEH (`LIFT_MAY_UNWIND`, noinline accessors) | `seh_av_*` |
+| 0003 | deliver `#DE` (div by zero, `INT_MIN/-1`) to the SEH chain | `seh_div_*` |
+| 0004 | `Lock` on a render-to-texture surface reads the GPU target back | `gfx_px_*` |
+| 0005 | `CreateDevice` on a memory-only offscreen surface fails explicitly | `gfx_nocaps_device_fails` |
+| 0006 | `GetProcAddress` by ordinal for HLE exports; `dsound.dll` handle | `audio_*` |
+| 0007 | D3D7: unbound texture stage passes CURRENT through (opt-in, wined3d rule) | `synth_stage0` |
+| 0008 | ddraw: `OFFSCREENPLAIN\|3DDEVICE` surfaces get a GPU render target | `synth_offscreen` |
+| 0009 | resume after a handled `#DE` (retry or skip) | `seh_div_retry/skip` |
+| 0010 | `RaiseException` reports its own thunk as `ExceptionAddress` | `seh_soft_*` |
+| 0011 | `--track-eip`: access violations report the faulting EIP | `seh_av_*` |
+
+The `regfix` suite must be lifted with `--track-eip` (`regress.py
+--rebuild` does). Reference for the D3D7 work: recomp-toolkit (MIT) was
+read for architecture only; its D3D8 notes cite the same wined3d rule as
+0007. Where real-hardware behaviour is unknown the choice follows Wine and
+is documented as **[U]** rather than forced.
 
 ## 4. Differential harness (`tools/recomp/`)
 
@@ -96,8 +107,9 @@ Two patches, kept out of the pinned clone and applied by `setup`
   each entry with a category and reason. Unit tests: `tests/test_recomp_difftest.py`.
 - Nothing is replaced by a no-op: an unlifted instruction or an HLE
   without an implementation is a fatal error with the address.
-- `regress.py` runs every suite, and also the two failing repro suites
-  (`synth_stage0`, `synth_offscreen`) with `expect_fail`, so a fix shows
+- `regress.py` runs every suite (the two former failing repros
+  `synth_stage0` and `synth_offscreen` now pass; `expect_fail` remains for
+  future repros), so a fix shows
   up as a change.
 
 ## 5. Fixtures
@@ -109,7 +121,7 @@ freestanding, relocations stripped, fixed bases (exe `0x400000`, DLLs
 | Suite | Source | Covers |
 |---|---|---|
 | `fixall` | the 17 earlier lift fixtures | 251 records; the baseline of Ghidra and RetDec runs |
-| `regfix` | `experiments/recomp_fixtures/` | abs guest addresses, guest-to-host translation (mem), pointer aliasing, function pointers, indirect calls, virtual dispatch, COM, x87 precision/rounding/transcendentals, MMX, SEH, cross-module callbacks: 3699 records |
+| `regfix` | `experiments/recomp_fixtures/` | abs guest addresses, guest-to-host translation (mem), pointer aliasing, function pointers, indirect calls, virtual dispatch, COM, x87 precision/rounding/transcendentals, MMX, SEH, cross-module callbacks, SEH across modules, `#DE` resume: 3727 records |
 | `synth` | `experiments/recomp_synth/` | Phase 3 app, below |
 
 ## 6. Synthetic app (`experiments/recomp_synth/`)
@@ -142,17 +154,20 @@ original DLLs (this app does not import any).
 | Suite | Records | Exact | Close | Known | Silent wrong | Missing |
 |---|---:|---:|---:|---:|---:|---:|
 | `fixall` (17 fixtures) | 251 | 251 | 0 | 0 | 0 | 0 |
-| `regfix` | 3699 | 3688 | 4 | 7 | 0 | 0 |
-| `synth` (all groups) | 124 | 124 | 0 | 0 | 0 | 0 |
-| `synth_stage0` (repro) | 36 | 25 | 0 | 0 | 11 | 0 |
-| `synth_offscreen` (repro) | 36 | 7 | 0 | 0 | 1 | 28 |
+| `regfix` | 3727 | 3720 | 4 | 3 | 0 | 0 |
+| `synth` (all groups) | 126 | 126 | 0 | 0 | 0 | 0 |
+| `synth_stage0` (repro, fixed) | 38 | 38 | 0 | 0 | 0 | 0 |
+| `synth_offscreen` (repro, fixed) | 38 | 38 | 0 | 0 | 0 | 0 |
 
 Baselines on the same 17 fixtures (`NATIVE_FEASIBILITY.md` §2a): Ghidra
 and RetDec lifts reproduced at most 8 of 17 kernels exactly, with silent
 wrong results. x86recomp: 17 of 17 kernels, 251 of 251 records.
 
-The 4 close and 7 known are the declared divergences listed in
+The 4 close and 3 known are the declared divergences in
 `known_divergences.json`: x87 transcendental last-bit differences (the
-reference is Rosetta 2, not an x87), two MMX cases where Rosetta does not
-alias MMX onto the x87 stack, and five `ExceptionAddress` differences.
-A real x87 or Windows reference would be needed to adjudicate [U].
+reference is Rosetta 2, not an x87) and three MMX cases where Rosetta does
+not alias MMX onto the x87 stack or reports a wrong FNSTENV tag; the last
+two pin the architectural value with `expect`. The five `ExceptionAddress`
+divergences of sprint 1 are fixed. Real-x87 and Windows references are
+still [U] until `windows_bundle.py` output has been run on Windows (see
+`WINDOWS_VALIDATION.md`; not run yet).
