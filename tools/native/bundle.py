@@ -8,13 +8,16 @@ directory, ad-hoc signs everything and extracts dSYMs. Incremental: a stamp
 file records what was copied from where, so an unchanged tree is a no-op
 apart from verification of the signature.
 
-  Contents/MacOS/cmr-native
+  Contents/MacOS/cmr-native          the synthetic app
+  Contents/MacOS/cmr-native-integ    the integrated app (optional)
   Contents/Frameworks/*.dylib
   Contents/Resources/guest/   synthetic guest PEs (this repo's own fixtures)
+  Contents/Resources/guest-integ/   the integrated app's guest
   Contents/Resources/{hle,census}.tsv   compatibility data (see census_data.py)
   Contents/Info.plist
 
 Usage: bundle.py --exe EXE --app APP --guest DIR --data DIR [--config C]
+       [--extra-exe EXE --extra-guest DIR]
 """
 import argparse
 import json
@@ -27,6 +30,7 @@ import sys
 
 SYSTEM = ("/usr/lib/", "/System/")
 NAME = "cmr-native"
+EXTRA_NAME = "cmr-native-integ"
 
 
 def run(cmd, **kw):
@@ -145,6 +149,8 @@ def main():
   ap.add_argument("--guest", required=True)
   ap.add_argument("--data", required=True)
   ap.add_argument("--config", default="Release")
+  ap.add_argument("--extra-exe", help="second executable (cmr-native-integ)")
+  ap.add_argument("--extra-guest", help="its guest files directory")
   a = ap.parse_args()
 
   contents = os.path.join(a.app, "Contents")
@@ -156,6 +162,9 @@ def main():
   syms = os.path.join(os.path.dirname(os.path.abspath(a.app)), "symbols")
 
   libs = collect(a.exe)
+  if a.extra_exe:
+    for name, src in collect(a.extra_exe).items():
+      libs.setdefault(name, src)
   for name, src in sorted(libs.items()):
     dst = os.path.join(fw, name)
     if sync(src, dst, stamps, "lib:" + name):
@@ -169,9 +178,18 @@ def main():
     dsym(a.exe, syms)
     fix(exe_dst, None, "@executable_path/../Frameworks")
 
-  # Resources: the synthetic guest and the compatibility data.
-  for src_dir, sub, exts in ((a.guest, "guest", (".exe", ".dll")),
-                             (a.data, "", (".tsv",))):
+  if a.extra_exe:
+    extra_dst = os.path.join(contents, "MacOS", EXTRA_NAME)
+    if sync(a.extra_exe, extra_dst, stamps, "extra-exe"):
+      changed = True
+      dsym(a.extra_exe, syms)
+      fix(extra_dst, None, "@executable_path/../Frameworks")
+
+  # Resources: the synthetic guests and the compatibility data.
+  guests = [(a.guest, "guest", (".exe", ".dll")), (a.data, "", (".tsv",))]
+  if a.extra_guest:
+    guests.append((a.extra_guest, "guest-integ", (".exe", ".dll", ".tlb")))
+  for src_dir, sub, exts in guests:
     for f in sorted(os.listdir(src_dir)):
       if f.endswith(exts):
         changed |= sync(os.path.join(src_dir, f), os.path.join(res, sub, f),

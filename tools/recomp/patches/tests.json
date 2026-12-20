@@ -152,6 +152,12 @@
       "min": 2
     },
     {
+      "match": "DirectSoundCreate",
+      "suite": "interop",
+      "kernels": "integ_audio_.*|integ_release_audio.*",
+      "min": 6
+    },
+    {
       "match": "bind-imports-between-lifted",
       "suite": "native",
       "kernels": "smoke",

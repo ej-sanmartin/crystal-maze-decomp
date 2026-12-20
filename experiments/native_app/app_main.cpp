@@ -1,6 +1,8 @@
 // Native macOS launcher for a lifted guest (x86recomp runtime): opens the
 // persistent log, installs crash and diagnostic hooks, stages the guest
-// files and runs the guest. The bundle ships a synthetic workload only.
+// files and runs the guest. The bundle ships synthetic workloads only: the
+// synthetic app (cmr-native) and the integrated app (cmr-native-integ, the
+// same launcher built for the interop guest; `--group integrated` runs it).
 // Original code; contains no recompiled application bytes.
 #include <mach-o/dyld.h>
 #include <sys/sysctl.h>
@@ -25,6 +27,20 @@
 #define CMR_APP_DLLS ""
 #endif
 #define CMR_BUILD_ID CMR_BUILD_CONFIG " arm64 " __DATE__
+// What this executable runs: the guest EXE, the bundle directory holding its
+// files and the group used when none is given.
+#ifndef CMR_GUEST_EXE
+#define CMR_GUEST_EXE "synth.exe"
+#endif
+#ifndef CMR_GUEST_SUBDIR
+#define CMR_GUEST_SUBDIR "guest"
+#endif
+#ifndef CMR_DEFAULT_GROUP
+#define CMR_DEFAULT_GROUP "demo"
+#endif
+#ifndef CMR_INTEG_BINARY
+#define CMR_INTEG_BINARY "cmr-native-integ"
+#endif
 
 namespace fs = std::filesystem;
 
@@ -34,7 +50,10 @@ const char kUsage[] =
     "usage: cmr-native [options] [guest args]\n"
     "  --group G      workload: demo (default, interactive), core, gfx, audio,\n"
     "                 cxx (32-bit MSVC C++ exceptions), all (the records\n"
-    "                 suites), unimplemented, unhandled, cxxfatal\n"
+    "                 suites), unimplemented, unhandled, cxxfatal;\n"
+    "                 integrated: the multi-module integration app (DLL init,\n"
+    "                 COM, type library, DirectDraw 1, DirectInput, DirectSound,\n"
+    "                 render thread, shutdown)\n"
     "  --frames N     demo: exit after N frames (default: run until closed)\n"
     "  --diag         print the diagnostic report when the run ends\n"
     "  --preflight    bind the guest's imports, print the report and exit\n"
@@ -48,7 +67,7 @@ const char kUsage[] =
     "CMRNATIVE_SHOT_EVERY=N / _SHOT_DIR save frames as BMP.\n";
 
 struct Options {
-  std::string group = "demo", log_dir, guest_dir, self_test;
+  std::string group = CMR_DEFAULT_GROUP, log_dir, guest_dir, self_test;
   int frames = 0;
   bool diag = false, preflight = false, raw = false;
 };
@@ -118,7 +137,8 @@ bool Parse(int argc, char** argv, Options* o, int* rc) {
 // next to its EXE) and returns it; empty on failure.
 std::string StageGuest(const std::string& source, std::string* error) {
   std::error_code ec;
-  const fs::path dest = fs::path(Home()) / "Library/Application Support/cmrnative/guest";
+  const fs::path dest =
+      fs::path(Home()) / "Library/Application Support/cmrnative" / CMR_GUEST_SUBDIR;
   fs::create_directories(dest, ec);
   for (const auto& e : fs::directory_iterator(source, ec)) {
     if (!e.is_regular_file()) continue;
@@ -132,8 +152,8 @@ std::string StageGuest(const std::string& source, std::string* error) {
       return {};
     }
   }
-  if (!fs::exists(dest / "synth.exe")) {
-    *error = "no synth.exe in " + source;
+  if (!fs::exists(dest / CMR_GUEST_EXE)) {
+    *error = "no " CMR_GUEST_EXE " in " + source;
     return {};
   }
   return dest.string();
@@ -150,12 +170,35 @@ std::vector<std::string> SplitDlls(const std::string& s) {
   return out;
 }
 
+// `--group integrated` is a different guest, so a different executable:
+// replaces this process with the sibling, the group renamed to its own.
+// Returns only if the sibling cannot be started.
+void RunIntegrated(int argc, char** argv) {
+  char buf[4096];
+  uint32_t n = sizeof buf;
+  if (_NSGetExecutablePath(buf, &n) != 0) return;
+  std::error_code ec;
+  const std::string sibling =
+      (fs::canonical(buf, ec).parent_path() / CMR_INTEG_BINARY).string();
+  std::vector<char*> args{const_cast<char*>(sibling.c_str())};
+  static const char kGroup[] = "integ";
+  for (int i = 1; i < argc; i++)
+    args.push_back(std::string(argv[i]) == "integrated" ? const_cast<char*>(kGroup) : argv[i]);
+  args.push_back(nullptr);
+  execv(sibling.c_str(), args.data());
+  std::fprintf(stderr, "cmr-native: cannot start %s\n", sibling.c_str());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   Options opt;
   int rc = 0;
   if (!Parse(argc, argv, &opt, &rc)) return rc;
+  if (opt.group == "integrated") {
+    RunIntegrated(argc, argv);
+    return 1;
+  }
 
   const std::string logs = opt.log_dir.empty() ? Home() + "/Library/Logs/CMRNative" : opt.log_dir;
   const bool logged = cmr::LogOpen(logs, opt.raw);
@@ -185,7 +228,8 @@ int main(int argc, char** argv) {
   if (opt.self_test == "throw") throw std::runtime_error("self-test exception");
 
   std::string error;
-  const std::string guest = StageGuest(opt.guest_dir.empty() ? res + "/guest" : opt.guest_dir,
+  const std::string guest = StageGuest(opt.guest_dir.empty() ? res + "/" CMR_GUEST_SUBDIR
+                                                             : opt.guest_dir,
                                        &error);
   if (guest.empty()) {
     cmr::DiagFinish("fatal", error);
@@ -194,15 +238,16 @@ int main(int argc, char** argv) {
   }
   cmr::DiagStage("app.guest", guest.c_str());
 
+  // "all" runs every records group of the synthetic app: no argument.
   std::string args = opt.group == "all" ? "" : opt.group;
   if (opt.frames > 0) args += " frames=" + std::to_string(opt.frames);
   recomp::GameConfig cfg;
   cfg.id = "cmrnative";
   cfg.guest_dir = "C:\\App";
-  cfg.exe_name = "synth.exe";
+  cfg.exe_name = CMR_GUEST_EXE;
   cfg.fullscreen = recomp::GameConfig::Fullscreen::Window;
   for (const auto& dll : SplitDlls(CMR_APP_DLLS)) cfg.lifted_dlls.push_back({dll, 0});
-  const int code = recomp::RunProcess(cfg, guest + "/synth.exe", guest, args);
+  const int code = recomp::RunProcess(cfg, guest + "/" CMR_GUEST_EXE, guest, args);
   cmr::DiagFinish("exited", "entry point returned " + std::to_string(code));
   return code;
 }

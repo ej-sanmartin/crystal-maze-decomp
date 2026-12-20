@@ -16,6 +16,9 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "../.."))
 REFERENCE = os.path.join(ROOT, "local/synth/wine_all.txt")
+# Wine's records of the interop guest (regress.py); the integrated app runs
+# the com_* and integ_* subset of them.
+INTEG_REFERENCE = os.path.join(ROOT, "local/interop/wine.txt")
 
 
 def run(exe, args, logs, env=None, timeout=120):
@@ -57,6 +60,33 @@ def run_smoke(exe, config):
       print("     ", line)
     else:
       check("records match the Wine reference", False, "no local/synth/wine_all.txt")
+
+    # The integrated app (a second guest in the bundle): DLL chain, COM
+    # activation, type library, DirectDraw 1, DirectInput, DirectSound,
+    # render thread and shutdown, against Wine's records of the same code.
+    r = run(exe, ["--raw", "--group", "integrated"], logs,
+            env={"CMRNATIVE_BACKGROUND": "1"})
+    cand = os.path.join(logs, "integ.txt")
+    open(cand, "w").write(r.stdout)
+    open(os.path.join(logs, "integ.err"), "w").write(r.stderr)
+    check("integrated app exits cleanly", r.returncode == 0 and
+          "integ_shutdown i" in r.stdout, f"rc={r.returncode} {r.stderr[-200:]}")
+    if os.path.exists(INTEG_REFERENCE):
+      ref = os.path.join(logs, "integ_ref.txt")
+      with open(ref, "w") as f:
+        f.writelines(l for l in open(INTEG_REFERENCE)
+                     if l.startswith(("com_", "integ_")))
+      d = subprocess.run([sys.executable, os.path.join(ROOT, "tools/recomp/difftest.py"),
+                          "--reference", ref, "--candidate", cand, "--stderr",
+                          os.path.join(logs, "integ.err"), "--exit-code",
+                          str(r.returncode), "--label", "native-integ"],
+                         capture_output=True, text=True)
+      line = next((l for l in d.stdout.splitlines() if l.startswith("records")), d.stdout[-200:])
+      check("integrated app records match the Wine reference", d.returncode == 0, line)
+      print("     ", line)
+    else:
+      check("integrated app records match the Wine reference", False,
+            "no local/interop/wine.txt")
 
     # Preflight: imports bound, report written, nothing executed.
     r = run(exe, ["--raw", "--preflight"], logs)

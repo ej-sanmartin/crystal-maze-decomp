@@ -81,6 +81,7 @@ def main():
                             os.path.join(HERE, "grp_dd1.c"),
                             os.path.join(HERE, "grp_sync.c"),
                             os.path.join(HERE, "grp_inp.c"),
+                            os.path.join(HERE, "grp_integ.c"),
                             os.path.join(HERE, "grp_com.c"),
                             os.path.join(HERE, "grp_tlb.c"),
                             os.path.join(fx.HERE, "rt.c"), *libs, "-o", exe,

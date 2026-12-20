@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -32,6 +33,11 @@ NATIVE = os.path.join(ROOT, "local/native")
 GUEST = os.path.join(NATIVE, "guest")
 GEN = os.path.join(NATIVE, "gen")
 DLLS = ["synth_geo.dll", "synth_io.dll"]
+# The integrated app: the interop guest (experiments/recomp_interop).
+GUEST_INTEG = os.path.join(NATIVE, "guest-integ")
+GEN_INTEG = os.path.join(NATIVE, "gen-integ")
+INTEG_DLLS = ["idep_a.dll", "idep_b.dll", "fwd.dll", "ifail.dll", "isrv.dll"]
+INTEG_FILES = ["interop.exe", "interop.manifest", "isrv.tlb"] + INTEG_DLLS
 CONFIGS = ("Debug", "Release")
 
 
@@ -61,10 +67,11 @@ def build_guest(clean):
          env=dict(os.environ, SYNTH_OUT="local/native/guest"), cwd=ROOT)
 
 
-def lift(track_eip):
-  """Lifts the guest unless the output is current (same inputs and flags)."""
-  stamp = os.path.join(GEN, ".lift.json")
-  images = [os.path.join(GUEST, "synth.exe")] + [os.path.join(GUEST, d) for d in DLLS]
+def lift(track_eip, guest=GUEST, exe="synth.exe", dlls=DLLS, gen=GEN,
+         manifest="synth.manifest"):
+  """Lifts a guest unless the output is current (same inputs and flags)."""
+  stamp = os.path.join(gen, ".lift.json")
+  images = [os.path.join(guest, exe)] + [os.path.join(guest, d) for d in dlls]
   want = {"track_eip": track_eip,
           "mtimes": [os.path.getmtime(i) for i in images],
           "lifter": os.path.getmtime(R.lifter())}
@@ -78,19 +85,39 @@ def lift(track_eip):
     R.stub_symbols(d, img)
     syms.append(d)
   cmd = [R.lifter(), "--exe", images[0], "--symbols", syms[0], "--manifest",
-         os.path.join(GUEST, "synth.manifest")]
+         os.path.join(guest, manifest)]
   for dll, d in zip(images[1:], syms[1:]):
     cmd += ["--module", dll, "--symbols", d, "--manifest", empty]
   if track_eip:
     cmd.append("--track-eip")
-  R.sh(cmd + ["--out", GEN])
+  R.sh(cmd + ["--out", gen])
+  os.makedirs(gen, exist_ok=True)
   json.dump(want, open(stamp, "w"))
+
+
+def build_integ_guest():
+  """Builds the integrated app's guest (the interop fixtures) and stages
+  it. The type library comes from `regress.py --refresh interop` (Wine's
+  CreateTypeLib2 writes it)."""
+  py = os.path.join(ROOT, "local/venv/bin/python")
+  R.sh([py if os.path.exists(py) else sys.executable,
+        os.path.join(ROOT, "experiments/recomp_interop/build.py")], cwd=ROOT)
+  src = os.path.join(ROOT, "local/interop")
+  if not os.path.exists(os.path.join(src, "isrv.tlb")):
+    sys.exit("local/interop/isrv.tlb missing: run "
+             "python3 tools/recomp/regress.py --refresh interop once")
+  os.makedirs(GUEST_INTEG, exist_ok=True)
+  for f in INTEG_FILES:
+    shutil.copy2(os.path.join(src, f), os.path.join(GUEST_INTEG, f))
 
 
 def cmd_build(args):
   os.makedirs(NATIVE, exist_ok=True)
   build_guest(args.clean_guest)
   lift(args.track_eip)
+  build_integ_guest()
+  lift(True, GUEST_INTEG, "interop.exe", INTEG_DLLS, GEN_INTEG,
+       "interop.manifest")
   bdir = build_dir(args.config)
   data = os.path.join(bdir, "data")
   print("compat data:", *census_data.write(data))
@@ -101,7 +128,9 @@ def cmd_build(args):
   R.sh(["cmake", "-S", SRC, "-B", bdir] + common +
        [f"-DCMAKE_BUILD_TYPE={args.config}", f"-DX86RECOMP_DIR={R.FW}",
         f"-DCMR_NATIVE_GEN_DIR={GEN}", f"-DCMR_NATIVE_GUEST_DIR={GUEST}",
-        f"-DCMR_NATIVE_DATA_DIR={data}"] + extra)
+        f"-DCMR_NATIVE_DATA_DIR={data}",
+        f"-DCMR_NATIVE_INTEG_GEN_DIR={GEN_INTEG}",
+        f"-DCMR_NATIVE_INTEG_GUEST_DIR={GUEST_INTEG}"] + extra)
   R.sh(["cmake", "--build", bdir, "-j8"])
   print("\nbuilt:", app_path(args.config))
   print("run:  python3 tools/native/cmr_native.py run --config", args.config)

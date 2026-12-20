@@ -7,6 +7,9 @@
 //   com          COM activation, BSTR/VARIANT and type libraries (grp_com.c,
 //                isrv.dll), diffed against Wine like "imp".
 //   dd1          DirectDraw version 1 (grp_dd1.c), diffed against Wine.
+//   integ        the whole stack as one program: DLL chain, com, then window,
+//                DirectDraw 1, DirectInput, DirectSound, render thread
+//                (grp_integ.c).
 //   inp          legacy DirectInput (grp_inp.c).
 //   sync         events, waits, SendMessage between threads (grp_sync.c).
 //   fail_unimpl  calls a provided DLL's function that has no handler.
@@ -49,6 +52,8 @@ void run_com(void);
 void run_dd1(void);
 void run_sync(void);
 void run_inp(void);
+void run_integ_init(void);
+void run_integ(void);
 
 // The first four DllMain tags, 16 bits each (the order they ran in).
 static uint64_t tags4(void) {
@@ -131,11 +136,14 @@ void interop_start(void) {
     emit("fail_data_value", 0, (uint32_t)NlsMbCodePageTag, 8);
   }
   const int com = has_arg(" com"), imp = has_arg(" imp");
-  const int dd1 = has_arg(" dd1"), sync = has_arg(" sync"), inp = has_arg(" inp");
-  if (com) run_com();
+  const int dd1 = has_arg(" dd1"), sync = has_arg(" sync"), inp = has_arg(" inp"),
+            integ = has_arg(" integ");
+  if (integ) run_integ_init();
+  if (com || integ) run_com();
   if (dd1) run_dd1();
-  if (imp || !(fu || fd || fv || com || dd1 || sync || inp)) run_imp();
+  if (imp || !(fu || fd || fv || com || dd1 || sync || inp || integ)) run_imp();
   if (inp) run_inp();
+  if (integ) run_integ();
   if (sync) run_sync();  // last: leaves a waiting thread behind
   ExitProcess(0);
 }

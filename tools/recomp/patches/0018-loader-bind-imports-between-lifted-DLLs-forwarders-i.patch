@@ -1,7 +1,7 @@
 From 7c71d7977e586798636106e42c03999976508976 Mon Sep 17 00:00:00 2001
 From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
 Date: Sun, 20 Dec 2026 01:33:44 -0500
-Subject: [PATCH 18/25] loader: bind imports between lifted DLLs, forwarders,
+Subject: [PATCH 18/26] loader: bind imports between lifted DLLs, forwarders,
  init order, failure records
 
 Imports of one lifted DLL from another (functions and data), forwarded

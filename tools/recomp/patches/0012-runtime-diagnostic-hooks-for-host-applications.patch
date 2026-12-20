@@ -1,7 +1,7 @@
 From 7a35ff7d6724b86621c5525f7b92d5c00c2111a0 Mon Sep 17 00:00:00 2001
 From: cmr-research <noreply@example.invalid>
 Date: Sun, 20 Dec 2026 00:05:38 -0500
-Subject: [PATCH 12/25] runtime: diagnostic hooks for host applications
+Subject: [PATCH 12/26] runtime: diagnostic hooks for host applications
 
 diag.h: stage, warning and frame hooks plus an import-table snapshot
 (handler present, call count). Hooks are null unless a host sets them.
