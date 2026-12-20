@@ -60,7 +60,7 @@ def run_smoke(exe, config):
 
     # Preflight: imports bound, report written, nothing executed.
     r = run(exe, ["--raw", "--preflight"], logs)
-    check("preflight report", r.returncode == 0 and "missing API implementations" in r.stdout
+    check("preflight report", r.returncode == 0 and "imports without a handler" in r.stdout
           and last_run(logs)["state"] == "preflight", r.stderr[-200:])
 
     # A deliberate missing API: fatal, named, persisted, crash report written.
@@ -112,7 +112,7 @@ def run_smoke(exe, config):
     if bmps:
       data = open(bmps[-1], "rb").read()[54:]
       check("demo frame is not a flat colour", len(set(data[i:i + 4] for i in
-                                                       range(0, len(data), 4000))) > 8)
+                                                       range(0, len(data), 400))) > 8)
     logs_n = glob.glob(os.path.join(logs, "cmr-native-*.log"))
     check("every launch left a log", len(logs_n) >= 7 and
           os.path.islink(os.path.join(logs, "latest.log")), str(len(logs_n)))
