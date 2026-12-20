@@ -8,6 +8,9 @@ heuristically, because "has an entry" is not "is supported":
   implemented  a body that does work
   partial      the body warns, rejects or documents an unsupported case
   stub         the body only returns a constant (or nothing)
+  alias        (HLE_ALIAS) the entry of another DLL answers: it takes that
+               entry's status
+  data         (DataExport) an exported data symbol: implemented
   declared     the name is listed (Exports/Vtable) but has no body: a call
                is a fatal error
 
@@ -30,6 +33,8 @@ DEFAULT_SRC = os.path.join(ROOT, "local/third_party/recomp/x86recomp/src/runtime
 MACRO = re.compile(r'\b(HLE_NAMED_X|HLE_NAMED|HLE64|HLE)\s*\(')
 EXPORTS = re.compile(r'\bExports\s+\w+\s*\{\s*"([^"]+)"\s*,\s*\{(.*?)\}\s*\}\s*;',
                      re.S)
+ALIAS = re.compile(r'\bHLE_ALIAS\(\s*"([^"]+)"\s*,\s*(\w+)\s*,\s*"([^"]+)"\s*\)')
+DATA = re.compile(r'\bDataExport\s+\w+\(\s*"([^"]+)"\s*,\s*"([^"]+)"')
 VTABLE = re.compile(r'com::Vtable\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*\{(.*?)\}\s*\)',
                     re.S)
 WEAK_WORDS = re.compile(r'not (supported|implemented)|unsupported|TODO|'
@@ -115,6 +120,7 @@ def scan(src):
   """Returns {(dll, name): entry} for a runtime source directory."""
   reg = {}
   declared = collections.defaultdict(set)
+  DATA_SEEN, ALIASES_SEEN = [], []
   for dirpath, _, files in os.walk(src):
     for fn in sorted(files):
       if not fn.endswith((".cpp", ".h")):
@@ -125,6 +131,12 @@ def scan(src):
       for m in EXPORTS.finditer(text):
         for n in re.findall(r'"([^"]+)"', m.group(2)):
           declared[m.group(1)].add(n)
+      for m in DATA.finditer(text):
+        DATA_SEEN.append((m.group(1), m.group(2)))
+      for m in ALIAS.finditer(text):
+        line = text.count("\n", 0, m.start()) + 1
+        ALIASES_SEEN.append((m.group(1), m.group(2), m.group(3),
+                             f"{os.path.relpath(path, src)}:{line}"))
       for m in VTABLE.finditer(text):
         for n in re.findall(r'"([^"]+)"', m.group(3)):
           declared[m.group(1)].add(m.group(2) + "::" + n)
@@ -147,6 +159,13 @@ def scan(src):
         reg[(dll, name)] = {"dll": dll, "name": name, "nargs": nargs,
                             "status": status,
                             "src": f"{os.path.relpath(path, src)}:{line}"}
+  for dll, name in DATA_SEEN:
+    reg.setdefault((dll, name), {"dll": dll, "name": name, "nargs": None,
+                                 "status": "implemented", "src": "data"})
+  for dll, name, target, src in ALIASES_SEEN:  # after all handlers are known
+    t = reg.get((target, name))
+    if t:
+      reg[(dll, name)] = dict(t, dll=dll, src=src)
   for dll, names in declared.items():
     for n in names:
       reg.setdefault((dll, n), {"dll": dll, "name": n, "nargs": None,

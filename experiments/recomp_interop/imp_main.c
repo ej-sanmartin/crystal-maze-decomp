@@ -17,6 +17,9 @@
 //   fail_data    reads an imported data symbol with no data export.
 //   fail_hang_init  idep_a's DllMain never returns (watchdog stage dump).
 //   fail_hang_wait  every thread waits forever (watchdog deadlock dump).
+//   fail_assert  msvcrt _assert: fatal and named (no abort, no message box).
+//   crt_exit     registers three _onexit functions and calls exit(5); the
+//                functions must run newest first (native-only check).
 // The fail_* groups end the process on purpose and are checked by
 // tools/recomp/failcases.py (they are not Wine records). Original code.
 #include "../recomp_fixtures/rt.h"
@@ -118,8 +121,36 @@ static void hang_wait(void) {
   WaitForSingleObject(CreateEventA(0, 1, 0, 0), 0xFFFFFFFFu);
 }
 
+static void exit_a(void) { emit("crt_exit_a", 0, 1, 1); }
+static void exit_b(void) { emit("crt_exit_b", 0, 1, 1); }
+static void exit_c(void) { emit("crt_exit_c", 0, 1, 1); }
+
+// msvcrt's exit: the _onexit functions run newest first, then the process
+// ends with the code.
+static void crt_exit(void) {
+  void* m = LoadLibraryA("msvcrt.dll");
+  void* (*onexit)(void (*)(void)) = (void* (*)(void (*)(void)))GetProcAddress(m, "_onexit");
+  void (*exit_)(int) = (void (*)(int))GetProcAddress(m, "exit");
+  emit("crt_exit_before", 0, onexit(exit_a) == (void*)exit_a, 2);
+  onexit(exit_b);
+  onexit(exit_c);
+  exit_(5);
+  emit("crt_exit_after", 0, 1, 1);  // never reached
+}
+
+// msvcrt's _assert: the runtime reports it as a fatal, named error.
+static void fail_assert(void) {
+  emit("fail_assert_before", 0, 1, 1);
+  void* m = LoadLibraryA("msvcrt.dll");
+  void (*assert_)(const char*, const char*, unsigned) =
+      (void (*)(const char*, const char*, unsigned))GetProcAddress(m, "_assert");
+  assert_("x > 0", "file.c", 12);
+}
+
 void interop_start(void) {
   if (has_arg(" fail_hang_wait")) hang_wait();
+  if (has_arg(" fail_assert")) fail_assert();
+  if (has_arg(" crt_exit")) crt_exit();
   const int fu = has_arg(" fail_unimpl"), fd = has_arg(" fail_dll"),
             fv = has_arg(" fail_data");
   if (fu) {

@@ -22,7 +22,9 @@ X86 = ["-target", "x86-windows-gnu", "-mcpu=pentium_mmx", "-mmmx", "-O1",
        "-fno-builtin", "-fno-stack-protector", "-fno-asynchronous-unwind-tables",
        "-fno-omit-frame-pointer", "-Wno-unused-label"]
 SRCS = ["rt.c", "grp_core.c", "grp_x87.c", "grp_mmx.c", "grp_exc.c",
-        "grp_cxx.c", "grp_api.c", "grp_api_crt.c", "reg_main.c"]
+        "grp_cxx.c", "grp_api.c", "grp_api_crt.c", "grp_crt.c",
+        "grp_crt_init.c", "grp_crt_math.c", "grp_crt_stdio.c",
+        "grp_crt_misc.c", "reg_main.c"]
 
 
 def run(cmd):

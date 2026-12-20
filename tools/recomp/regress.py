@@ -44,7 +44,7 @@ SUITES = {
 # suite: (build script, build env, image dir, exe, DLLs, libs, lift flags)
 REBUILD = {
     "regfix": ("experiments/recomp_fixtures/build.py", {}, "local/regfix",
-               "reg_all", ["regdll_a.dll", "regdll_b.dll"], "",
+               "reg_all", ["regdll_a.dll", "regdll_b.dll"], "recomp_ucrt",
                ["--track-eip"]),
     "interop": ("experiments/recomp_interop/build.py", {}, "local/interop",
                 "interop", ["idep_a.dll", "idep_b.dll", "fwd.dll",

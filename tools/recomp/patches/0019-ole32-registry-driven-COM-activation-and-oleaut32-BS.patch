@@ -1,7 +1,7 @@
 From 3e044c88b1ed2ccd45a0a6a5f71364d89a1b066f Mon Sep 17 00:00:00 2001
 From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
 Date: Sun, 20 Dec 2026 01:54:24 -0500
-Subject: [PATCH 19/26] ole32: registry-driven COM activation and oleaut32
+Subject: [PATCH 19/34] ole32: registry-driven COM activation and oleaut32
  BSTR/VARIANT
 
 CoGetClassObject/CoCreateInstance activate an InprocServer32 named in the

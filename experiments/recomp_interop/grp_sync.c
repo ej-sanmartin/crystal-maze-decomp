@@ -74,6 +74,24 @@ static void pump_until(HANDLE h, DWORD ms) {
   }
 }
 
+// A critical section has a DebugInfo block that points back at it, and
+// the section works after the block is written to (Wine's DLLs name each
+// lock in Spare[0]). What DeleteCriticalSection leaves in the field is not
+// specified, so it is not recorded.
+static void run_critsect(void) {
+  CRITICAL_SECTION cs;
+  InitializeCriticalSection(&cs);
+  PRTL_CRITICAL_SECTION_DEBUG dbg = cs.DebugInfo;
+  emit("sync_cs_debuginfo", 0, dbg != 0, 2);
+  emit("sync_cs_debuginfo_backptr", 0, dbg && dbg->CriticalSection == &cs, 2);
+  if (dbg) ((DWORD*)dbg)[6] = 0x1234;  // Spare[0], offset 0x18
+  EnterCriticalSection(&cs);
+  emit("sync_cs_enter_recursion", 0, cs.RecursionCount, 8);
+  LeaveCriticalSection(&cs);
+  emit("sync_cs_free", 0, cs.LockCount, 8);
+  DeleteCriticalSection(&cs);
+}
+
 static void run_events(void) {
   HANDLE manual = CreateEventA(0, TRUE, FALSE, 0), autoev = CreateEventA(0, FALSE, TRUE, 0);
   emit("sync_wait_unsignalled", 0, WaitForSingleObject(manual, 0), 8);
@@ -107,6 +125,7 @@ static void run_events(void) {
 }
 
 void run_sync(void) {
+  run_critsect();
   run_events();
 
   WNDCLASSA wc;

@@ -8,9 +8,11 @@
 // Original code; does not contain any recompiled application bytes.
 
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 
+#include "runtime/log.h"
 #include "runtime/runtime.h"
 
 #ifndef CMR_APP_ID
@@ -49,6 +51,9 @@ int main(int argc, char** argv) {
                                    : exe.parent_path().string();
   std::string args;
   for (int i = 3; i < argc; ++i) args += (i > 3 ? " " : "") + std::string(argv[i]);
+
+  // CMR_TRACE=1 logs every HLE import call and DllMain (dev switch).
+  if (std::getenv("CMR_TRACE")) recomp::g_trace = true;
 
   recomp::GameConfig cfg;
   cfg.id = CMR_APP_ID;

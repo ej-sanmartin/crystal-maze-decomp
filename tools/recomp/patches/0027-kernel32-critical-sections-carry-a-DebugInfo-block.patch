@@ -1,0 +1,62 @@
+From d1b97af88a4658a9a579f0d22bf0a43a30134157 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Sun, 20 Dec 2026 02:56:07 -0500
+Subject: [PATCH 27/34] kernel32: critical sections carry a DebugInfo block
+
+Windows always allocates one after InitializeCriticalSection; code reads
+its CriticalSection back pointer and Wine's own DLLs write Spare[0] (a
+NULL DebugInfo faulted at offset 0x18). DeleteCriticalSection frees it.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ src/runtime/hle/kernel32.cpp | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/src/runtime/hle/kernel32.cpp b/src/runtime/hle/kernel32.cpp
+index b135dbf..55e18a8 100644
+--- a/src/runtime/hle/kernel32.cpp
++++ b/src/runtime/hle/kernel32.cpp
+@@ -836,10 +836,35 @@ uint32_t* CsField(gaddr cs, uint32_t off) {
+   return reinterpret_cast<uint32_t*>(GPtr(cs + off));
+ }
+ 
++// A section's DebugInfo block (RTL_CRITICAL_SECTION_DEBUG): its Type and
++// CriticalSection back pointer are set, the rest is zero. Windows always
++// has one after InitializeCriticalSection, and code such as Wine's own
++// DLLs writes into it (Spare[0] names the lock). 0x40 bytes cover the
++// larger layouts (x64, Wine's Spare[8]).
++constexpr uint32_t kCsDebugSize = 0x40;
++
+ void InitCs(gaddr cs, uint32_t spin) {
+   std::memset(GPtr(cs), 0, Cs().size);
+   Wr32(cs + Cs().lock_count, 0xFFFFFFFF);  // -1 = free
+   Wr32(cs + Cs().spin, spin);              // no effect here
++  const gaddr dbg = HeapAllocProcess(kCsDebugSize, true);
++  if (!dbg) return;  // the section works without it
++  if (g_proc->x64) {
++    Wr64(cs, dbg);
++    Wr64(dbg + 8, cs);
++  } else {
++    Wr32(cs, uint32_t(dbg));
++    Wr32(dbg + 4, uint32_t(cs));
++  }
++}
++
++// DeleteCriticalSection: frees the DebugInfo block. The field keeps its
++// (stale) value, as Wine's does.
++void FreeCsDebug(gaddr cs) {
++  const gaddr dbg = g_proc->x64 ? Rd64(cs) : Rd32(cs);
++  // Only a live block: a section never initialised, or already deleted,
++  // holds whatever the guest left there.
++  if (dbg && HeapSizeProcess(dbg) != UINT64_MAX) HeapFreeProcess(dbg);
+ }
+ 
+ // TryEnterCriticalSection: takes a free section or one this thread owns.
+@@ -929,6 +954,7 @@ HLE64("kernel32.dll", InitializeCriticalSectionAndSpinCount, 2) {
+ }
+ 
+ HLE64("kernel32.dll", DeleteCriticalSection, 1) {
++  FreeCsDebug(Arg(c, 0));
+   std::lock_guard<std::mutex> l(g_cs_mu);
+   g_cs.erase(Arg(c, 0));
+   return 0;

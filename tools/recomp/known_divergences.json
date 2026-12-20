@@ -25,6 +25,12 @@
    "category": "reference unreliable",
    "expect": "0000aaaa",
    "reason": "Every MMX register written: exponent 0xFFFF means tag 'special' (10b) in each of the eight FNSTENV tag fields, so 0xAAAA (SDM vol. 1, MMX state and FNSTENV tag reconstruction [P]). Rosetta 2 reports all-empty (FFFF)."
+  },
+  {
+   "match": "tan_e",
+   "category": "reference unreliable",
+   "expect": "bec6428a6aa4a2f3",
+   "reason": "msvcrt tan(3.14159) runs FPTAN, whose argument reduction uses a 66-bit pi, so the result is about 9 ulp off the exact value for arguments near a multiple of pi (SDM vol. 2, FPTAN [P]). Wine's msvcrt reduces exactly. The candidate must produce the FPTAN value pinned here."
   }
  ]
 }

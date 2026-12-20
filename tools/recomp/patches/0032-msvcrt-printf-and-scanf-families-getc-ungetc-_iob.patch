@@ -1,0 +1,1162 @@
+From 39871c42ce7979705c81ac617e9b3012c11de7cc Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Sun, 20 Dec 2026 03:12:06 -0500
+Subject: [PATCH 32/34] msvcrt: printf and scanf families, getc, ungetc, _iob
+
+The stream table, printf and the new scanf engine move to crt_stdio.cpp /
+crt_scanf.cpp in the runtime library (the UCRT handlers stay in recomp_ucrt).
+Arguments are read from 4- or 8-byte slots; msvcrt rounds decimal ties away
+from zero.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ CMakeLists.txt                   |   3 +
+ src/runtime/hle/crt_scanf.cpp    | 317 +++++++++++++++++++++++++++++++
+ src/runtime/hle/crt_stdio.cpp    | 296 +++++++++++++++++++++++++++++
+ src/runtime/hle/crt_stdio.h      |  84 ++++++++
+ src/runtime/hle/msvcrt_stdio.cpp | 121 ++++++++++++
+ src/runtime/hle/ucrt_stdio.cpp   | 256 +------------------------
+ 6 files changed, 824 insertions(+), 253 deletions(-)
+ create mode 100644 src/runtime/hle/crt_scanf.cpp
+ create mode 100644 src/runtime/hle/crt_stdio.cpp
+ create mode 100644 src/runtime/hle/crt_stdio.h
+ create mode 100644 src/runtime/hle/msvcrt_stdio.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3a837fb..3541c94 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -105,6 +105,9 @@ add_library(recomp_runtime SHARED
+   src/runtime/hle/msvcrt.cpp
+   src/runtime/hle/msvcrt_init.cpp
+   src/runtime/hle/msvcrt_math.cpp
++  src/runtime/hle/msvcrt_stdio.cpp
++  src/runtime/hle/crt_stdio.cpp
++  src/runtime/hle/crt_scanf.cpp
+   src/runtime/hle/kernel32_misc.cpp
+   src/runtime/hle/advapi32.cpp
+   src/runtime/hle/registry.cpp
+diff --git a/src/runtime/hle/crt_scanf.cpp b/src/runtime/hle/crt_scanf.cpp
+new file mode 100644
+index 0000000..c049053
+--- /dev/null
++++ b/src/runtime/hle/crt_scanf.cpp
+@@ -0,0 +1,317 @@
++// The C runtime's scanf engine over a ScanSource (a string or a stream).
++// Conversions: %d %i %u %o %x %X, %e %f %g (decimal only: no hex, inf or
++// nan, like msvcrt), %s, %c, %[set], %p, %n, %%, with '*', a width and the
++// h hh l ll L I64 w length modifiers. White space in the format skips any
++// white space in the input; another character must match.
++
++#include <cctype>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++
++#include "runtime/hle/crt_stdio.h"
++#include "runtime/hle/win32.h"
++#include "runtime/log.h"
++#include "runtime/runtime.h"
++
++namespace recomp::hle::crt {
++namespace {
++
++// Reads one character at a time with a width limit and a count of the
++// characters consumed.
++struct Reader {
++  ScanSource& src;
++  int width = -1;  // remaining characters this field may take; -1: no limit
++  int consumed = 0;
++  bool eof = false;  // the input ended while looking for a character
++
++  // The next character without consuming it, or EOF.
++  int Peek() {
++    if (width == 0) return EOF;
++    const int ch = src.Get();
++    if (ch == EOF) {
++      eof = true;
++      return EOF;
++    }
++    src.Unget(ch);
++    return ch;
++  }
++  // Consumes the character Peek returned.
++  void Take() {
++    src.Get();
++    consumed++;
++    if (width > 0) width--;
++  }
++};
++
++bool IsSpace(int ch) { return ch != EOF && std::isspace(uint8_t(ch)); }
++
++// Skips white space; false when the input ended first.
++bool SkipSpace(Reader& r) {
++  for (;;) {
++    const int ch = r.Peek();
++    if (ch == EOF) return false;
++    if (!IsSpace(ch)) return true;
++    r.Take();
++  }
++}
++
++// Reads an integer in `base` (0: decimal, 0x hex, 0 octal) into *out;
++// false if there were no digits.
++bool ReadInt(Reader& r, int base, bool is_signed, uint64_t* out) {
++  std::string text;
++  int ch = r.Peek();
++  if (ch == '+' || ch == '-') {
++    text.push_back(char(ch));
++    r.Take();
++    ch = r.Peek();
++  }
++  if (ch == '0' && (base == 0 || base == 16)) {
++    text.push_back('0');
++    r.Take();
++    ch = r.Peek();
++    if (ch == 'x' || ch == 'X') {
++      r.Take();
++      base = 16;
++      text.push_back('x');
++      ch = r.Peek();
++    } else if (base == 0) {
++      base = 8;
++    }
++    if (base == 16 && !(ch != EOF && std::isxdigit(uint8_t(ch)))) {
++      // "0x" with no digit: only the 0 counts.
++      text = text.substr(0, text.find('x'));
++    }
++  }
++  if (base == 0) base = 10;
++  const bool had_zero = !text.empty() && text.back() == '0';
++  bool digits = false;
++  for (;; ch = r.Peek()) {
++    const int d = ch == EOF ? -1
++                  : std::isdigit(uint8_t(ch)) ? ch - '0'
++                  : std::isalpha(uint8_t(ch)) ? std::tolower(ch) - 'a' + 10
++                                              : -1;
++    if (d < 0 || d >= base) break;
++    text.push_back(char(ch));
++    r.Take();
++    digits = true;
++  }
++  if (!digits && !had_zero) return false;
++  const char* s = text.c_str();
++  *out = is_signed ? uint64_t(std::strtoll(s, nullptr, base))
++                   : std::strtoull(s, nullptr, base);
++  return true;
++}
++
++// Reads a decimal floating-point number: 1 if read, 0 if there is none, -1
++// if an exponent marker has no digits (msvcrt then fails the conversion).
++int ReadFloat(Reader& r, double* out) {
++  std::string text;
++  int ch = r.Peek();
++  if (ch == '+' || ch == '-') {
++    text.push_back(char(ch));
++    r.Take();
++    ch = r.Peek();
++  }
++  int digits = 0;
++  while (ch != EOF && std::isdigit(uint8_t(ch))) {
++    text.push_back(char(ch));
++    r.Take(), digits++;
++    ch = r.Peek();
++  }
++  if (ch == '.') {
++    text.push_back('.');
++    r.Take();
++    ch = r.Peek();
++    while (ch != EOF && std::isdigit(uint8_t(ch))) {
++      text.push_back(char(ch));
++      r.Take(), digits++;
++      ch = r.Peek();
++    }
++  }
++  if (!digits) return 0;
++  if (ch == 'e' || ch == 'E') {
++    std::string e(1, char(ch));
++    r.Take();
++    ch = r.Peek();
++    if (ch == '+' || ch == '-') {
++      e.push_back(char(ch));
++      r.Take();
++      ch = r.Peek();
++    }
++    if (ch == EOF || !std::isdigit(uint8_t(ch))) return -1;
++    text += e;
++    while (ch != EOF && std::isdigit(uint8_t(ch))) {
++      text.push_back(char(ch));
++      r.Take();
++      ch = r.Peek();
++    }
++  }
++  *out = std::strtod(text.c_str(), nullptr);
++  return 1;
++}
++
++// Stores an integer through the pointer, `bits` wide (8, 16, 32, 64).
++void StoreInt(gaddr p, int bits, uint64_t v) {
++  if (bits == 8) Wr8(p, uint8_t(v));
++  else if (bits == 16) Wr16(p, uint16_t(v));
++  else if (bits == 64) Wr64(p, v);
++  else Wr32(p, uint32_t(v));
++}
++
++// Parses a %[...] set at fmt[i] (just after the '['); sets *end to the
++// index of the closing ']' and fills in[256].
++bool ParseSet(const std::string& fmt, size_t i, bool in[256], size_t* end) {
++  bool neg = false;
++  if (i < fmt.size() && fmt[i] == '^') neg = true, i++;
++  bool set[256] = {};
++  size_t start = i;
++  for (; i < fmt.size(); i++) {
++    if (fmt[i] == ']' && i > start) break;
++    if (fmt[i] == '-' && i > start && i + 1 < fmt.size() && fmt[i + 1] != ']') {
++      for (int ch = uint8_t(fmt[i - 1]); ch <= uint8_t(fmt[i + 1]); ch++) set[ch] = true;
++      i++;
++    } else {
++      set[uint8_t(fmt[i])] = true;
++    }
++  }
++  if (i >= fmt.size()) return false;
++  for (int ch = 0; ch < 256; ch++) in[ch] = set[ch] != neg;
++  *end = i;
++  return true;
++}
++
++}  // namespace
++
++int Scan(const std::string& fmt, ScanSource& src, Args a) {
++  Reader r{src};
++  int assigned = 0;
++  // Input that is already at its end gives EOF; later failures give the
++  // count so far (as Wine's msvcrt does).
++  if (!fmt.empty() && r.Peek() == EOF) return EOF;
++  for (size_t i = 0; i < fmt.size(); i++) {
++    const char f = fmt[i];
++    if (IsSpace(uint8_t(f))) {
++      SkipSpace(r);
++      continue;
++    }
++    if (f != '%' || (i + 1 < fmt.size() && fmt[i + 1] == '%')) {
++      if (f == '%') i++;
++      const int ch = r.Peek();
++      if (ch != uint8_t(f)) return assigned;
++      r.Take();
++      continue;
++    }
++    i++;
++    bool suppress = false;
++    if (i < fmt.size() && fmt[i] == '*') suppress = true, i++;
++    int width = -1;
++    while (i < fmt.size() && std::isdigit(uint8_t(fmt[i])))
++      width = (width < 0 ? 0 : width) * 10 + (fmt[i++] - '0');
++    int bits = 32;
++    bool wide = false, longf = false;
++    for (;; i++) {
++      if (i >= fmt.size()) break;
++      if (fmt[i] == 'h') {
++        bits = (i + 1 < fmt.size() && fmt[i + 1] == 'h') ? (i++, 8) : 16;
++      } else if (fmt[i] == 'l') {
++        if (i + 1 < fmt.size() && fmt[i + 1] == 'l') bits = 64, i++;
++        wide = longf = true;
++      } else if (fmt[i] == 'L') {
++        bits = 64;
++        longf = true;
++      } else if (fmt[i] == 'w') {
++        wide = true;
++      } else if (fmt.compare(i, 3, "I64") == 0) {
++        bits = 64;
++        i += 2;
++      } else {
++        break;
++      }
++    }
++    if (i >= fmt.size()) break;
++    const char conv = fmt[i];
++    r.width = width;
++    if (conv != 'c' && conv != '[' && conv != 'n') {
++      r.width = -1;  // white space does not count against the width
++      const bool more = SkipSpace(r);
++      r.width = width;
++      if (!more) return assigned;
++    }
++    switch (conv) {
++      case 'd': case 'i': case 'u': case 'o': case 'x': case 'X': case 'p': {
++        const int base = conv == 'o' ? 8 : (conv == 'x' || conv == 'X' || conv == 'p') ? 16
++                         : conv == 'i' ? 0 : 10;
++        uint64_t v;
++        if (!ReadInt(r, base, conv == 'd' || conv == 'i', &v))
++          return assigned;
++        if (!suppress) StoreInt(gaddr(a.Next()), conv == 'p' ? 32 : bits, v), assigned++;
++        break;
++      }
++      case 'e': case 'E': case 'f': case 'g': case 'G': {
++        double v;
++        const int got = ReadFloat(r, &v);
++        if (got < 0) return assigned ? assigned : EOF;
++        if (!got) return assigned;
++        if (!suppress) {
++          const gaddr p = gaddr(a.Next());
++          if (longf) {
++            uint64_t b;
++            std::memcpy(&b, &v, 8);
++            Wr64(p, b);
++          } else {
++            const float fv = float(v);
++            uint32_t b;
++            std::memcpy(&b, &fv, 4);
++            Wr32(p, b);
++          }
++          assigned++;
++        }
++        break;
++      }
++      case 's': case 'c': case '[': {
++        bool in[256];
++        for (int ch = 0; ch < 256; ch++) in[ch] = conv == 's' ? !IsSpace(ch) : true;
++        if (conv == '[') {
++          size_t end;
++          if (!ParseSet(fmt, i + 1, in, &end))
++            FatalF("guest scanf: unterminated %%[ in \"%s\"", fmt.c_str());
++          i = end;
++        }
++        int limit = width;
++        if (conv == 'c' && limit < 0) limit = 1;
++        r.width = limit;
++        std::string got;
++        for (;;) {
++          const int ch = r.Peek();
++          if (ch == EOF || !in[ch]) break;
++          got.push_back(char(ch));
++          r.Take();
++        }
++        if (got.empty()) return assigned;
++        if (conv == 'c' && int(got.size()) < limit) return assigned;
++        if (!suppress) {
++          gaddr p = gaddr(a.Next());
++          if (wide) {
++            for (char ch : got) Wr16(p, uint8_t(ch)), p += 2;
++            if (conv != 'c') Wr16(p, 0);
++          } else {
++            for (char ch : got) Wr8(p++, uint8_t(ch));
++            if (conv != 'c') Wr8(p, 0);
++          }
++          assigned++;
++        }
++        break;
++      }
++      case 'n':
++        if (!suppress) StoreInt(gaddr(a.Next()), bits, uint64_t(r.consumed));
++        break;
++      default:
++        FatalF("guest scanf: unsupported conversion %%%c in \"%s\"", conv, fmt.c_str());
++    }
++    r.width = -1;
++  }
++  return assigned;
++}
++
++}  // namespace recomp::hle::crt
+diff --git a/src/runtime/hle/crt_stdio.cpp b/src/runtime/hle/crt_stdio.cpp
+new file mode 100644
+index 0000000..bed0b6b
+--- /dev/null
++++ b/src/runtime/hle/crt_stdio.cpp
+@@ -0,0 +1,296 @@
++// The C runtime's stdio shared by the UCRT and msvcrt (crt_stdio.h): the
++// FILE* table, text-mode reads and writes, and the printf engine. Text mode
++// is Windows': reads drop the \r of \r\n and stop at ^Z, writes turn \n
++// into \r\n. Formatting follows the UCRT (Visual Studio 2015 and later),
++// not the host's printf where they differ: %p is 16 uppercase hex digits
++// (8 for 32-bit argument slots), NaNs print as nan, nan(ind) or nan(snan).
++
++#include <cctype>
++#include <cerrno>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++
++#include "runtime/hle/crt_stdio.h"
++#include "runtime/hle/hle.h"
++#include "runtime/hle/kernel32_state.h"
++#include "runtime/hle/win32.h"
++#include "runtime/log.h"
++#include "runtime/runtime.h"
++
++namespace recomp::hle {
++namespace crt {
++
++std::recursive_mutex g_streams_mu;
++std::map<gaddr, Stream> g_streams;
++
++void RegisterStream(gaddr fp, FILE* f, bool text, bool owned) {
++  std::lock_guard<std::recursive_mutex> l(g_streams_mu);
++  g_streams[fp] = {f, text, owned};
++}
++
++gaddr NewStream(FILE* f, bool text, bool owned) {
++  gaddr p = HeapAllocProcess(32, true);  // msvcrt's FILE is 32 bytes
++  RegisterStream(p, f, text, owned);
++  return p;
++}
++
++Stream* Find(gaddr fp) {
++  std::lock_guard<std::recursive_mutex> l(g_streams_mu);
++  auto it = g_streams.find(fp);
++  return it == g_streams.end() ? nullptr : &it->second;
++}
++
++Stream& Must(gaddr fp, const char* api) {
++  Stream* s = Find(fp);
++  if (!s) FatalF("%s on an unknown FILE* %08llX", api, (unsigned long long)fp);
++  return *s;
++}
++
++int GetC(Stream& s) {
++  int ch = std::fgetc(s.f);
++  if (!s.text) return ch;
++  if (ch == 0x1A) {  // ^Z ends a text stream
++    std::ungetc(ch, s.f);
++    return EOF;
++  }
++  if (ch == '\r') {
++    int nx = std::fgetc(s.f);
++    if (nx == '\n') return '\n';
++    if (nx != EOF) std::ungetc(nx, s.f);
++  }
++  return ch;
++}
++
++size_t Write(Stream& s, const char* p, size_t n) {
++  if (!s.text) return std::fwrite(p, 1, n, s.f);
++  size_t done = 0;
++  for (; done < n; done++) {
++    // The host's own stdout and stderr keep plain newlines.
++    if (p[done] == '\n' && s.owned && std::fputc('\r', s.f) == EOF) break;
++    if (std::fputc(p[done], s.f) == EOF) break;
++  }
++  return done;
++}
++
++// ---- printf ----------------------------------------------------------------
++
++double Args::NextD() {
++  const uint64_t b = Rd64(p);
++  p += 8;
++  double d;
++  std::memcpy(&d, &b, 8);
++  return d;
++}
++
++static std::string NanText(double v, bool upper) {
++  uint64_t b;
++  std::memcpy(&b, &v, 8);
++  std::string s = (b >> 63) ? "-" : "";
++  bool quiet = b & (1ull << 51);
++  if (!quiet)
++    s += "nan(snan)";
++  else if ((b & 0x7FFFFFFFFFFFFull) == 0x8000000000000ull && (b >> 63))
++    s += "nan(ind)";  // the default NaN (0/0): sign set, empty payload
++  else
++    s += "nan";
++  if (upper)
++    for (char& ch : s) ch = char(std::toupper(uint8_t(ch)));
++  return s;
++}
++
++// Pads `body` to `width` (left-justified with '-'), as the host does.
++static std::string Pad(const std::string& body, int width, bool left) {
++  if (int(body.size()) >= width) return body;
++  return left ? body + std::string(width - body.size(), ' ')
++              : std::string(width - body.size(), ' ') + body;
++}
++
++// True if the finite v lies exactly halfway between two decimal results of
++// a %f, %e or %g conversion with precision prec. msvcrt rounds such ties
++// away from zero (the host and the UCRT round them to even).
++static bool IsDecimalTie(double v, char conv, int prec) {
++  if (v == 0) return false;
++  char buf[1024];
++  std::snprintf(buf, sizeof buf, "%.800e", std::fabs(v));  // exact digits
++  std::string digits(1, buf[0]);
++  const char* e = std::strchr(buf, 'e');
++  digits.append(buf + 2, size_t(e - buf - 2));
++  const int exp10 = std::atoi(e + 1);
++  if (prec < 0) prec = 6;
++  const char lower = char(std::tolower(uint8_t(conv)));
++  if (lower == 'g' && prec == 0) prec = 1;
++  // Number of significant digits that are kept.
++  const int keep = lower == 'f' ? exp10 + 1 + prec : lower == 'e' ? prec + 1 : prec;
++  if (keep < 0 || size_t(keep) >= digits.size() || digits[keep] != '5') return false;
++  return digits.find_first_not_of('0', size_t(keep) + 1) == std::string::npos;
++}
++
++// The UCRT's printf (narrow functions: %s and %c are char, %S and %C
++// wchar_t) over a guest format and va_list.
++std::string Format(const std::string& fmt, Args a, bool three_digit_exponents,
++                   bool msvcrt) {
++  std::string out;
++  for (size_t i = 0; i < fmt.size(); i++) {
++    if (fmt[i] != '%') {
++      out.push_back(fmt[i]);
++      continue;
++    }
++    size_t start = i++;
++    std::string flags;
++    while (i < fmt.size() && std::strchr("-+ #0", fmt[i])) flags.push_back(fmt[i++]);
++    int width = -1, prec = -1;
++    if (i < fmt.size() && fmt[i] == '*') {
++      width = int32_t(a.Next());
++      if (width < 0) {
++        flags.push_back('-');
++        width = -width;
++      }
++      i++;
++    } else {
++      while (i < fmt.size() && std::isdigit(uint8_t(fmt[i])))
++        width = (width < 0 ? 0 : width) * 10 + (fmt[i++] - '0');
++    }
++    if (i < fmt.size() && fmt[i] == '.') {
++      i++;
++      prec = 0;
++      if (i < fmt.size() && fmt[i] == '*') {
++        prec = int32_t(a.Next());
++        i++;
++      } else {
++        while (i < fmt.size() && std::isdigit(uint8_t(fmt[i]))) prec = prec * 10 + (fmt[i++] - '0');
++      }
++    }
++    // Length: hh h l ll L j z t I I32 I64 w.
++    int bits = 32;
++    bool wide = false, narrow = false;
++    for (;;) {
++      if (i >= fmt.size()) break;
++      char ch = fmt[i];
++      if (ch == 'h') {
++        bits = (i + 1 < fmt.size() && fmt[i + 1] == 'h') ? (i++, 8) : 16;
++        narrow = true;
++        i++;
++      } else if (ch == 'l') {
++        if (i + 1 < fmt.size() && fmt[i + 1] == 'l') {
++          bits = 64;
++          i += 2;
++        } else {
++          wide = true;  // long is 32-bit; %ls/%lc are wide
++          i++;
++        }
++      } else if (ch == 'L' || ch == 'j') {
++        bits = 64;
++        i++;
++      } else if (ch == 'z' || ch == 't') {
++        bits = 64;
++        i++;
++      } else if (ch == 'w') {
++        wide = true;
++        i++;
++      } else if (ch == 'I') {
++        if (fmt.compare(i, 3, "I64") == 0) {
++          bits = 64;
++          i += 3;
++        } else if (fmt.compare(i, 3, "I32") == 0) {
++          bits = 32;
++          i += 3;
++        } else {
++          bits = 64;  // size_t
++          i++;
++        }
++      } else {
++        break;
++      }
++    }
++    if (i >= fmt.size()) {
++      out += fmt.substr(start);
++      break;
++    }
++    char conv = fmt[i];
++    std::string spec = "%" + flags + (width >= 0 ? std::to_string(width) : "") +
++                       (prec >= 0 ? "." + std::to_string(prec) : "");
++    char buf[512];
++    switch (conv) {
++      case '%':
++        out.push_back('%');
++        break;
++      case 'd': case 'i': {
++        uint64_t v = bits == 64 ? a.Next64() : a.Next();
++        long long s = bits == 64 ? int64_t(v) : bits == 16 ? int16_t(v) : bits == 8 ? int8_t(v)
++                                                                             : int32_t(v);
++        std::snprintf(buf, sizeof buf, (spec + "lld").c_str(), s);
++        out += buf;
++        break;
++      }
++      case 'u': case 'o': case 'x': case 'X': {
++        uint64_t v = bits == 64 ? a.Next64() : a.Next();
++        unsigned long long u = bits == 64 ? v : bits == 16 ? uint16_t(v) : bits == 8 ? uint8_t(v)
++                                                                           : uint32_t(v);
++        std::snprintf(buf, sizeof buf, (spec + "ll" + conv).c_str(), u);
++        out += buf;
++        break;
++      }
++      case 'p': {
++        std::snprintf(buf, sizeof buf, a.slot == 4 ? "%08llX" : "%016llX",
++                      (unsigned long long)a.Next());
++        out += Pad(buf, width, flags.find('-') != std::string::npos);
++        break;
++      }
++      case 'c': case 'C': {
++        uint64_t v = a.Next();
++        bool w = conv == 'C' ? !narrow : wide;
++        char ch = w ? win32::Narrow(std::u16string(1, char16_t(v)))[0] : char(v);
++        out += Pad(std::string(1, ch), width, flags.find('-') != std::string::npos);
++        break;
++      }
++      case 's': case 'S': {
++        gaddr p = a.Next();
++        bool w = conv == 'S' ? !narrow : wide;
++        std::string s = !p ? "(null)" : w ? win32::Narrow(GWStr(p)) : GStr(p);
++        if (prec >= 0 && size_t(prec) < s.size()) s.resize(size_t(prec));
++        out += Pad(s, width, flags.find('-') != std::string::npos);
++        break;
++      }
++      case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': {
++        double v = a.NextD();
++        bool upper = std::isupper(uint8_t(conv));
++        if (msvcrt && (std::isnan(v) || std::isinf(v)))
++          FatalF("guest printf: a NaN or infinity under msvcrt (1.#INF text) "
++                 "is not modelled");
++        if (std::isnan(v) || std::isinf(v)) {
++          std::string s = std::isnan(v) ? NanText(v, upper)
++                                        : std::string(std::signbit(v) ? "-" : "") +
++                                              (upper ? "INF" : "inf");
++          if (!std::signbit(v) && flags.find('+') != std::string::npos) s = "+" + s;
++          else if (!std::signbit(v) && flags.find(' ') != std::string::npos) s = " " + s;
++          out += Pad(s, width, flags.find('-') != std::string::npos);
++          break;
++        }
++        if (conv == 'a' || conv == 'A')
++          FatalF("guest printf: %%%c is not supported yet", conv);
++        if (msvcrt && IsDecimalTie(v, conv, prec))
++          v = std::nextafter(v, v < 0 ? -HUGE_VAL : HUGE_VAL);
++        std::snprintf(buf, sizeof buf, (spec + conv).c_str(), v);
++        std::string s = buf;
++        if (three_digit_exponents) {  // the legacy e+005: three exponent digits
++          size_t e = s.find_first_of("eE");
++          if (e != std::string::npos && s.size() - e == 4) s.insert(e + 2, "0");
++        }
++        out += s;
++        break;
++      }
++      case 'n':
++        FatalF("guest printf: %%n (disabled by default in the UCRT)");
++      default:
++        // An invalid conversion: the UCRT's invalid parameter handler.
++        FatalF("guest printf: invalid conversion %%%c in \"%s\"", conv, fmt.c_str());
++    }
++  }
++  return out;
++}
++
++}  // namespace crt
++}  // namespace recomp::hle
+diff --git a/src/runtime/hle/crt_stdio.h b/src/runtime/hle/crt_stdio.h
+new file mode 100644
+index 0000000..3769324
+--- /dev/null
++++ b/src/runtime/hle/crt_stdio.h
+@@ -0,0 +1,84 @@
++// The C runtime's stdio, shared by the UCRT (x64 guests, ucrt_stdio.cpp)
++// and msvcrt (x86 guests, msvcrt_stdio.cpp): the FILE* table, text-mode
++// reads and writes, and the printf and scanf engines.
++
++#ifndef RECOMP_HLE_CRT_STDIO_H_
++#define RECOMP_HLE_CRT_STDIO_H_
++
++#include <cstdint>
++#include <cstdio>
++#include <map>
++#include <mutex>
++#include <string>
++
++#include "runtime/runtime.h"
++
++namespace recomp::hle::crt {
++
++// A guest FILE* maps to one of these.
++struct Stream {
++  FILE* f = nullptr;
++  bool text = false;
++  bool owned = true;  // fclose closes it (not stdin/out/err)
++};
++
++extern std::recursive_mutex g_streams_mu;
++extern std::map<gaddr, Stream> g_streams;  // by guest FILE*
++
++// Allocates a FILE block and registers the stream; returns the FILE*.
++gaddr NewStream(FILE* f, bool text, bool owned);
++// Registers a stream at a FILE* the guest already has (msvcrt's _iob).
++void RegisterStream(gaddr fp, FILE* f, bool text, bool owned);
++// The stream of a FILE*, or null.
++Stream* Find(gaddr fp);
++// The same; an unknown FILE* is fatal and named after api.
++Stream& Must(gaddr fp, const char* api);
++// One character (EOF at the end; text mode drops \r of \r\n, stops at ^Z).
++int GetC(Stream& s);
++// Writes n bytes (text mode turns \n into \r\n on files); bytes written.
++size_t Write(Stream& s, const char* p, size_t n);
++
++// The variadic arguments of a guest call: successive slots of a va_list
++// (slot bytes each: 4 for x86, 8 for x64). 64-bit integers and doubles
++// always take 8 bytes.
++struct Args {
++  gaddr p;
++  uint32_t slot = 8;
++
++  // The next integer or pointer argument.
++  uint64_t Next() {
++    const uint64_t v = slot == 4 ? Rd32(p) : Rd64(p);
++    p += slot;
++    return v;
++  }
++  // The next 64-bit integer argument.
++  uint64_t Next64() {
++    const uint64_t v = Rd64(p);
++    p += 8;
++    return v;
++  }
++  // The next double argument.
++  double NextD();
++};
++
++// printf over a guest format and arguments: the UCRT's output. With
++// three_digit_exponents (the legacy e+005) exponents have three digits;
++// with msvcrt, non-finite numbers are fatal (their 1.#INF text is not
++// modelled). %p has 8 digits for 4-byte argument slots, else 16.
++std::string Format(const std::string& fmt, Args a, bool three_digit_exponents,
++                   bool msvcrt = false);
++
++// A character source for Scan: a string or a stream.
++struct ScanSource {
++  virtual ~ScanSource() = default;
++  virtual int Get() = 0;          // next character or EOF
++  virtual void Unget(int c) = 0;  // pushes back the last character
++};
++
++// scanf over a guest format and pointer arguments: the number of items
++// assigned, or EOF if the input ended before the first conversion.
++int Scan(const std::string& fmt, ScanSource& src, Args a);
++
++}  // namespace recomp::hle::crt
++
++#endif  // RECOMP_HLE_CRT_STDIO_H_
+diff --git a/src/runtime/hle/msvcrt_stdio.cpp b/src/runtime/hle/msvcrt_stdio.cpp
+new file mode 100644
+index 0000000..091abb4
+--- /dev/null
++++ b/src/runtime/hle/msvcrt_stdio.cpp
+@@ -0,0 +1,121 @@
++// msvcrt: formatted I/O and character streams (printf and scanf families,
++// getc, ungetc, the _iob standard streams). The engines and the FILE*
++// table are shared with the UCRT (crt_stdio.h); fopen, fread, fwrite and
++// the other stream functions are aliases of the UCRT's (msvcrt.cpp). Each
++// function has records in grp_crt_stdio.c, compared with Wine's msvcrt.
++
++#include <cstdio>
++#include <cstring>
++#include <string>
++
++#include "runtime/hle/crt_stdio.h"
++#include "runtime/hle/hle.h"
++#include "runtime/log.h"
++#include "runtime/runtime.h"
++
++namespace recomp::hle {
++namespace {
++using namespace crt;
++
++// _iob: three 32-byte FILE blocks, stdin, stdout, stderr (VC6's FILE size;
++// guest code takes their addresses, &_iob[1] being stdout).
++gaddr g_iob = 0;
++DataExport g_iob_export("msvcrt.dll", "_iob", 96, [](gaddr a) {
++  g_iob = a;
++  RegisterStream(a, stdin, true, false);
++  RegisterStream(a + 32, stdout, true, false);
++  RegisterStream(a + 64, stderr, true, false);
++});
++
++// The variadic arguments after `fixed` 4-byte arguments of a cdecl call.
++Args VaArgs(const Ctx& c, int fixed) { return Args{c.esp + 4 + 4 * fixed, 4}; }
++
++// Formats for a guest sprintf-style call and returns the text.
++std::string Fmt(gaddr fmt, Args a) { return Format(GStr(fmt), a, true, true); }
++
++// Copies s and its NUL to the guest buffer; returns the length.
++uint64_t PutBuffer(gaddr buf, const std::string& s) {
++  std::memcpy(GPtr(buf), s.c_str(), s.size() + 1);
++  return uint32_t(s.size());
++}
++
++// Writes s to the stream; the length, or -1 on error.
++uint64_t PutStream(Stream& st, const std::string& s) {
++  std::lock_guard<std::recursive_mutex> l(g_streams_mu);
++  return Write(st, s.data(), s.size()) == s.size() ? uint32_t(s.size()) : uint32_t(-1);
++}
++
++// The characters of a guest string.
++struct StringSource : ScanSource {
++  gaddr p;
++  explicit StringSource(gaddr s) : p(s) {}
++  int Get() override {
++    const uint8_t ch = Rd8(p);
++    if (!ch) return EOF;
++    p++;
++    return ch;
++  }
++  void Unget(int) override { p--; }
++};
++
++// The characters of a stream.
++struct StreamSource : ScanSource {
++  Stream& s;
++  explicit StreamSource(Stream& st) : s(st) {}
++  int Get() override { return GetC(s); }
++  void Unget(int ch) override { std::ungetc(ch, s.f); }
++};
++
++}  // namespace
++
++// sprintf(buffer, format, ...)
++HLE("msvcrt.dll", sprintf, kCdecl) {
++  return PutBuffer(Arg(c, 0), Fmt(Arg(c, 1), VaArgs(c, 2)));
++}
++
++// vsprintf(buffer, format, va_list)
++HLE("msvcrt.dll", vsprintf, kCdecl) {
++  return PutBuffer(Arg(c, 0), Fmt(Arg(c, 1), Args{Arg(c, 2), 4}));
++}
++
++// fprintf(stream, format, ...)
++HLE("msvcrt.dll", fprintf, kCdecl) {
++  Stream& st = Must(Arg(c, 0), "fprintf");
++  return PutStream(st, Fmt(Arg(c, 1), VaArgs(c, 2)));
++}
++
++// printf(format, ...): to stdout (_iob[1]).
++HLE("msvcrt.dll", printf, kCdecl) {
++  if (!g_iob) FatalF("printf: _iob is not mapped (the module did not import it)");
++  return PutStream(Must(g_iob + 32, "printf"), Fmt(Arg(c, 0), VaArgs(c, 1)));
++}
++
++// sscanf(string, format, ...)
++HLE("msvcrt.dll", sscanf, kCdecl) {
++  StringSource src(Arg(c, 0));
++  return uint32_t(Scan(GStr(Arg(c, 1)), src, VaArgs(c, 2)));
++}
++
++// fscanf(stream, format, ...)
++HLE("msvcrt.dll", fscanf, kCdecl) {
++  StreamSource src(Must(Arg(c, 0), "fscanf"));
++  return uint32_t(Scan(GStr(Arg(c, 1)), src, VaArgs(c, 2)));
++}
++
++// getc(stream): the next character or EOF.
++HLE("msvcrt.dll", getc, kCdecl) {
++  Stream& s = Must(Arg(c, 0), "getc");
++  std::lock_guard<std::recursive_mutex> l(g_streams_mu);
++  return uint32_t(GetC(s));
++}
++
++// ungetc(ch, stream): ch, or EOF if it cannot be pushed back.
++HLE("msvcrt.dll", ungetc, kCdecl) {
++  const int ch = int32_t(Arg(c, 0));
++  Stream& s = Must(Arg(c, 1), "ungetc");
++  std::lock_guard<std::recursive_mutex> l(g_streams_mu);
++  if (ch == EOF) return uint32_t(EOF);
++  return uint32_t(std::ungetc(uint8_t(ch), s.f) == EOF ? EOF : uint8_t(ch));
++}
++
++}  // namespace recomp::hle
+diff --git a/src/runtime/hle/ucrt_stdio.cpp b/src/runtime/hle/ucrt_stdio.cpp
+index 4fe95fd..be3d1e7 100644
+--- a/src/runtime/hle/ucrt_stdio.cpp
++++ b/src/runtime/hle/ucrt_stdio.cpp
+@@ -14,6 +14,7 @@
+ #include <mutex>
+ #include <string>
+ 
++#include "runtime/hle/crt_stdio.h"
+ #include "runtime/hle/hle.h"
+ #include "runtime/hle/kernel32_state.h"
+ #include "runtime/hle/ucrt.h"
+@@ -22,23 +23,9 @@
+ #include "runtime/runtime.h"
+ 
+ namespace recomp::hle {
+-namespace {
+-
+-struct Stream {
+-  FILE* f = nullptr;
+-  bool text = false;
+-  bool owned = true;  // fclose closes it (not stdin/out/err)
+-};
+-
+-std::recursive_mutex g_streams_mu;
+-std::map<gaddr, Stream> g_streams;  // by guest FILE*
++using namespace crt;
+ 
+-gaddr NewStream(FILE* f, bool text, bool owned) {
+-  gaddr p = HeapAllocProcess(16, true);
+-  std::lock_guard<std::recursive_mutex> l(g_streams_mu);
+-  g_streams[p] = {f, text, owned};
+-  return p;
+-}
++namespace {
+ 
+ // The three standard streams (__acrt_iob_func(0..2)).
+ gaddr StdStream(uint32_t i) {
+@@ -47,243 +34,6 @@ gaddr StdStream(uint32_t i) {
+   return i < 3 ? s[i] : 0;
+ }
+ 
+-Stream* Find(gaddr fp) {
+-  std::lock_guard<std::recursive_mutex> l(g_streams_mu);
+-  auto it = g_streams.find(fp);
+-  return it == g_streams.end() ? nullptr : &it->second;
+-}
+-
+-Stream& Must(gaddr fp, const char* api) {
+-  Stream* s = Find(fp);
+-  if (!s) FatalF("%s on an unknown FILE* %08llX", api, (unsigned long long)fp);
+-  return *s;
+-}
+-
+-int GetC(Stream& s) {
+-  int ch = std::fgetc(s.f);
+-  if (!s.text) return ch;
+-  if (ch == 0x1A) {  // ^Z ends a text stream
+-    std::ungetc(ch, s.f);
+-    return EOF;
+-  }
+-  if (ch == '\r') {
+-    int nx = std::fgetc(s.f);
+-    if (nx == '\n') return '\n';
+-    if (nx != EOF) std::ungetc(nx, s.f);
+-  }
+-  return ch;
+-}
+-
+-size_t Write(Stream& s, const char* p, size_t n) {
+-  if (!s.text) return std::fwrite(p, 1, n, s.f);
+-  size_t done = 0;
+-  for (; done < n; done++) {
+-    // The host's own stdout and stderr keep plain newlines.
+-    if (p[done] == '\n' && s.owned && std::fputc('\r', s.f) == EOF) break;
+-    if (std::fputc(p[done], s.f) == EOF) break;
+-  }
+-  return done;
+-}
+-
+-// ---- printf ----------------------------------------------------------------
+-
+-// Successive variadic arguments: 8-byte slots of a guest va_list (floating
+-// point ones as doubles).
+-struct Args {
+-  gaddr p;
+-  uint64_t Next() {
+-    uint64_t v = Rd64(p);
+-    p += 8;
+-    return v;
+-  }
+-  double NextD() {
+-    uint64_t b = Next();
+-    double d;
+-    std::memcpy(&d, &b, 8);
+-    return d;
+-  }
+-};
+-
+-std::string NanText(double v, bool upper) {
+-  uint64_t b;
+-  std::memcpy(&b, &v, 8);
+-  std::string s = (b >> 63) ? "-" : "";
+-  bool quiet = b & (1ull << 51);
+-  if (!quiet)
+-    s += "nan(snan)";
+-  else if ((b & 0x7FFFFFFFFFFFFull) == 0x8000000000000ull && (b >> 63))
+-    s += "nan(ind)";  // the default NaN (0/0): sign set, empty payload
+-  else
+-    s += "nan";
+-  if (upper)
+-    for (char& ch : s) ch = char(std::toupper(uint8_t(ch)));
+-  return s;
+-}
+-
+-// Pads `body` to `width` (left-justified with '-'), as the host does.
+-std::string Pad(const std::string& body, int width, bool left) {
+-  if (int(body.size()) >= width) return body;
+-  return left ? body + std::string(width - body.size(), ' ')
+-              : std::string(width - body.size(), ' ') + body;
+-}
+-
+-// The UCRT's printf (narrow functions: %s and %c are char, %S and %C
+-// wchar_t) over a guest format and va_list.
+-std::string Format(const std::string& fmt, Args a, bool three_digit_exponents) {
+-  std::string out;
+-  for (size_t i = 0; i < fmt.size(); i++) {
+-    if (fmt[i] != '%') {
+-      out.push_back(fmt[i]);
+-      continue;
+-    }
+-    size_t start = i++;
+-    std::string flags;
+-    while (i < fmt.size() && std::strchr("-+ #0", fmt[i])) flags.push_back(fmt[i++]);
+-    int width = -1, prec = -1;
+-    if (i < fmt.size() && fmt[i] == '*') {
+-      width = int32_t(a.Next());
+-      if (width < 0) {
+-        flags.push_back('-');
+-        width = -width;
+-      }
+-      i++;
+-    } else {
+-      while (i < fmt.size() && std::isdigit(uint8_t(fmt[i])))
+-        width = (width < 0 ? 0 : width) * 10 + (fmt[i++] - '0');
+-    }
+-    if (i < fmt.size() && fmt[i] == '.') {
+-      i++;
+-      prec = 0;
+-      if (i < fmt.size() && fmt[i] == '*') {
+-        prec = int32_t(a.Next());
+-        i++;
+-      } else {
+-        while (i < fmt.size() && std::isdigit(uint8_t(fmt[i]))) prec = prec * 10 + (fmt[i++] - '0');
+-      }
+-    }
+-    // Length: hh h l ll L j z t I I32 I64 w.
+-    int bits = 32;
+-    bool wide = false, narrow = false;
+-    for (;;) {
+-      if (i >= fmt.size()) break;
+-      char ch = fmt[i];
+-      if (ch == 'h') {
+-        bits = (i + 1 < fmt.size() && fmt[i + 1] == 'h') ? (i++, 8) : 16;
+-        narrow = true;
+-        i++;
+-      } else if (ch == 'l') {
+-        if (i + 1 < fmt.size() && fmt[i + 1] == 'l') {
+-          bits = 64;
+-          i += 2;
+-        } else {
+-          wide = true;  // long is 32-bit; %ls/%lc are wide
+-          i++;
+-        }
+-      } else if (ch == 'L' || ch == 'j') {
+-        bits = 64;
+-        i++;
+-      } else if (ch == 'z' || ch == 't') {
+-        bits = 64;
+-        i++;
+-      } else if (ch == 'w') {
+-        wide = true;
+-        i++;
+-      } else if (ch == 'I') {
+-        if (fmt.compare(i, 3, "I64") == 0) {
+-          bits = 64;
+-          i += 3;
+-        } else if (fmt.compare(i, 3, "I32") == 0) {
+-          bits = 32;
+-          i += 3;
+-        } else {
+-          bits = 64;  // size_t
+-          i++;
+-        }
+-      } else {
+-        break;
+-      }
+-    }
+-    if (i >= fmt.size()) {
+-      out += fmt.substr(start);
+-      break;
+-    }
+-    char conv = fmt[i];
+-    std::string spec = "%" + flags + (width >= 0 ? std::to_string(width) : "") +
+-                       (prec >= 0 ? "." + std::to_string(prec) : "");
+-    char buf[512];
+-    switch (conv) {
+-      case '%':
+-        out.push_back('%');
+-        break;
+-      case 'd': case 'i': {
+-        uint64_t v = a.Next();
+-        long long s = bits == 64 ? int64_t(v) : bits == 16 ? int16_t(v) : bits == 8 ? int8_t(v)
+-                                                                             : int32_t(v);
+-        std::snprintf(buf, sizeof buf, (spec + "lld").c_str(), s);
+-        out += buf;
+-        break;
+-      }
+-      case 'u': case 'o': case 'x': case 'X': {
+-        uint64_t v = a.Next();
+-        unsigned long long u = bits == 64 ? v : bits == 16 ? uint16_t(v) : bits == 8 ? uint8_t(v)
+-                                                                           : uint32_t(v);
+-        std::snprintf(buf, sizeof buf, (spec + "ll" + conv).c_str(), u);
+-        out += buf;
+-        break;
+-      }
+-      case 'p': {
+-        std::snprintf(buf, sizeof buf, "%016llX", (unsigned long long)a.Next());
+-        out += Pad(buf, width, flags.find('-') != std::string::npos);
+-        break;
+-      }
+-      case 'c': case 'C': {
+-        uint64_t v = a.Next();
+-        bool w = conv == 'C' ? !narrow : wide;
+-        char ch = w ? win32::Narrow(std::u16string(1, char16_t(v)))[0] : char(v);
+-        out += Pad(std::string(1, ch), width, flags.find('-') != std::string::npos);
+-        break;
+-      }
+-      case 's': case 'S': {
+-        gaddr p = a.Next();
+-        bool w = conv == 'S' ? !narrow : wide;
+-        std::string s = !p ? "(null)" : w ? win32::Narrow(GWStr(p)) : GStr(p);
+-        if (prec >= 0 && size_t(prec) < s.size()) s.resize(size_t(prec));
+-        out += Pad(s, width, flags.find('-') != std::string::npos);
+-        break;
+-      }
+-      case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': {
+-        double v = a.NextD();
+-        bool upper = std::isupper(uint8_t(conv));
+-        if (std::isnan(v) || std::isinf(v)) {
+-          std::string s = std::isnan(v) ? NanText(v, upper)
+-                                        : std::string(std::signbit(v) ? "-" : "") +
+-                                              (upper ? "INF" : "inf");
+-          if (!std::signbit(v) && flags.find('+') != std::string::npos) s = "+" + s;
+-          else if (!std::signbit(v) && flags.find(' ') != std::string::npos) s = " " + s;
+-          out += Pad(s, width, flags.find('-') != std::string::npos);
+-          break;
+-        }
+-        if (conv == 'a' || conv == 'A')
+-          FatalF("guest printf: %%%c is not supported yet", conv);
+-        std::snprintf(buf, sizeof buf, (spec + conv).c_str(), v);
+-        std::string s = buf;
+-        if (three_digit_exponents) {  // the legacy e+005: three exponent digits
+-          size_t e = s.find_first_of("eE");
+-          if (e != std::string::npos && s.size() - e == 4) s.insert(e + 2, "0");
+-        }
+-        out += s;
+-        break;
+-      }
+-      case 'n':
+-        FatalF("guest printf: %%n (disabled by default in the UCRT)");
+-      default:
+-        // An invalid conversion: the UCRT's invalid parameter handler.
+-        FatalF("guest printf: invalid conversion %%%c in \"%s\"", conv, fmt.c_str());
+-    }
+-  }
+-  return out;
+-}
+-
+ // __stdio_common_v*printf options.
+ constexpr uint64_t kStandardSnprintf = 2, kThreeDigitExponents = 16;
+ 

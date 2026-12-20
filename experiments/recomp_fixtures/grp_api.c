@@ -241,6 +241,45 @@ static void run_small(void) {
   emit("unionrect_both_empty", (uint32_t)r, fnv(&d, 16), 16);
 }
 
+// IsBadStringPtrA/W on readable strings and an unmapped address, and
+// InitializeCriticalSectionEx (resolved dynamically: older systems lack it).
+static void run_k32(void) {
+  __declspec(dllimport) int WINAPI_ IsBadStringPtrA(const char*, uint32_t);
+  __declspec(dllimport) int WINAPI_ IsBadStringPtrW(const WCHAR_*, uint32_t);
+  static const WCHAR_ w[] = {'h', 'i', 0};
+  emit("isbadstr_a", 0, (uint32_t)IsBadStringPtrA("hello", 100), 8);
+  emit("isbadstr_a_short", 0, (uint32_t)IsBadStringPtrA("hello", 2), 8);
+  emit("isbadstr_a_zero", 0, (uint32_t)IsBadStringPtrA("hello", 0), 8);
+  emit("isbadstr_w", 0, (uint32_t)IsBadStringPtrW(w, 100), 8);
+  emit("isbadstr_unmapped", 0,
+       (uint32_t)IsBadStringPtrA((const char*)0x10, 4), 8);
+  emit("isbadstr_null", 0, (uint32_t)IsBadStringPtrA(0, 4), 8);
+
+  void* k = LoadLibraryA("kernel32.dll");
+  // These are stdcall calls: the callee pops the arguments.
+  int (WINAPI_ *init)(uint32_t*, uint32_t, uint32_t) =
+      (int (WINAPI_ *)(uint32_t*, uint32_t, uint32_t))GetProcAddress(
+          k, "InitializeCriticalSectionEx");
+  void (WINAPI_ *enter)(uint32_t*) =
+      (void (WINAPI_ *)(uint32_t*))GetProcAddress(k, "EnterCriticalSection");
+  void (WINAPI_ *leave)(uint32_t*) =
+      (void (WINAPI_ *)(uint32_t*))GetProcAddress(k, "LeaveCriticalSection");
+  void (WINAPI_ *del)(uint32_t*) =
+      (void (WINAPI_ *)(uint32_t*))GetProcAddress(k, "DeleteCriticalSection");
+  emit("csex_present", 0, init != 0, 2);
+  if (!init) return;
+  uint32_t cs[6] = {0, 0, 0, 0, 0, 0};
+  emit("csex_ret", 0, (uint32_t)init(cs, 0, 0), 8);
+  emit("csex_debuginfo", 0, cs[0] != 0, 2);
+  enter(cs);
+  enter(cs);
+  emit("csex_recursion", 0, cs[2], 8);
+  leave(cs);
+  leave(cs);
+  emit("csex_free", 0, cs[1], 8);
+  del(cs);
+}
+
 // ------------------------------------------------------------------ ole32
 static void run_ole(void) {
   static const WCHAR_ good[] = {'{', '0', '1', '2', '3', '4', '5', '6', '7', '-', 'a', 'B',
@@ -282,6 +321,7 @@ static void run_ole(void) {
 void run_api_ex(void);  // msvcrt part, grp_api_crt.c
 
 void run_api(void) {
+  run_k32();
   run_ini();
   run_reg();
   run_small();

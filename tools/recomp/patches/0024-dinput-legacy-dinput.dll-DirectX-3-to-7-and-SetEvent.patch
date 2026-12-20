@@ -1,7 +1,7 @@
 From e4a268cc2afbd75f44f10a2f9aa2b95876f80ebe Mon Sep 17 00:00:00 2001
 From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
 Date: Sun, 20 Dec 2026 02:26:41 -0500
-Subject: [PATCH 24/26] dinput: legacy dinput.dll (DirectX 3 to 7) and
+Subject: [PATCH 24/34] dinput: legacy dinput.dll (DirectX 3 to 7) and
  SetEventNotification
 
 DirectInputCreateA/Ex and the IDirectInput/2/7 and IDirectInputDevice/2/7

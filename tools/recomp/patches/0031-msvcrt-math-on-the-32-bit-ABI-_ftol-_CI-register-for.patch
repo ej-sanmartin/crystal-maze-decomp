@@ -1,0 +1,279 @@
+From 5950b5dca1b60464077d3aeb99417b24afe8cf26 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Sun, 20 Dec 2026 03:06:50 -0500
+Subject: [PATCH 31/34] msvcrt: math on the 32-bit ABI, _ftol, _CI* register
+ forms, atof
+
+tan, atan, atan2, asin and acos run the x87 sequences on the guest FPU
+model; the rest use the host libm. Domain errors return the x87 default
+NaN.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ CMakeLists.txt                  |   1 +
+ src/runtime/hle/msvcrt_math.cpp | 244 ++++++++++++++++++++++++++++++++
+ 2 files changed, 245 insertions(+)
+ create mode 100644 src/runtime/hle/msvcrt_math.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f000b4e..3a837fb 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -104,6 +104,7 @@ add_library(recomp_runtime SHARED
+   src/runtime/hle/msvcrt_eh.cpp
+   src/runtime/hle/msvcrt.cpp
+   src/runtime/hle/msvcrt_init.cpp
++  src/runtime/hle/msvcrt_math.cpp
+   src/runtime/hle/kernel32_misc.cpp
+   src/runtime/hle/advapi32.cpp
+   src/runtime/hle/registry.cpp
+diff --git a/src/runtime/hle/msvcrt_math.cpp b/src/runtime/hle/msvcrt_math.cpp
+new file mode 100644
+index 0000000..03e74b3
+--- /dev/null
++++ b/src/runtime/hle/msvcrt_math.cpp
+@@ -0,0 +1,244 @@
++// msvcrt: the 32-bit math functions. Doubles are passed on the stack (two
++// slots each) and returned in ST(0); the _CI* forms take their operands in
++// ST(0)/ST(1) and leave the result in ST(0), which is what the compiler
++// emits for pow, fmod, acos and asin. _ftol converts ST(0) to a 64-bit
++// integer (EDX:EAX) by truncation, whatever the rounding control says.
++//
++// tan, atan, atan2, asin and acos run the same x87 instruction sequences
++// as the Windows CRT (FPTAN, FPATAN, FSQRT) on the guest FPU model, so they
++// carry the guest's precision control and give the hardware's results;
++// asin and acos are atan2 of x and sqrt(1 - x*x). The other functions use
++// the host's libm, which may differ from the CRT in the last bit [U]
++// (sin, cos, exp, log, log10, pow). Domain errors return the x87 default
++// NaN (negative quiet NaN) like the CRT, without calling _matherr or
++// setting errno (see __setusermatherr). Each function has records in
++// grp_crt_math.c, compared with Wine's msvcrt.
++
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <string>
++
++#include "runtime/hle/hle.h"
++#include "runtime/runtime.h"
++#include "runtime/x87.h"
++
++namespace recomp::hle {
++namespace {
++
++// The double in stack slots slot and slot + 1 of the call.
++double D(const Ctx& c, int slot) {
++  const uint64_t bits = uint64_t(Rd32(c.esp + 4 + 4 * slot)) |
++                        uint64_t(Rd32(c.esp + 8 + 4 * slot)) << 32;
++  double v;
++  std::memcpy(&v, &bits, 8);
++  return v;
++}
++
++// Returns v in ST(0): pushes it onto the FPU stack. A NaN that the
++// function produced (rather than received) becomes the x87 default NaN.
++uint64_t RetST0(Ctx& c, double v, bool nan_in = false) {
++  uint64_t bits;
++  if (std::isnan(v) && !nan_in) v = std::bit_cast<double>(0xFFF8000000000000ull);
++  std::memcpy(&bits, &v, 8);
++  x87::LoadF64(c.fpu, bits);
++  return 0;
++}
++
++// ST(0) as a double (rounded to nearest, whatever the control word says),
++// without popping it.
++double St0(Ctx& c) {
++  const uint16_t cw = x87::ControlWord(c.fpu);
++  x87::SetControlWord(c.fpu, cw & ~0xC00);
++  const uint64_t bits = x87::StoreF64(c.fpu);
++  x87::SetControlWord(c.fpu, cw);
++  double v;
++  std::memcpy(&v, &bits, 8);
++  return v;
++}
++
++// f(x) of the one-double argument, as ST(0); a NaN passes through.
++template <double (*F)(double)>
++uint64_t Math1(Ctx& c) {
++  const double x = D(c, 0);
++  return RetST0(c, F(x), std::isnan(x));
++}
++
++double Sin(double x) { return std::sin(x); }
++double Cos(double x) { return std::cos(x); }
++double Exp(double x) { return std::exp(x); }
++double Log(double x) { return std::log(x); }
++double Log10(double x) { return std::log10(x); }
++double Sqrt(double x) { return std::sqrt(x); }
++double Fabs(double x) { return std::fabs(x); }
++double Floor(double x) { return std::floor(x); }
++double Ceil(double x) { return std::ceil(x); }
++
++HLE("msvcrt.dll", sin, kCdecl) { return Math1<Sin>(c); }
++HLE("msvcrt.dll", cos, kCdecl) { return Math1<Cos>(c); }
++HLE("msvcrt.dll", exp, kCdecl) { return Math1<Exp>(c); }
++HLE("msvcrt.dll", log, kCdecl) { return Math1<Log>(c); }
++HLE("msvcrt.dll", log10, kCdecl) { return Math1<Log10>(c); }
++HLE("msvcrt.dll", sqrt, kCdecl) { return Math1<Sqrt>(c); }
++HLE("msvcrt.dll", fabs, kCdecl) { return Math1<Fabs>(c); }
++HLE("msvcrt.dll", floor, kCdecl) { return Math1<Floor>(c); }
++HLE("msvcrt.dll", ceil, kCdecl) { return Math1<Ceil>(c); }
++
++// ---- x87 sequences ------------------------------------------------------------
++
++// Pushes the double with the given bits.
++void Push(Ctx& c, double v) {
++  x87::LoadF64(c.fpu, std::bit_cast<uint64_t>(v));
++}
++
++// ST(0) = atan2(y, x) of the two doubles pushed here (FPATAN).
++void Atan2(Ctx& c, double y, double x) {
++  Push(c, y);
++  Push(c, x);
++  x87::Patan(c.fpu);
++}
++
++// Pushes x and sqrt(1 - x*x): ST(1) = x, ST(0) = the root.
++void PushRoot(Ctx& c, double x) {
++  Push(c, x);
++  x87::LoadSt(c.fpu, 0);
++  x87::ArithSt0Sti(c.fpu, x87::Op::Mul, 0);  // x, x*x
++  x87::LoadConst(c.fpu, x87::Const::One);
++  x87::ArithStiSt0(c.fpu, x87::Op::SubR, 1);  // x, 1, 1 - x*x
++  x87::Pop(c.fpu);
++  x87::Sqrt(c.fpu);
++}
++
++HLE("msvcrt.dll", tan, kCdecl) {
++  const double x = D(c, 0);
++  if (!(std::fabs(x) < 9.2e18)) return RetST0(c, std::tan(x), std::isnan(x));
++  Push(c, x);
++  x87::Ptan(c.fpu);
++  x87::Pop(c.fpu);  // the 1.0 FPTAN pushes
++  return 0;
++}
++
++HLE("msvcrt.dll", atan, kCdecl) {
++  Atan2(c, D(c, 0), 1.0);
++  return 0;
++}
++
++HLE("msvcrt.dll", atan2, kCdecl) {
++  Atan2(c, D(c, 0), D(c, 2));
++  return 0;
++}
++
++// asin(x) = atan2(x, sqrt(1 - x*x)); acos(x) = atan2(sqrt(1 - x*x), x).
++// |x| > 1 is a domain error (NaN).
++// asin (acos = false) or acos of x, computed with a 64-bit significand
++// whatever the guest's precision control is: with 53 bits the FSQRT result
++// is rounded early and acos(0.5) is one ulp off the correctly rounded value
++// that Wine returns [P].
++uint64_t Asin87(Ctx& c, double x, bool acos = false) {
++  if (!(std::fabs(x) <= 1.0)) return RetST0(c, std::nan(""), std::isnan(x));
++  const uint16_t cw = x87::ControlWord(c.fpu);
++  x87::SetControlWord(c.fpu, cw | 0x300);
++  PushRoot(c, x);
++  if (acos) x87::Xch(c.fpu, 1);
++  x87::Patan(c.fpu);
++  x87::SetControlWord(c.fpu, cw);
++  return 0;
++}
++
++uint64_t Acos87(Ctx& c, double x) { return Asin87(c, x, true); }
++
++HLE("msvcrt.dll", asin, kCdecl) { return Asin87(c, D(c, 0)); }
++HLE("msvcrt.dll", acos, kCdecl) { return Acos87(c, D(c, 0)); }
++
++HLE("msvcrt.dll", pow, kCdecl) { return RetST0(c, std::pow(D(c, 0), D(c, 2))); }
++HLE("msvcrt.dll", fmod, kCdecl) { return RetST0(c, std::fmod(D(c, 0), D(c, 2))); }
++HLE("msvcrt.dll", _hypot, kCdecl) { return RetST0(c, std::hypot(D(c, 0), D(c, 2))); }
++
++// frexp(x, &exp): mantissa in [0.5, 1) and the exponent; zero, NaN and
++// infinity give exp 0.
++HLE("msvcrt.dll", frexp, kCdecl) {
++  int e = 0;
++  const double m = std::frexp(D(c, 0), &e);
++  Wr32(Arg(c, 2), uint32_t(e));
++  return RetST0(c, m);
++}
++
++HLE("msvcrt.dll", ldexp, kCdecl) {
++  return RetST0(c, std::ldexp(D(c, 0), int32_t(Arg(c, 2))));
++}
++
++// _isnan(x): nonzero for a NaN.
++HLE("msvcrt.dll", _isnan, kCdecl) { return std::isnan(D(c, 0)) ? 1 : 0; }
++
++// atof(s): the longest prefix that is a decimal floating-point number
++// (leading white space, sign, digits, '.', exponent); no hex, inf or nan.
++HLE("msvcrt.dll", atof, kCdecl) {
++  const std::string s = GStr(Arg(c, 0));
++  size_t i = 0;
++  while (i < s.size() && (s[i] == ' ' || (s[i] >= '\t' && s[i] <= '\r'))) i++;
++  const size_t start = i;
++  if (i < s.size() && (s[i] == '+' || s[i] == '-')) i++;
++  size_t digits = 0;
++  while (i < s.size() && std::isdigit(uint8_t(s[i]))) i++, digits++;
++  if (i < s.size() && s[i] == '.') {
++    i++;
++    while (i < s.size() && std::isdigit(uint8_t(s[i]))) i++, digits++;
++  }
++  if (!digits) return RetST0(c, 0.0);
++  size_t e = i;
++  if (e < s.size() && (s[e] == 'e' || s[e] == 'E')) {
++    e++;
++    if (e < s.size() && (s[e] == '+' || s[e] == '-')) e++;
++    if (e < s.size() && std::isdigit(uint8_t(s[e]))) {
++      while (e < s.size() && std::isdigit(uint8_t(s[e]))) e++;
++      i = e;
++    }
++  }
++  return RetST0(c, std::strtod(s.substr(start, i - start).c_str(), nullptr));
++}
++
++// ---- x87 calling convention ---------------------------------------------------
++
++// _ftol: ST(0) truncated to an __int64 in EDX:EAX; ST(0) is popped. Out of
++// range gives the "integer indefinite" 0x8000000000000000 as FISTP does.
++HLE("msvcrt.dll", _ftol, kCdecl) {
++  const uint16_t cw = x87::ControlWord(c.fpu);
++  x87::SetControlWord(c.fpu, cw | 0xC00);
++  const int64_t v = x87::StoreI64(c.fpu);
++  x87::SetControlWord(c.fpu, cw);
++  x87::Pop(c.fpu);
++  c.edx = uint32_t(uint64_t(v) >> 32);
++  return uint32_t(v);
++}
++
++// Replaces ST(1), ST(0) with f(ST(1), ST(0)).
++template <double (*F)(double, double)>
++uint64_t CI2(Ctx& c) {
++  const double y = St0(c);
++  x87::Pop(c.fpu);
++  const double x = St0(c);
++  x87::Pop(c.fpu);
++  return RetST0(c, F(x, y));
++}
++
++double Pow(double x, double y) { return std::pow(x, y); }
++double Fmod(double x, double y) { return std::fmod(x, y); }
++// Replaces ST(0) with asin / acos of it.
++uint64_t CIAsin(Ctx& c) {
++  const double x = St0(c);
++  x87::Pop(c.fpu);
++  return Asin87(c, x);
++}
++uint64_t CIAcos(Ctx& c) {
++  const double x = St0(c);
++  x87::Pop(c.fpu);
++  return Acos87(c, x);
++}
++
++HLE_NAMED("msvcrt.dll", "_CIpow", ci_pow, kCdecl) { return CI2<Pow>(c); }
++HLE_NAMED("msvcrt.dll", "_CIfmod", ci_fmod, kCdecl) { return CI2<Fmod>(c); }
++HLE_NAMED("msvcrt.dll", "_CIacos", ci_acos, kCdecl) { return CIAcos(c); }
++HLE_NAMED("msvcrt.dll", "_CIasin", ci_asin, kCdecl) { return CIAsin(c); }
++
++}  // namespace
++}  // namespace recomp::hle

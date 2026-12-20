@@ -1,0 +1,86 @@
+From 8aaf85d9f315b37cc5c204d5370debce55ddd828 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Sun, 20 Dec 2026 03:02:57 -0500
+Subject: [PATCH 29/34] msvcrt: UCRT-backed integer/pointer functions; srand
+
+malloc family, rand/srand, qsort, ctype, strtok, _errno, fopen family and
+fputs, each compared with Wine's msvcrt. ucrtbase gains srand (rand's
+per-thread seed was private to rand).
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ src/runtime/hle/msvcrt.cpp | 32 +++++++++++++++++++++++++++++---
+ src/runtime/hle/ucrt.cpp   | 11 ++++++++---
+ 2 files changed, 37 insertions(+), 6 deletions(-)
+
+diff --git a/src/runtime/hle/msvcrt.cpp b/src/runtime/hle/msvcrt.cpp
+index 5cf73fb..2f2515c 100644
+--- a/src/runtime/hle/msvcrt.cpp
++++ b/src/runtime/hle/msvcrt.cpp
+@@ -3,9 +3,10 @@
+ // string primitives, integer conversion, the startup tables and the x87
+ // control word. Each function is covered by a record in the regression
+ // fixtures (experiments/recomp_fixtures/grp_api.c, compared against Wine).
+-// Locale, stdio and floating-point formatting are not implemented here:
+-// those need verified ABI and behaviour per function, not a map onto the
+-// UCRT.
++// Locale and floating-point functions are not mapped onto the UCRT (the
++// x86 and x64 conventions differ). The integer and pointer functions below
++// the "aliases" heading are the UCRT's own handlers, each compared with
++// Wine's msvcrt in the fixtures (grp_crt.c).
+ 
+ #include <algorithm>
+ #include <cstring>
+@@ -244,4 +245,29 @@ HLE("msvcrt.dll", _controlfp, kCdecl) {
+ }
+ 
+ }  // namespace
++
++// ---- aliases ----------------------------------------------------------------
++// The UCRT's handlers for functions with identical cdecl integer/pointer
++// signatures. Each has records in grp_crt.c.
++
++HLE_ALIAS("msvcrt.dll", malloc, "ucrtbase.dll")
++HLE_ALIAS("msvcrt.dll", calloc, "ucrtbase.dll")
++HLE_ALIAS("msvcrt.dll", realloc, "ucrtbase.dll")
++HLE_ALIAS("msvcrt.dll", free, "ucrtbase.dll")
++HLE_ALIAS("msvcrt.dll", rand, "ucrtbase.dll")
++HLE_ALIAS("msvcrt.dll", srand, "ucrtbase.dll")
++HLE_ALIAS("msvcrt.dll", qsort, "ucrtbase.dll")
++HLE_ALIAS("msvcrt.dll", toupper, "ucrtbase.dll")
++HLE_ALIAS("msvcrt.dll", isspace, "ucrtbase.dll")
++HLE_ALIAS("msvcrt.dll", isdigit, "ucrtbase.dll")
++HLE_ALIAS("msvcrt.dll", strtok, "ucrtbase.dll")
++HLE_ALIAS("msvcrt.dll", _errno, "ucrtbase.dll")
++HLE_ALIAS("msvcrt.dll", fopen, "ucrtbase.dll")
++HLE_ALIAS("msvcrt.dll", fclose, "ucrtbase.dll")
++HLE_ALIAS("msvcrt.dll", fread, "ucrtbase.dll")
++HLE_ALIAS("msvcrt.dll", fwrite, "ucrtbase.dll")
++HLE_ALIAS("msvcrt.dll", fseek, "ucrtbase.dll")
++HLE_ALIAS("msvcrt.dll", ftell, "ucrtbase.dll")
++HLE_ALIAS("msvcrt.dll", fputs, "ucrtbase.dll")
++
+ }  // namespace recomp::hle
+diff --git a/src/runtime/hle/ucrt.cpp b/src/runtime/hle/ucrt.cpp
+index f5fd826..e893dbd 100644
+--- a/src/runtime/hle/ucrt.cpp
++++ b/src/runtime/hle/ucrt.cpp
+@@ -520,10 +520,15 @@ HLE64("ucrtbase.dll", mbstowcs, kCdecl) {
+ // ---- utility ---------------------------------------------------------------
+ 
+ // rand: the UCRT's per-thread linear congruential generator (seed 1).
++thread_local uint32_t t_rand_seed = 1;  // rand's state, per thread
++
+ HLE64("ucrtbase.dll", rand, kCdecl) {
+-  static thread_local uint32_t seed = 1;
+-  seed = seed * 214013u + 2531011u;
+-  return (seed >> 16) & 0x7FFF;
++  t_rand_seed = t_rand_seed * 214013u + 2531011u;
++  return (t_rand_seed >> 16) & 0x7FFF;
++}
++HLE64("ucrtbase.dll", srand, kCdecl) {
++  t_rand_seed = uint32_t(Arg(c, 0));
++  return 0;
+ }
+ 
+ // qsort(base, n, width, compare): the MSVC CRT's algorithm, so elements

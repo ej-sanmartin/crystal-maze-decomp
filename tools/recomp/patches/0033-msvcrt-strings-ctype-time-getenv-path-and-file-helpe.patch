@@ -1,0 +1,325 @@
+From 65669867ed54f6fb923d41043741f3877bca0b28 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Sun, 20 Dec 2026 03:14:39 -0500
+Subject: [PATCH 33/34] msvcrt: strings, ctype, time, getenv, path and file
+ helpers
+
+_strdup, strncat, wcslen, _wcsicmp, isalpha, isalnum, time, clock, _tzset,
+getenv, _assert (fatal), _splitpath, _makepath; _unlink, _stat, _getcwd
+(with errno, in recomp_ucrt).
+---
+ CMakeLists.txt                  |   3 +-
+ src/runtime/hle/msvcrt_file.cpp | 102 +++++++++++++++++++
+ src/runtime/hle/msvcrt_misc.cpp | 173 ++++++++++++++++++++++++++++++++
+ 3 files changed, 277 insertions(+), 1 deletion(-)
+ create mode 100644 src/runtime/hle/msvcrt_file.cpp
+ create mode 100644 src/runtime/hle/msvcrt_misc.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3541c94..37dbcae 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -105,6 +105,7 @@ add_library(recomp_runtime SHARED
+   src/runtime/hle/msvcrt.cpp
+   src/runtime/hle/msvcrt_init.cpp
+   src/runtime/hle/msvcrt_math.cpp
++  src/runtime/hle/msvcrt_misc.cpp
+   src/runtime/hle/msvcrt_stdio.cpp
+   src/runtime/hle/crt_stdio.cpp
+   src/runtime/hle/crt_scanf.cpp
+@@ -301,7 +302,7 @@ target_link_libraries(recomp_opengl PUBLIC recomp_runtime recomp_gfx)
+ # The x64 C and C++ runtime DLLs (UCRT, VCRUNTIME140, MSVCP140): x64 guests
+ # import them, 32-bit ones link their CRT statically.
+ add_library(recomp_ucrt SHARED src/runtime/hle/ucrt.cpp src/runtime/hle/ucrt_stdio.cpp
+-            src/runtime/hle/ucrt_time.cpp
++            src/runtime/hle/ucrt_time.cpp src/runtime/hle/msvcrt_file.cpp
+             src/runtime/hle/vcruntime.cpp src/runtime/hle/vcruntime_eh.cpp
+             src/runtime/hle/msvcp140.cpp)
+ target_link_libraries(recomp_ucrt PUBLIC recomp_runtime PRIVATE coremath)
+diff --git a/src/runtime/hle/msvcrt_file.cpp b/src/runtime/hle/msvcrt_file.cpp
+new file mode 100644
+index 0000000..14230a5
+--- /dev/null
++++ b/src/runtime/hle/msvcrt_file.cpp
+@@ -0,0 +1,102 @@
++// msvcrt: file-system functions that report errors through errno, which
++// lives in the UCRT's per-thread slot (ucrt.h), so this file is part of
++// recomp_ucrt with the aliases of msvcrt.cpp. Records in
++// experiments/recomp_fixtures/grp_crt_misc.c, compared with Wine's msvcrt.
++
++#include <algorithm>
++#include <cctype>
++#include <cerrno>
++#include <cstring>
++#include <string>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "runtime/hle/hle.h"
++#include "runtime/hle/kernel32_state.h"
++#include "runtime/hle/ucrt.h"
++#include "runtime/log.h"
++#include "runtime/runtime.h"
++
++namespace recomp::hle {
++namespace {
++
++// Sets the guest's errno from a host errno: only the values the CRT
++// reports for file calls (ENOENT, EACCES, ERANGE) are kept, others become
++// EINVAL.
++void Fail(int host_errno) {
++  uint32_t e = host_errno == ENOENT ? 2 : host_errno == EACCES ? 13
++             : host_errno == ERANGE ? 34 : 22;
++  Wr32(GuestErrno(), e);
++}
++
++// True if the guest path ends in an executable extension (.exe .com .bat
++// .cmd), which gets the execute bits in st_mode.
++bool Executable(const std::string& path) {
++  const size_t dot = path.rfind('.');
++  if (dot == std::string::npos) return false;
++  std::string ext;
++  for (size_t i = dot; i < path.size(); i++) ext += char(std::tolower(uint8_t(path[i])));
++  return ext == ".exe" || ext == ".com" || ext == ".bat" || ext == ".cmd";
++}
++
++}  // namespace
++
++// _unlink(path): 0, or -1 with errno ENOENT / EACCES.
++HLE("msvcrt.dll", _unlink, kCdecl) {
++  if (::unlink(HostPath(GStr(Arg(c, 0)), PathAccess::kWrite).c_str()) == 0) return 0;
++  Fail(errno);
++  return uint32_t(-1);
++}
++
++// _stat(path, struct _stat*): the 36-byte VC6 struct (32-bit times): dev,
++// ino (2), mode (2), nlink (2), uid (2), gid (2), rdev, size, atime, mtime,
++// ctime. Directories are S_IFDIR with rwx, files S_IFREG with read (and
++// write unless read-only), the permissions copied to group and other.
++HLE("msvcrt.dll", _stat, kCdecl) {
++  const std::string guest = GStr(Arg(c, 0));
++  struct stat st;
++  if (::stat(HostPath(guest).c_str(), &st) != 0) {
++    Fail(errno);
++    return uint32_t(-1);
++  }
++  uint16_t mode;
++  if (S_ISDIR(st.st_mode)) {
++    mode = 0x4000 | 0x1FF;
++  } else {
++    mode = 0x8000 | 0x124;  // read
++    if (st.st_mode & S_IWUSR) mode |= 0x92;
++    if (Executable(guest)) mode |= 0x49;
++  }
++  const gaddr out = Arg(c, 1);
++  std::memset(GPtr(out), 0, 36);
++  const uint32_t drive = guest.size() > 1 && guest[1] == ':'
++                             ? uint32_t(std::toupper(uint8_t(guest[0])) - 'A') : 2;
++  Wr32(out + 0, drive);
++  Wr16(out + 6, mode);
++  Wr16(out + 8, 1);  // nlink
++  Wr32(out + 16, drive);
++  Wr32(out + 20, S_ISDIR(st.st_mode) ? 0 : uint32_t(st.st_size));
++  Wr32(out + 24, uint32_t(st.st_atime));
++  Wr32(out + 28, uint32_t(st.st_mtime));
++  Wr32(out + 32, uint32_t(st.st_ctime));
++  return 0;
++}
++
++// _getcwd(buf, size): the guest's current directory in buf, or null with
++// errno ERANGE if it does not fit. A null buf allocates one (size 0: just
++// big enough).
++HLE("msvcrt.dll", _getcwd, kCdecl) {
++  const std::string dir = GuestCurrentDir();
++  gaddr buf = Arg(c, 0);
++  const uint32_t size = uint32_t(Arg(c, 1));
++  if (!buf) {
++    buf = HeapAllocProcess(std::max<size_t>(size, dir.size() + 1), false);
++  } else if (size < dir.size() + 1) {
++    Fail(ERANGE);
++    return 0;
++  }
++  PutStr(buf, dir);
++  return buf;
++}
++
++}  // namespace recomp::hle
+diff --git a/src/runtime/hle/msvcrt_misc.cpp b/src/runtime/hle/msvcrt_misc.cpp
+new file mode 100644
+index 0000000..9c3c44c
+--- /dev/null
++++ b/src/runtime/hle/msvcrt_misc.cpp
+@@ -0,0 +1,173 @@
++// msvcrt: strings, ctype, time, environment and path helpers that need
++// nothing from the UCRT. Each function has records in
++// experiments/recomp_fixtures/grp_crt_misc.c, compared with Wine's msvcrt.
++// Deferred (a call is fatal and named): _chdir, _tempnam, raise,
++// _beginthread, _purecall, ?terminate@@YAXXZ, ??1type_info@@UAE@XZ,
++// _except_handler3, _setjmp3.
++
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <ctime>
++#include <mutex>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "runtime/hle/hle.h"
++#include "runtime/hle/kernel32_state.h"
++#include "runtime/log.h"
++#include "runtime/runtime.h"
++
++namespace recomp::hle {
++namespace {
++
++// ASCII letter / digit in the C locale (bytes above 0x7F are neither).
++bool Alpha(uint32_t ch) { return (ch | 0x20) - 'a' < 26u && ch < 0x80; }
++bool Digit(uint32_t ch) { return ch - '0' < 10u; }
++
++uint16_t Fold(uint16_t ch) { return ch >= 'A' && ch <= 'Z' ? ch + 32 : ch; }
++
++// Copies s (and its NUL) into a new block of the process heap.
++gaddr Dup(const std::string& s) {
++  gaddr p = HeapAllocProcess(s.size() + 1, false);
++  if (p) PutStr(p, s);
++  return p;
++}
++
++}  // namespace
++
++// ---- strings and ctype ------------------------------------------------------
++
++// _strdup(s): a copy in a block that free releases; null if out of memory.
++HLE("msvcrt.dll", _strdup, kCdecl) { return Dup(GStr(Arg(c, 0))); }
++
++// strncat(dst, src, n): appends at most n characters, then a NUL.
++HLE("msvcrt.dll", strncat, kCdecl) {
++  const gaddr dst = Arg(c, 0);
++  const std::string s = GStr(Arg(c, 1));
++  const std::string d = GStr(dst);
++  const size_t n = std::min<size_t>(s.size(), Arg(c, 2));
++  std::memcpy(GPtr(dst + d.size()), s.data(), n);
++  Wr8(dst + d.size() + n, 0);
++  return dst;
++}
++
++// wcslen(s): characters before the first 16-bit NUL.
++HLE("msvcrt.dll", wcslen, kCdecl) {
++  gaddr p = Arg(c, 0);
++  uint32_t n = 0;
++  while (Rd16(p + 2 * n)) n++;
++  return n;
++}
++
++// _wcsicmp(a, b): the difference of the first characters that differ
++// (negative, 0 or positive); only A-Z fold (the C locale) [P].
++HLE("msvcrt.dll", _wcsicmp, kCdecl) {
++  for (gaddr a = Arg(c, 0), b = Arg(c, 1);; a += 2, b += 2) {
++    const uint16_t x = Fold(Rd16(a)), y = Fold(Rd16(b));
++    if (x != y) return uint32_t(int32_t(x) - int32_t(y));
++    if (!x) return 0;
++  }
++}
++
++HLE("msvcrt.dll", isalpha, kCdecl) { return Alpha(uint32_t(Arg(c, 0))) ? 1 : 0; }
++HLE("msvcrt.dll", isalnum, kCdecl) {
++  const uint32_t ch = uint32_t(Arg(c, 0));
++  return Alpha(ch) || Digit(ch) ? 1 : 0;
++}
++
++// ---- time -----------------------------------------------------------------------
++
++// time(&t): seconds since 1970 as a 32-bit value (also stored through t).
++HLE("msvcrt.dll", time, kCdecl) {
++  const uint32_t t = uint32_t(std::time(nullptr));
++  if (Arg(c, 0)) Wr32(Arg(c, 0), t);
++  return t;
++}
++
++// clock(): milliseconds since the process started (CLOCKS_PER_SEC is 1000).
++HLE("msvcrt.dll", clock, kCdecl) { return TickCount(); }
++
++// _tzset(): sets _timezone, _daylight and _tzname; none of them is exported
++// here and no image imports them (census), so there is nothing to set.
++HLE("msvcrt.dll", _tzset, kCdecl) { return 0; }
++
++// ---- environment and diagnostics ---------------------------------------------
++
++// getenv(name): a pointer to the value in a block that lives as long as
++// the process (names match without regard to case, as on Windows), or null.
++HLE("msvcrt.dll", getenv, kCdecl) {
++  static std::vector<std::pair<std::string, gaddr>> env;
++  static std::mutex mu;
++  std::lock_guard<std::mutex> l(mu);
++  if (env.empty()) {
++    for (const std::string& e : EnvironmentVars()) {
++      const size_t eq = e.find('=', 1);
++      if (eq != std::string::npos)
++        env.emplace_back(e.substr(0, eq), Dup(e.substr(eq + 1)));
++    }
++  }
++  const std::string name = GStr(Arg(c, 0));
++  for (const auto& [k, v] : env) {
++    if (k.size() != name.size()) continue;
++    bool same = true;
++    for (size_t i = 0; i < k.size() && same; i++)
++      same = Fold(uint8_t(k[i])) == Fold(uint8_t(name[i]));
++    if (same) return v;
++  }
++  return 0;
++}
++
++// _assert(expression, file, line): the guest's assertion failed; fatal and
++// named rather than a message box and abort.
++HLE("msvcrt.dll", _assert, kCdecl) {
++  FatalF("guest assertion failed: %s, file %s, line %u", GStr(Arg(c, 0)).c_str(),
++         GStr(Arg(c, 1)).c_str(), uint32_t(Arg(c, 2)));
++}
++
++// ---- paths -----------------------------------------------------------------------
++
++// _splitpath(path, drive, dir, fname, ext): the pieces of a path; a null
++// output is skipped, the others get the pieces' text (no size checks, as in
++// the CRT).
++HLE("msvcrt.dll", _splitpath, kCdecl) {
++  std::string path = GStr(Arg(c, 0));
++  std::string drive, dir, fname, ext;
++  size_t i = 0;
++  if (path.size() >= 2 && path[1] == ':') drive = path.substr(0, 2), i = 2;
++  const size_t slash = path.find_last_of("/\\");
++  const size_t name_at = slash == std::string::npos || slash < i ? i : slash + 1;
++  dir = path.substr(i, name_at - i);
++  const std::string file = path.substr(name_at);
++  const size_t dot = file.rfind('.');
++  fname = file.substr(0, dot);
++  if (dot != std::string::npos) ext = file.substr(dot);
++  const std::string* parts[4] = {&drive, &dir, &fname, &ext};
++  for (int k = 0; k < 4; k++)
++    if (Arg(c, 1 + k)) PutStr(Arg(c, 1 + k), *parts[k]);
++  return 0;
++}
++
++// _makepath(path, drive, dir, fname, ext): joins the pieces: the drive
++// gets a ':', the directory a '\' unless it ends in a slash, the extension
++// a '.'. Null pieces are empty.
++HLE("msvcrt.dll", _makepath, kCdecl) {
++  auto piece = [&](int i) { return Arg(c, i) ? GStr(Arg(c, i)) : std::string(); };
++  std::string drive = piece(1), dir = piece(2), fname = piece(3), ext = piece(4);
++  std::string out;
++  if (!drive.empty()) out = drive.substr(0, 1) + ":";
++  if (!dir.empty()) {
++    out += dir;
++    if (dir.back() != '/' && dir.back() != '\\') out += '\\';
++  }
++  out += fname;
++  if (!ext.empty()) {
++    if (ext[0] != '.') out += '.';
++    out += ext;
++  }
++  PutStr(Arg(c, 0), out);
++  return 0;
++}
++
++}  // namespace recomp::hle

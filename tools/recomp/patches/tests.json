@@ -162,6 +162,66 @@
       "suite": "native",
       "kernels": "smoke",
       "min": 16
+    },
+    {
+      "match": "critical-sections-carry",
+      "suite": "interop",
+      "kernels": "sync_cs_.*",
+      "min": 4
+    },
+    {
+      "match": "HLE_ALIAS",
+      "suite": "regfix",
+      "kernels": "crt_(malloc|calloc|realloc|free|rand|srand|qsort|toupper|isspace|isdigit|strtok|errno|fopen|fclose|fread|fwrite|fseek|ftell|fputs|text)_?.*",
+      "min": 25
+    },
+    {
+      "match": "UCRT-backed",
+      "suite": "regfix",
+      "kernels": "crt_(malloc|calloc|realloc|free|rand|srand|qsort|toupper|isspace|isdigit|strtok|errno|fopen|fclose|fread|fwrite|fseek|ftell|fputs|text)_?.*",
+      "min": 25
+    },
+    {
+      "match": "start-up-exit-tables",
+      "suite": "regfix",
+      "kernels": "crt_(getmainargs|acmdln|adjust|dllonexit|new|delete|beginthreadex).*",
+      "min": 20
+    },
+    {
+      "match": "start-up-exit-tables",
+      "suite": "failcases",
+      "kernels": "crt_exit",
+      "min": 1
+    },
+    {
+      "match": "math-on-the-32-bit",
+      "suite": "regfix",
+      "kernels": "(sin|cos|tan|asin|acos|atan|exp|log|log10|sqrt|fabs|floor|ceil|atan2|pow|fmod|_hypot)_[a-j]|crt_(atof|ci|frexp|ftol|isnan|ldexp).*",
+      "min": 190
+    },
+    {
+      "match": "printf-and-scanf",
+      "suite": "regfix",
+      "kernels": "crt_(sprintf|vsprintf|sscanf|fprintf|fscanf|getc|ungetc|iob|printf).*",
+      "min": 100
+    },
+    {
+      "match": "strings-ctype-time",
+      "suite": "regfix",
+      "kernels": "crt_(strdup|strncat|wcslen|wcsicmp|isalpha|isalnum|time|clock|tzset|getenv|splitpath|makepath|stat|unlink|getcwd).*",
+      "min": 50
+    },
+    {
+      "match": "strings-ctype-time",
+      "suite": "failcases",
+      "kernels": "fail_assert",
+      "min": 1
+    },
+    {
+      "match": "IsBadStringPtr",
+      "suite": "regfix",
+      "kernels": "(isbadstr|csex|crt_iob_func)_.*",
+      "min": 12
     }
   ]
 }

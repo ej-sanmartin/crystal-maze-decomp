@@ -1,0 +1,66 @@
+From 24838751dd610e1316491368b558b4f8be59a7bd Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Sun, 20 Dec 2026 03:33:11 -0500
+Subject: [PATCH 34/34] HLE: kernel32 CriticalSectionEx and IsBadStringPtr,
+ msvcrt __iob_func (msvcp60 prerequisites)
+
+Three small handlers the lifted Wine msvcp60.dll needs in its DllMain
+and string code. InitializeCriticalSectionEx ignores the flags.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ src/runtime/hle/kernel32.cpp     | 18 ++++++++++++++++++
+ src/runtime/hle/msvcrt_stdio.cpp |  4 ++++
+ 2 files changed, 22 insertions(+)
+
+diff --git a/src/runtime/hle/kernel32.cpp b/src/runtime/hle/kernel32.cpp
+index 53afadf..5a2919f 100644
+--- a/src/runtime/hle/kernel32.cpp
++++ b/src/runtime/hle/kernel32.cpp
+@@ -740,6 +740,17 @@ HLE("kernel32.dll", IsBadReadPtr, 2) {
+ HLE("kernel32.dll", IsBadWritePtr, 2) {
+   return Readable(Arg(c, 0), Arg(c, 1)) ? 0 : 1;
+ }
++// IsBadStringPtr: the string up to its NUL or `max` units (1 or 2 bytes
++// each) must be readable; 0 if it is, else 1.
++uint32_t BadString(uint32_t p, uint32_t max, uint32_t unit) {
++  for (uint32_t i = 0; i < max; i++) {
++    if (!Readable(p + i * unit, unit)) return 1;
++    if (unit == 1 ? Rd8(p + i) == 0 : Rd16(p + 2 * i) == 0) return 0;
++  }
++  return 0;
++}
++HLE("kernel32.dll", IsBadStringPtrA, 2) { return BadString(Arg(c, 0), Arg(c, 1), 1); }
++HLE("kernel32.dll", IsBadStringPtrW, 2) { return BadString(Arg(c, 0), Arg(c, 1), 2); }
+ HLE("kernel32.dll", IsBadCodePtr, 1) {
+   return ImageAt(Arg(c, 0)) ? 0 : 1;
+ }
+@@ -954,6 +965,13 @@ HLE64("kernel32.dll", InitializeCriticalSectionAndSpinCount, 2) {
+   return 1;
+ }
+ 
++// InitializeCriticalSectionEx(cs, spin, flags): the flags (no debug info,
++// no spinning) are ignored; a DebugInfo block is always allocated.
++HLE64("kernel32.dll", InitializeCriticalSectionEx, 3) {
++  InitCs(Arg(c, 0), uint32_t(Arg(c, 1)));
++  return 1;
++}
++
+ HLE64("kernel32.dll", DeleteCriticalSection, 1) {
+   FreeCsDebug(Arg(c, 0));
+   std::lock_guard<std::mutex> l(g_cs_mu);
+diff --git a/src/runtime/hle/msvcrt_stdio.cpp b/src/runtime/hle/msvcrt_stdio.cpp
+index 091abb4..3a92756 100644
+--- a/src/runtime/hle/msvcrt_stdio.cpp
++++ b/src/runtime/hle/msvcrt_stdio.cpp
+@@ -68,6 +68,10 @@ struct StreamSource : ScanSource {
+ 
+ }  // namespace
+ 
++// __iob_func(): the address of _iob (newer CRTs export a function, not the
++// array).
++HLE("msvcrt.dll", __iob_func, kCdecl) { return g_iob; }
++
+ // sprintf(buffer, format, ...)
+ HLE("msvcrt.dll", sprintf, kCdecl) {
+   return PutBuffer(Arg(c, 0), Fmt(Arg(c, 1), VaArgs(c, 2)));

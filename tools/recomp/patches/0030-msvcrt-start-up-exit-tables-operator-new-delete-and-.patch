@@ -1,0 +1,227 @@
+From 21abb74346b2f40282e5ca5621169043cb2a5645 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Sun, 20 Dec 2026 03:02:57 -0500
+Subject: [PATCH 30/34] msvcrt: start-up, exit tables, operator new/delete and
+ data exports
+
+__getmainargs, _acmdln, _adjust_fdiv, _onexit, __dllonexit, exit, _exit,
+??2/??3, __setusermatherr (warns that _matherr is never called),
+_XcptFilter, _beginthreadex. ExitGuestProcess shared with ExitProcess.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ CMakeLists.txt                   |   1 +
+ src/runtime/hle/kernel32.cpp     |  17 ++--
+ src/runtime/hle/kernel32_state.h |   3 +
+ src/runtime/hle/msvcrt_init.cpp  | 141 +++++++++++++++++++++++++++++++
+ 4 files changed, 154 insertions(+), 8 deletions(-)
+ create mode 100644 src/runtime/hle/msvcrt_init.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 05f48ff..f000b4e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -103,6 +103,7 @@ add_library(recomp_runtime SHARED
+   src/runtime/hle/seh64.cpp
+   src/runtime/hle/msvcrt_eh.cpp
+   src/runtime/hle/msvcrt.cpp
++  src/runtime/hle/msvcrt_init.cpp
+   src/runtime/hle/kernel32_misc.cpp
+   src/runtime/hle/advapi32.cpp
+   src/runtime/hle/registry.cpp
+diff --git a/src/runtime/hle/kernel32.cpp b/src/runtime/hle/kernel32.cpp
+index 55e18a8..53afadf 100644
+--- a/src/runtime/hle/kernel32.cpp
++++ b/src/runtime/hle/kernel32.cpp
+@@ -47,6 +47,14 @@ uint64_t PerfCounter() {
+   return uint64_t(duration_cast<nanoseconds>(steady_clock::now() - g_start).count() / 100);
+ }
+ 
++void ExitGuestProcess(uint32_t code) {
++  std::fflush(stdout);
++  std::fprintf(stderr, "ExitProcess(%u)\n", code);
++  std::fflush(stderr);
++  diag::Stage("guest.exit", std::to_string(code).c_str());
++  std::_Exit(int(code));
++}
++
+ gaddr HeapAllocProcess(uint64_t size, bool zero) {
+   return g_process_heap->Alloc(size, zero);
+ }
+@@ -363,14 +371,7 @@ HLE64("kernel32.dll", GetCurrentProcessId, 0) { return kGuestPid; }
+ HLE64("kernel32.dll", GetCurrentThread, 0) { return HandleRet(0xFFFFFFFE); }
+ HLE64("kernel32.dll", GetCurrentThreadId, 0) { return CurrentThread()->tid; }
+ 
+-HLE64("kernel32.dll", ExitProcess, 1) {
+-  uint32_t code = uint32_t(Arg(c, 0));
+-  std::fflush(stdout);
+-  std::fprintf(stderr, "ExitProcess(%u)\n", code);
+-  std::fflush(stderr);
+-  diag::Stage("guest.exit", std::to_string(code).c_str());
+-  std::_Exit(int(code));
+-}
++HLE64("kernel32.dll", ExitProcess, 1) { ExitGuestProcess(uint32_t(Arg(c, 0))); }
+ 
+ HLE64("kernel32.dll", TerminateProcess, 2) {
+   if (uint32_t(Arg(c, 0)) == 0xFFFFFFFF) {
+diff --git a/src/runtime/hle/kernel32_state.h b/src/runtime/hle/kernel32_state.h
+index 6067597..5dfdfd1 100644
+--- a/src/runtime/hle/kernel32_state.h
++++ b/src/runtime/hle/kernel32_state.h
+@@ -53,6 +53,9 @@ std::vector<std::string> EnvironmentVars();
+ // SYSTEMTIME at guest address st from a broken-down time and milliseconds.
+ void WriteSystemTime(uint32_t st, const std::tm& t, int ms);
+ 
++// Ends the process with an exit code (ExitProcess, and the CRT's exit).
++[[noreturn]] void ExitGuestProcess(uint32_t code);
++
+ gaddr HeapAllocProcess(uint64_t size, bool zero);
+ void HeapFreeProcess(gaddr p);
+ // HeapReAlloc on the process heap (0 if p is not a live block or the
+diff --git a/src/runtime/hle/msvcrt_init.cpp b/src/runtime/hle/msvcrt_init.cpp
+new file mode 100644
+index 0000000..0e2b9a7
+--- /dev/null
++++ b/src/runtime/hle/msvcrt_init.cpp
+@@ -0,0 +1,141 @@
++// msvcrt: start-up and termination (the part the statically linked CRT
++// start-up code of a VC6-era EXE calls), the process-wide exit tables,
++// operator new/delete and the data exports it reads. Each function has
++// records in the fixtures (experiments/recomp_fixtures/grp_crt_init.c,
++// compared with Wine's msvcrt).
++
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <vector>
++
++#include "runtime/hle/hle.h"
++#include "runtime/hle/kernel32_state.h"
++#include "runtime/hle/win32.h"
++#include "runtime/log.h"
++#include "runtime/runtime.h"
++
++namespace recomp::hle {
++namespace {
++
++// ---- data exports -------------------------------------------------------------
++
++// _acmdln: a char* to the process's ANSI command line.
++DataExport g_acmdln("msvcrt.dll", "_acmdln", 4,
++                    [](gaddr a) { Wr32(a, uint32_t(g_proc->cmdline_a)); });
++
++// _adjust_fdiv: 0 unless the CPU has the Pentium FDIV bug.
++DataExport g_adjust_fdiv("msvcrt.dll", "_adjust_fdiv", 4, nullptr);
++
++// ---- argv and the environment ---------------------------------------------------
++
++// A null-terminated array of guest char* copies of v.
++gaddr GuestStrings(const std::vector<std::string>& v) {
++  gaddr arr = HeapAllocProcess(4 * (v.size() + 1), true);
++  for (size_t i = 0; i < v.size(); i++) {
++    gaddr s = HeapAllocProcess(v[i].size() + 1, false);
++    PutStr(s, v[i]);
++    Wr32(arr + 4 * i, uint32_t(s));
++  }
++  return arr;
++}
++
++// __getmainargs(&argc, &argv, &envp, dowildcard, &startupinfo): argv from
++// the command line (quotes group, backslashes before quotes as in
++// CommandLineToArgv's rules for programs), envp from the environment. No
++// wildcard expansion: dowildcard != 0 is reported and ignored.
++HLE("msvcrt.dll", __getmainargs, kCdecl) {
++  if (Arg(c, 3))
++    WarnF("__getmainargs: wildcard expansion requested, not performed\n");
++  std::vector<std::string> args =
++      win32::SplitCommandLine(GStr(g_proc->cmdline_a));
++  Wr32(Arg(c, 0), uint32_t(args.size()));
++  Wr32(Arg(c, 1), uint32_t(GuestStrings(args)));
++  Wr32(Arg(c, 2), uint32_t(GuestStrings(EnvironmentVars())));
++  return 0;
++}
++
++// ---- exit -----------------------------------------------------------------------
++
++std::mutex g_exit_mu;
++std::vector<gaddr> g_onexit;  // _onexit functions, in registration order
++
++// _onexit(fn): fn runs at exit, last registered first. Returns fn.
++HLE("msvcrt.dll", _onexit, kCdecl) {
++  std::lock_guard<std::mutex> l(g_exit_mu);
++  g_onexit.push_back(Arg(c, 0));
++  return Arg(c, 0);
++}
++
++// __dllonexit(fn, &begin, &end): a DLL's own table, the array [*begin,
++// *end) of function pointers, grown by one entry. NULL (and the table
++// unchanged) if a pointer is null or the array cannot grow.
++HLE("msvcrt.dll", __dllonexit, kCdecl) {
++  gaddr fn = Arg(c, 0), pbegin = Arg(c, 1), pend = Arg(c, 2);
++  if (!pbegin || !pend) return 0;
++  gaddr begin = Rd32(pbegin), end = Rd32(pend);
++  if (!begin || !end) return 0;
++  const uint32_t len = uint32_t((end - begin) / 4) + 1;
++  gaddr grown = HeapReAllocProcess(begin, uint64_t(len) * 4);
++  if (!grown) return 0;
++  Wr32(pbegin, uint32_t(grown));
++  Wr32(pend, uint32_t(grown + 4 * len));
++  Wr32(grown + 4 * (len - 1), uint32_t(fn));
++  return fn;
++}
++
++// exit(code): the _onexit functions, newest first, then the process ends.
++HLE("msvcrt.dll", exit, kCdecl) {
++  for (;;) {
++    gaddr fn;
++    {
++      std::lock_guard<std::mutex> l(g_exit_mu);
++      if (g_onexit.empty()) break;
++      fn = g_onexit.back();
++      g_onexit.pop_back();
++    }
++    CallGuest(c, fn, {});
++  }
++  ExitGuestProcess(uint32_t(Arg(c, 0)));
++}
++
++// _exit(code): the process ends at once.
++HLE("msvcrt.dll", _exit, kCdecl) { ExitGuestProcess(uint32_t(Arg(c, 0))); }
++
++// ---- C++ allocation -------------------------------------------------------------
++
++// operator new(size): a block, never throwing (VC6's operator new returns 0
++// when the heap is exhausted; new(0) gives a distinct block). No new
++// handler is modelled: _set_new_handler is not provided.
++HLE_NAMED("msvcrt.dll", "??2@YAPAXI@Z", operator_new, kCdecl) {
++  return HeapAllocProcess(Arg(c, 0) ? Arg(c, 0) : 1, false);
++}
++
++// operator delete(p): free; null is ignored.
++HLE_NAMED("msvcrt.dll", "??3@YAXPAX@Z", operator_delete, kCdecl) {
++  if (gaddr p = Arg(c, 0)) HeapFreeProcess(p);
++  return 0;
++}
++
++// ---- math error and exception hooks ---------------------------------------------
++
++// __setusermatherr(handler): remembered by nothing. Domain and range errors
++// of the math functions do not call _matherr here, so a registered handler
++// would never run; that is reported once.
++HLE("msvcrt.dll", __setusermatherr, kCdecl) {
++  if (Arg(c, 0))
++    WarnF("__setusermatherr: _matherr handler registered, but the math "
++          "functions do not call it\n");
++  return 0;
++}
++
++// _XcptFilter(code, EXCEPTION_POINTERS*): the CRT start-up code's filter.
++// With no signal() handlers (signal is not provided) every exception is
++// EXCEPTION_CONTINUE_SEARCH.
++HLE("msvcrt.dll", _XcptFilter, kCdecl) { return 0; }
++
++}  // namespace
++
++HLE_ALIAS("msvcrt.dll", _beginthreadex, "ucrtbase.dll")
++
++}  // namespace recomp::hle

@@ -28,6 +28,7 @@ CASES = {
     "fail_unimpl": ("dispatch.unimplemented_import", "GetSystemPowerStatus"),
     "fail_dll": ("dispatch.unmodelled_dll", "comctl32.dll!InitCommonControls"),
     "fail_data": ("data.import_access", "ntdll.dll!NlsMbCodePageTag"),
+    "fail_assert": ("guest assertion failed", "x > 0, file file.c, line 12"),
 }
 
 
@@ -52,6 +53,20 @@ HANGS = {
     "fail_hang_init": ("start-up has not left its stage",
                        ["last stage: module.init guest idep_a.dll"]),
 }
+
+
+def run_exit():
+  """msvcrt exit(5): _onexit functions newest first, no code after it, and
+  the process exit code is 5. Returns (ok, summary)."""
+  app = rc.load_registry()["interop"]
+  env = dict(os.environ, INTEROP_BACKGROUND="1")
+  r = subprocess.run([os.path.join(rc.HOST_BUILD, "interop"), app["exe"],
+                      os.path.dirname(app["exe"]), "crt_exit"], env=env,
+                     capture_output=True, text=True, timeout=120)
+  names = [l.split()[0] for l in r.stdout.splitlines() if l.startswith("crt_")]
+  want = ["crt_exit_before", "crt_exit_c", "crt_exit_b", "crt_exit_a"]
+  return names == want and r.returncode == 5, (
+      f"exit {r.returncode}, records {names}")
 
 
 def run_hang(token, marker, texts):
@@ -87,6 +102,10 @@ def main():
     print(f"{'PASS' if ok else 'FAIL'} hangcase {token}: {line}")
     bad += not ok
     results[token] = ok
+  ok, line = run_exit()
+  print(f"{'PASS' if ok else 'FAIL'} exitcase crt_exit: {line}")
+  bad += not ok
+  results["crt_exit"] = ok
   for token, (klass, text) in CASES.items():
     ok, line = run_case(token, klass, text)
     print(f"{'PASS' if ok else 'FAIL'} failcase {token}: {line}")
