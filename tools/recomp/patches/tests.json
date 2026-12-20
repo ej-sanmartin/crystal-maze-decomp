@@ -96,6 +96,12 @@
       "suite": "synth",
       "kernels": "(ddc|dds)_.*",
       "min": 40
+    },
+    {
+      "match": "split-the-registry-store",
+      "suite": "regfix",
+      "kernels": "reg_.*",
+      "min": 20
     }
   ]
 }

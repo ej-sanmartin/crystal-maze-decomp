@@ -1,0 +1,579 @@
+From 45096bf436edb57b9e1fdef3c75bfa606623d2a5 Mon Sep 17 00:00:00 2001
+From: cmr-research <noreply@example.invalid>
+Date: Sun, 20 Dec 2026 01:21:07 -0500
+Subject: [PATCH 17/17] advapi32: split the registry store out of the API
+ handlers
+
+registry.{h,cpp} own the tree, persistence, seeding and path helpers;
+advapi32.cpp keeps the Reg* handlers. Host code (class and type library
+lookups) can read the store through registry.h. No behaviour change.
+---
+ CMakeLists.txt               |   1 +
+ src/runtime/hle/advapi32.cpp | 196 +++++++----------------------------
+ src/runtime/hle/registry.cpp | 173 +++++++++++++++++++++++++++++++
+ src/runtime/hle/registry.h   |  62 +++++++++++
+ 4 files changed, 273 insertions(+), 159 deletions(-)
+ create mode 100644 src/runtime/hle/registry.cpp
+ create mode 100644 src/runtime/hle/registry.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 78e303a..90b59bf 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -104,6 +104,7 @@ add_library(recomp_runtime SHARED
+   src/runtime/hle/msvcrt.cpp
+   src/runtime/hle/kernel32_misc.cpp
+   src/runtime/hle/advapi32.cpp
++  src/runtime/hle/registry.cpp
+   src/runtime/hle/ole32.cpp
+   src/runtime/hle/generic_api.cpp
+   src/runtime/hle/user32_input.cpp
+diff --git a/src/runtime/hle/advapi32.cpp b/src/runtime/hle/advapi32.cpp
+index d20281e..78e0813 100644
+--- a/src/runtime/hle/advapi32.cpp
++++ b/src/runtime/hle/advapi32.cpp
+@@ -1,23 +1,14 @@
+-// advapi32: the registry and the user name.
+-//
+-// The registry is an in-memory tree persisted to
+-// $XDG_DATA_HOME/<id>/registry.txt. It is seeded with what the retail
+-// installer would have written (GameConfig::registry). Key and value names
+-// are kept lower case, and enumeration is in name order (Windows lists
+-// values in creation order and keeps the case).
++// advapi32: the registry API and the user name. The store (tree,
++// persistence, seeding) is registry.cpp.
+ 
+-#include <cstdlib>
+ #include <cstring>
+-#include <fstream>
+-#include <map>
+ #include <mutex>
+-#include <random>
+-#include <sstream>
+ #include <vector>
+ 
+ #include "runtime/hle/com.h"
+ #include "runtime/hle/hle.h"
+ #include "runtime/hle/kernel32_state.h"
++#include "runtime/hle/registry.h"
+ #include "runtime/hle/win32.h"
+ #include "runtime/log.h"
+ 
+@@ -26,149 +17,48 @@ namespace {
+ 
+ using namespace win32;
+ 
+-constexpr uint32_t kHkeyClassesRoot = 0x80000000, kHkeyCurrentUser = 0x80000001,
+-                   kHkeyLocalMachine = 0x80000002, kHkeyUsers = 0x80000003;
+-constexpr uint32_t kRegSz = 1;
+ constexpr uint32_t kErrorNoMoreItems = 259;
+ 
+-struct RegValue {
+-  uint32_t type;
+-  std::vector<uint8_t> data;
+-};
+-
+-std::mutex g_reg_mu;
+-// Full key path (lower case, e.g. "hklm\software\...") -> values (lower
+-// case name -> value). Key existence = presence in the map.
+-std::map<std::string, std::map<std::string, RegValue>> g_reg;
+-std::map<uint32_t, std::string> g_open;  // HKEY -> key path
+-uint32_t g_next_hkey = 0x1000;
+-bool g_reg_loaded = false;
+-
+-std::string RegFile() { return DataDir() + "/registry.txt"; }
+-
+-RegValue Str(const std::string& s) {
+-  RegValue v{kRegSz, {}};
+-  v.data.assign(s.begin(), s.end());
+-  v.data.push_back(0);
+-  return v;
+-}
+-
+-void Seed() {
+-  for (const auto& r : Game().registry) {
+-    std::string k = Lower(r.key);
+-    // Parent keys below the root exist too.
+-    for (size_t i = k.find('\\', k.find('\\') + 1); i != std::string::npos;
+-         i = k.find('\\', i + 1))
+-      g_reg[k.substr(0, i)];
+-    g_reg[k][Lower(r.name)] = Str(r.value);
+-  }
+-}
+-
+-void Save() {
+-  MakeDirs(DataDir());
+-  std::ofstream f(RegFile());
+-  for (const auto& [key, vals] : g_reg) {
+-    f << "[" << key << "]\n";
+-    for (const auto& [name, v] : vals) {
+-      f << name << "\t" << v.type << "\t";
+-      for (uint8_t b : v.data) {
+-        char buf[3];
+-        std::snprintf(buf, sizeof buf, "%02x", b);
+-        f << buf;
+-      }
+-      f << "\n";
+-    }
+-  }
+-}
+-
+-void LoadOnce() {
+-  if (g_reg_loaded) return;
+-  g_reg_loaded = true;
+-  std::ifstream f(RegFile());
+-  if (!f) {
+-    Seed();
+-    return;
+-  }
+-  std::string line, key;
+-  while (std::getline(f, line)) {
+-    if (line.empty()) continue;
+-    if (line[0] == '[') {
+-      key = line.substr(1, line.size() - 2);
+-      g_reg[key];
+-      continue;
+-    }
+-    std::istringstream in(line);
+-    std::string name, type, hex;
+-    std::getline(in, name, '\t');
+-    std::getline(in, type, '\t');
+-    std::getline(in, hex);
+-    RegValue v{uint32_t(std::stoul(type)), {}};
+-    for (size_t i = 0; i + 1 < hex.size(); i += 2)
+-      v.data.push_back(uint8_t(std::stoul(hex.substr(i, 2), nullptr, 16)));
+-    g_reg[key][name] = v;
+-  }
+-}
+-
+-std::string RootName(uint32_t h) {
+-  switch (h) {
+-    case kHkeyClassesRoot: return "hkcr";
+-    case kHkeyCurrentUser: return "hkcu";
+-    case kHkeyLocalMachine: return "hklm";
+-    case kHkeyUsers: return "hku";
+-    default: {
+-      auto it = g_open.find(h);
+-      return it == g_open.end() ? std::string() : it->second;
+-    }
+-  }
+-}
+-
+-std::string Join(const std::string& base, const std::string& sub) {
+-  std::string s = Lower(sub);
+-  while (!s.empty() && s.back() == '\\') s.pop_back();
+-  while (!s.empty() && s.front() == '\\') s.erase(0, 1);
+-  return s.empty() ? base : base + "\\" + s;
+-}
++namespace reg = registry;
++using reg::RootName;
++using reg::Join;
+ 
+ HLE("advapi32.dll", RegOpenKeyExA, 5) {
+-  std::lock_guard<std::mutex> l(g_reg_mu);
+-  LoadOnce();
++  std::lock_guard<std::mutex> l(reg::Mutex());
++  auto& g_reg = reg::Keys();
+   std::string base = RootName(Arg(c, 0));
+   if (base.empty()) return kErrorInvalidHandle;
+   std::string path = Join(base, GStr(Arg(c, 1)));
+   if (!g_reg.count(path)) return kErrorFileNotFound;
+-  uint32_t h = g_next_hkey += 4;
+-  g_open[h] = path;
++  uint32_t h = reg::NewHandle(path);
+   Wr32(Arg(c, 4), h);
+   return kErrorSuccess;
+ }
+ 
+ HLE("advapi32.dll", RegCreateKeyExA, 9) {
+-  std::lock_guard<std::mutex> l(g_reg_mu);
+-  LoadOnce();
++  std::lock_guard<std::mutex> l(reg::Mutex());
++  auto& g_reg = reg::Keys();
+   std::string base = RootName(Arg(c, 0));
+   if (base.empty()) return kErrorInvalidHandle;
+   std::string path = Join(base, GStr(Arg(c, 1)));
+   bool existed = g_reg.count(path);
+-  // Create the key and all its parents.
+-  for (size_t i = 0; i <= path.size(); i++)
+-    if (i == path.size() || path[i] == '\\') g_reg[path.substr(0, i)];
+-  uint32_t h = g_next_hkey += 4;
+-  g_open[h] = path;
++  reg::CreatePath(path);
++  uint32_t h = reg::NewHandle(path);
+   Wr32(Arg(c, 7), h);
+   if (Arg(c, 8)) Wr32(Arg(c, 8), existed ? 2 : 1);  // REG_OPENED / CREATED
+-  if (!existed) Save();
++  if (!existed) reg::Save();
+   return kErrorSuccess;
+ }
+ 
+ HLE("advapi32.dll", RegCloseKey, 1) {
+-  std::lock_guard<std::mutex> l(g_reg_mu);
+-  g_open.erase(Arg(c, 0));
++  std::lock_guard<std::mutex> l(reg::Mutex());
++  reg::CloseHandle(Arg(c, 0));
+   return kErrorSuccess;
+ }
+ 
+ HLE("advapi32.dll", RegQueryValueExA, 6) {
+-  std::lock_guard<std::mutex> l(g_reg_mu);
+-  LoadOnce();
++  std::lock_guard<std::mutex> l(reg::Mutex());
++  auto& g_reg = reg::Keys();
+   std::string key = RootName(Arg(c, 0));
+   uint32_t type_out = Arg(c, 3), data = Arg(c, 4), size_ptr = Arg(c, 5);
+   auto k = g_reg.find(key);
+@@ -191,65 +81,53 @@ HLE("advapi32.dll", RegQueryValueExA, 6) {
+ }
+ 
+ HLE("advapi32.dll", RegSetValueExA, 6) {
+-  std::lock_guard<std::mutex> l(g_reg_mu);
+-  LoadOnce();
++  std::lock_guard<std::mutex> l(reg::Mutex());
++  auto& g_reg = reg::Keys();
+   std::string key = RootName(Arg(c, 0));
+   if (!g_reg.count(key)) return kErrorInvalidHandle;
+-  RegValue v{uint32_t(Arg(c, 3)), {}};
++  reg::Value v{uint32_t(Arg(c, 3)), {}};
+   uint8_t* p = GPtr(Arg(c, 4));
+   v.data.assign(p, p + Arg(c, 5));
+   g_reg[key][Lower(GStr(Arg(c, 1)))] = v;
+-  Save();
++  reg::Save();
+   return kErrorSuccess;
+ }
+ 
+ // (hkey, subkey, phkResult): the pre-"Ex" open.
+ HLE("advapi32.dll", RegOpenKeyA, 3) {
+-  std::lock_guard<std::mutex> l(g_reg_mu);
+-  LoadOnce();
++  std::lock_guard<std::mutex> l(reg::Mutex());
++  auto& g_reg = reg::Keys();
+   std::string base = RootName(Arg(c, 0));
+   if (base.empty()) return kErrorInvalidHandle;
+   std::string path = Join(base, Arg(c, 1) ? GStr(Arg(c, 1)) : "");
+   if (!g_reg.count(path) && path != base) return kErrorFileNotFound;
+-  uint32_t h = g_next_hkey += 4;
+-  g_open[h] = path;
++  uint32_t h = reg::NewHandle(path);
+   Wr32(Arg(c, 2), h);
+   return kErrorSuccess;
+ }
+ 
+ HLE("advapi32.dll", RegDeleteValueA, 2) {
+-  std::lock_guard<std::mutex> l(g_reg_mu);
+-  LoadOnce();
++  std::lock_guard<std::mutex> l(reg::Mutex());
++  auto& g_reg = reg::Keys();
+   auto k = g_reg.find(RootName(Arg(c, 0)));
+   if (k == g_reg.end()) return kErrorInvalidHandle;
+   if (!k->second.erase(Lower(Arg(c, 1) ? GStr(Arg(c, 1)) : ""))) return kErrorFileNotFound;
+-  Save();
++  reg::Save();
+   return kErrorSuccess;
+ }
+ 
+-// The immediate subkey names of `path`, in name order.
+-std::vector<std::string> SubKeys(const std::string& path) {
+-  std::vector<std::string> names;
+-  std::string prefix = path + "\\";
+-  for (const auto& [k, v] : g_reg)
+-    if (k.compare(0, prefix.size(), prefix) == 0 &&
+-        k.find('\\', prefix.size()) == std::string::npos)
+-      names.push_back(k.substr(prefix.size()));
+-  return names;
+-}
+-
+ // NT semantics: a key with subkeys cannot be deleted (Windows 9x deleted
+ // the whole subtree).
+ HLE("advapi32.dll", RegDeleteKeyA, 2) {
+-  std::lock_guard<std::mutex> l(g_reg_mu);
+-  LoadOnce();
++  std::lock_guard<std::mutex> l(reg::Mutex());
++  auto& g_reg = reg::Keys();
+   std::string base = RootName(Arg(c, 0));
+   if (base.empty()) return kErrorInvalidHandle;
+   std::string path = Join(base, GStr(Arg(c, 1)));
+   if (!g_reg.count(path)) return kErrorFileNotFound;
+-  if (!SubKeys(path).empty()) return kErrorAccessDenied;
++  if (!reg::SubKeys(path).empty()) return kErrorAccessDenied;
+   g_reg.erase(path);
+-  Save();
++  reg::Save();
+   return kErrorSuccess;
+ }
+ 
+@@ -264,11 +142,11 @@ bool PutEnumName(const std::string& name, uint32_t buf, uint32_t size_ptr) {
+ 
+ // (hkey, index, name, pcchName, reserved, class, pcchClass, lastWrite)
+ HLE("advapi32.dll", RegEnumKeyExA, 8) {
+-  std::lock_guard<std::mutex> l(g_reg_mu);
+-  LoadOnce();
++  std::lock_guard<std::mutex> l(reg::Mutex());
++  auto& g_reg = reg::Keys();
+   std::string key = RootName(Arg(c, 0));
+   if (key.empty()) return kErrorInvalidHandle;
+-  std::vector<std::string> names = SubKeys(key);
++  std::vector<std::string> names = reg::SubKeys(key);
+   if (Arg(c, 1) >= names.size()) return kErrorNoMoreItems;
+   if (Arg(c, 6)) Wr32(Arg(c, 6), 0);
+   return PutEnumName(names[Arg(c, 1)], Arg(c, 2), Arg(c, 3)) ? kErrorSuccess
+@@ -277,8 +155,8 @@ HLE("advapi32.dll", RegEnumKeyExA, 8) {
+ 
+ // (hkey, index, name, pcchName, reserved, pType, data, pcbData)
+ HLE("advapi32.dll", RegEnumValueA, 8) {
+-  std::lock_guard<std::mutex> l(g_reg_mu);
+-  LoadOnce();
++  std::lock_guard<std::mutex> l(reg::Mutex());
++  auto& g_reg = reg::Keys();
+   auto k = g_reg.find(RootName(Arg(c, 0)));
+   if (k == g_reg.end()) return kErrorInvalidHandle;
+   if (Arg(c, 1) >= k->second.size()) return kErrorNoMoreItems;
+diff --git a/src/runtime/hle/registry.cpp b/src/runtime/hle/registry.cpp
+new file mode 100644
+index 0000000..a8ba8bd
+--- /dev/null
++++ b/src/runtime/hle/registry.cpp
+@@ -0,0 +1,173 @@
++// The registry store (registry.h): the tree, persistence and path helpers.
++// Windows keeps the case of key and value names and lists values in
++// creation order; this store lower-cases names and sorts by name.
++
++#include "runtime/hle/registry.h"
++
++#include <fstream>
++#include <sstream>
++
++#include "runtime/runtime.h"
++#include "runtime/hle/kernel32_state.h"
++#include "runtime/hle/win32.h"
++
++namespace recomp::registry {
++namespace {
++
++std::mutex g_mu;
++// Full key path (lower case, e.g. "hklm\software\...") -> values (lower
++// case name -> value). Key existence = presence in the map.
++KeyMap g_keys;
++std::map<uint32_t, std::string> g_open;  // HKEY -> key path
++uint32_t g_next_hkey = 0x1000;
++bool g_loaded = false;
++
++std::string RegFile() { return DataDir() + "/registry.txt"; }
++
++void Seed() {
++  for (const auto& r : Game().registry) {
++    std::string k = win32::Lower(r.key);
++    // Parent keys below the root exist too.
++    for (size_t i = k.find('\\', k.find('\\') + 1); i != std::string::npos;
++         i = k.find('\\', i + 1))
++      g_keys[k.substr(0, i)];
++    g_keys[k][win32::Lower(r.name)] = StringValue(r.value);
++  }
++}
++
++void LoadOnce() {
++  if (g_loaded) return;
++  g_loaded = true;
++  std::ifstream f(RegFile());
++  if (!f) {
++    Seed();
++    return;
++  }
++  std::string line, key;
++  while (std::getline(f, line)) {
++    if (line.empty()) continue;
++    if (line[0] == '[') {
++      key = line.substr(1, line.size() - 2);
++      g_keys[key];
++      continue;
++    }
++    std::istringstream in(line);
++    std::string name, type, hex;
++    std::getline(in, name, '\t');
++    std::getline(in, type, '\t');
++    std::getline(in, hex);
++    Value v{uint32_t(std::stoul(type)), {}};
++    for (size_t i = 0; i + 1 < hex.size(); i += 2)
++      v.data.push_back(uint8_t(std::stoul(hex.substr(i, 2), nullptr, 16)));
++    g_keys[key][name] = v;
++  }
++}
++
++}  // namespace
++
++std::mutex& Mutex() { return g_mu; }
++
++KeyMap& Keys() {
++  LoadOnce();
++  return g_keys;
++}
++
++uint32_t NewHandle(const std::string& path) {
++  uint32_t h = g_next_hkey += 4;
++  g_open[h] = path;
++  return h;
++}
++
++void CloseHandle(uint32_t hkey) { g_open.erase(hkey); }
++
++std::string RootName(uint32_t h) {
++  switch (h) {
++    case kHkeyClassesRoot: return "hkcr";
++    case kHkeyCurrentUser: return "hkcu";
++    case kHkeyLocalMachine: return "hklm";
++    case kHkeyUsers: return "hku";
++    default: {
++      auto it = g_open.find(h);
++      return it == g_open.end() ? std::string() : it->second;
++    }
++  }
++}
++
++std::string Join(const std::string& base, const std::string& sub) {
++  std::string s = win32::Lower(sub);
++  while (!s.empty() && s.back() == '\\') s.pop_back();
++  while (!s.empty() && s.front() == '\\') s.erase(0, 1);
++  return s.empty() ? base : base + "\\" + s;
++}
++
++std::vector<std::string> SubKeys(const std::string& path) {
++  std::vector<std::string> names;
++  std::string prefix = path + "\\";
++  for (const auto& [k, v] : Keys())
++    if (k.compare(0, prefix.size(), prefix) == 0 &&
++        k.find('\\', prefix.size()) == std::string::npos)
++      names.push_back(k.substr(prefix.size()));
++  return names;
++}
++
++void CreatePath(const std::string& path) {
++  KeyMap& keys = Keys();
++  for (size_t i = 0; i <= path.size(); i++)
++    if (i == path.size() || path[i] == '\\') keys[path.substr(0, i)];
++}
++
++void Save() {
++  MakeDirs(DataDir());
++  std::ofstream f(RegFile());
++  for (const auto& [key, vals] : g_keys) {
++    f << "[" << key << "]\n";
++    for (const auto& [name, v] : vals) {
++      f << name << "\t" << v.type << "\t";
++      for (uint8_t b : v.data) {
++        char buf[3];
++        std::snprintf(buf, sizeof buf, "%02x", b);
++        f << buf;
++      }
++      f << "\n";
++    }
++  }
++}
++
++Value StringValue(const std::string& s) {
++  Value v{kRegSz, {}};
++  v.data.assign(s.begin(), s.end());
++  v.data.push_back(0);
++  return v;
++}
++
++std::string AsString(const Value& v) {
++  std::string s(v.data.begin(), v.data.end());
++  return s.substr(0, s.find('\0'));
++}
++
++bool ReadString(const std::string& path, const std::string& name,
++                std::string* out) {
++  std::lock_guard<std::mutex> l(g_mu);
++  auto k = Keys().find(win32::Lower(path));
++  if (k == g_keys.end()) return false;
++  auto v = k->second.find(win32::Lower(name));
++  if (v == k->second.end() || v->second.type != kRegSz) return false;
++  *out = AsString(v->second);
++  return true;
++}
++
++void WriteString(const std::string& path, const std::string& name,
++                 const std::string& value) {
++  std::lock_guard<std::mutex> l(g_mu);
++  std::string p = win32::Lower(path);
++  CreatePath(p);
++  g_keys[p][win32::Lower(name)] = StringValue(value);
++  Save();
++}
++
++bool KeyExists(const std::string& path) {
++  std::lock_guard<std::mutex> l(g_mu);
++  return Keys().count(win32::Lower(path)) != 0;
++}
++
++}  // namespace recomp::registry
+diff --git a/src/runtime/hle/registry.h b/src/runtime/hle/registry.h
+new file mode 100644
+index 0000000..b9c9bf5
+--- /dev/null
++++ b/src/runtime/hle/registry.h
+@@ -0,0 +1,62 @@
++#pragma once
++// The registry store behind advapi32 (and host code that needs a class or
++// type library lookup, e.g. ole32): an in-memory tree persisted to
++// $XDG_DATA_HOME/<id>/registry.txt and seeded with GameConfig::registry.
++// Key and value names are kept lower case; enumeration is in name order.
++
++#include <cstdint>
++#include <map>
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace recomp::registry {
++
++inline constexpr uint32_t kRegSz = 1;
++inline constexpr uint32_t kHkeyClassesRoot = 0x80000000,
++                          kHkeyCurrentUser = 0x80000001,
++                          kHkeyLocalMachine = 0x80000002,
++                          kHkeyUsers = 0x80000003;
++
++struct Value {
++  uint32_t type;
++  std::vector<uint8_t> data;
++};
++using Values = std::map<std::string, Value>;
++using KeyMap = std::map<std::string, Values>;
++
++// Every function below except the "locked" helpers takes the store's
++// lock itself; the accessors marked (lock held) are for the advapi32
++// handlers, which keep the lock across a whole API call.
++std::mutex& Mutex();
++
++// (lock held) All keys, full lower-case path ("hklm\software\...") to
++// values; loads the persisted store on first use.
++KeyMap& Keys();
++// (lock held) Opens a key path as a new HKEY.
++uint32_t NewHandle(const std::string& path);
++void CloseHandle(uint32_t hkey);
++// (lock held) The key path of a predefined or opened HKEY; empty if none.
++std::string RootName(uint32_t hkey);
++// (lock held) base + "\" + sub (lower-cased, outer backslashes trimmed).
++std::string Join(const std::string& base, const std::string& sub);
++// (lock held) Immediate subkey names of `path`, in name order.
++std::vector<std::string> SubKeys(const std::string& path);
++// (lock held) Creates `path` and all its parents.
++void CreatePath(const std::string& path);
++// (lock held) Persists the store.
++void Save();
++
++Value StringValue(const std::string& s);
++// REG_SZ bytes (up to the first NUL) as a string.
++std::string AsString(const Value& v);
++
++// Host-side helpers (take the lock). `path` is a full path in any case,
++// e.g. "HKCR\CLSID\{...}\InprocServer32". The default value is name "".
++bool ReadString(const std::string& path, const std::string& name,
++                std::string* out);
++void WriteString(const std::string& path, const std::string& name,
++                 const std::string& value);
++bool KeyExists(const std::string& path);
++
++}  // namespace recomp::registry

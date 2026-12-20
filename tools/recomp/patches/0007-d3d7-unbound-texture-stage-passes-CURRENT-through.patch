@@ -1,7 +1,7 @@
 From df36567937fe0869d78af46d73a8fa73a6bb37d3 Mon Sep 17 00:00:00 2001
 From: cmr-research <noreply@example.invalid>
 Date: Sat, 19 Dec 2026 23:32:32 -0500
-Subject: [PATCH 07/16] d3d7: unbound texture stage passes CURRENT through
+Subject: [PATCH 07/17] d3d7: unbound texture stage passes CURRENT through
 
 An untextured draw with the D3D7 default stage 0 (MODULATE of TEXTURE and
 CURRENT) rendered black, because the fixed-function shader samples an absent

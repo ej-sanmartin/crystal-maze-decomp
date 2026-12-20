@@ -1,7 +1,7 @@
 From 158b511613f1475b2ea8d04d180e5b2a0fd99514 Mon Sep 17 00:00:00 2001
 From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
 Date: Sun, 20 Dec 2026 00:58:00 -0500
-Subject: [PATCH 16/16] ddraw: IDirectDrawClipper and surface Set/GetClipper
+Subject: [PATCH 16/17] ddraw: IDirectDrawClipper and surface Set/GetClipper
 
 CreateClipper, a clipper that holds a window or a clip list (kept as a
 GDI-style banded region), the surface's clipper attachment with reference
