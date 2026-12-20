@@ -122,6 +122,12 @@
       "min": 50
     },
     {
+      "match": "DirectDraw-version-1",
+      "suite": "interop",
+      "kernels": "dd1_.*",
+      "min": 80
+    },
+    {
       "match": "bind-imports-between-lifted",
       "suite": "native",
       "kernels": "smoke",

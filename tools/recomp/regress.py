@@ -32,7 +32,7 @@ APPS = os.path.join(ROOT, "local/recomp/apps.json")
 SUITES = {
     "fixall": ("local/lift/out/wine_x86.txt", [], False),
     "regfix": ("local/regfix/wine.txt", [], False),
-    "interop": ("local/interop/wine.txt", ["imp", "com"], False),
+    "interop": ("local/interop/wine.txt", ["imp", "com", "dd1"], False),
     "synth": ("local/synth/wine_all.txt", [], False),
     "synth_stage0": ("local/synth_stage0/wine_gfx.txt", ["gfx"], False),
     "synth_offscreen": ("local/synth_offscreen/wine_gfx.txt", ["gfx"],
@@ -47,7 +47,8 @@ REBUILD = {
                ["--track-eip"]),
     "interop": ("experiments/recomp_interop/build.py", {}, "local/interop",
                 "interop", ["idep_a.dll", "idep_b.dll", "fwd.dll",
-                            "ifail.dll", "isrv.dll"], "", ["--track-eip"]),
+                            "ifail.dll", "isrv.dll"], "recomp_d3d7",
+                ["--track-eip"]),
     "synth": ("experiments/recomp_synth/build.py", {}, "local/synth",
               "synth", ["synth_geo.dll", "synth_io.dll"],
               "recomp_d3d7,recomp_dsound", []),

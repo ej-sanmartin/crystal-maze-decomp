@@ -6,6 +6,7 @@
 //                refuses to attach, imports that are never called.
 //   com          COM activation, BSTR/VARIANT and type libraries (grp_com.c,
 //                isrv.dll), diffed against Wine like "imp".
+//   dd1          DirectDraw version 1 (grp_dd1.c), diffed against Wine.
 //   fail_unimpl  calls a provided DLL's function that has no handler.
 //   fail_dll     calls a function of a DLL the runtime does not provide.
 //   fail_data    reads an imported data symbol with no data export.
@@ -31,6 +32,7 @@ IMPORT int32_t NlsMbCodePageTag;
 
 typedef int32_t (*fn1)(int32_t);
 void run_com(void);
+void run_dd1(void);
 
 // The first four DllMain tags, 16 bits each (the order they ran in).
 static uint64_t tags4(void) {
@@ -98,7 +100,9 @@ void interop_start(void) {
     emit("fail_data_value", 0, (uint32_t)NlsMbCodePageTag, 8);
   }
   const int com = has_arg(" com"), imp = has_arg(" imp");
+  const int dd1 = has_arg(" dd1");
   if (com) run_com();
-  if (imp || !(fu || fd || fv || com)) run_imp();
+  if (dd1) run_dd1();
+  if (imp || !(fu || fd || fv || com || dd1)) run_imp();
   ExitProcess(0);
 }
