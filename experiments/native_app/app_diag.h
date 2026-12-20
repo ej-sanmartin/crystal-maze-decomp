@@ -30,6 +30,7 @@ struct DiagOptions {
   std::string state_dir;  // where last-run.json and last-report.txt go
   bool print_report;      // --diag: print the report when the run ends
   bool preflight_only;    // --preflight: report once the imports are bound
+  std::string repro;      // command line that reproduces this run
   CompatData compat;
 };
 
@@ -46,6 +47,10 @@ const char* DiagLastStage();
 // report when asked. `state` is "exited", "fatal", "crashed" or
 // "preflight"; `why` the termination reason. Runs once.
 void DiagFinish(const char* state, const std::string& why);
+
+// The classified failure record of the run (runtime/diag.h), as text lines
+// for reports and crash reports; empty if the runtime reported none.
+std::string FailureText(const char* stage);
 
 // Builds the text report (also used by tests through --diag).
 std::string DiagReport(const char* state, const std::string& why);

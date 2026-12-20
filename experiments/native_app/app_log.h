@@ -31,6 +31,8 @@ double Uptime();
 struct CrashInfo {
   std::string build;  // e.g. "Release arm64 2026-12-20"
   const char* (*last_stage)() = nullptr;
+  // The classified failure record as text ("" if none), for the report.
+  std::string (*failure)() = nullptr;
   // Told why the process is dying, after the report is written (records
   // the state "crashed" and prints the diagnostic report).
   void (*on_crash)(const char* reason) = nullptr;

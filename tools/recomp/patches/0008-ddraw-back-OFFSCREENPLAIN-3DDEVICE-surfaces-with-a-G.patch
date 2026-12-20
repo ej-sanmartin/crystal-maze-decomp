@@ -1,7 +1,7 @@
 From 416dcf6abdd197c4dece3db3819c8705ed87ce03 Mon Sep 17 00:00:00 2001
 From: cmr-research <noreply@example.invalid>
 Date: Sat, 19 Dec 2026 23:32:59 -0500
-Subject: [PATCH 08/17] ddraw: back OFFSCREENPLAIN|3DDEVICE surfaces with a GPU
+Subject: [PATCH 08/18] ddraw: back OFFSCREENPLAIN|3DDEVICE surfaces with a GPU
  target
 
 A plain offscreen surface created with DDSCAPS_3DDEVICE is a legal D3D7

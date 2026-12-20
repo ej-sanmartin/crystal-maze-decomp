@@ -23,6 +23,7 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 ROOT = os.path.abspath(os.path.join(HERE, "../.."))
 DRIVER = os.path.join(HERE, "cmr_recomp.py")
 APPS = os.path.join(ROOT, "local/recomp/apps.json")
@@ -31,6 +32,7 @@ APPS = os.path.join(ROOT, "local/recomp/apps.json")
 SUITES = {
     "fixall": ("local/lift/out/wine_x86.txt", [], False),
     "regfix": ("local/regfix/wine.txt", [], False),
+    "interop": ("local/interop/wine.txt", [], False),
     "synth": ("local/synth/wine_all.txt", [], False),
     "synth_stage0": ("local/synth_stage0/wine_gfx.txt", ["gfx"], False),
     "synth_offscreen": ("local/synth_offscreen/wine_gfx.txt", ["gfx"],
@@ -43,6 +45,9 @@ REBUILD = {
     "regfix": ("experiments/recomp_fixtures/build.py", {}, "local/regfix",
                "reg_all", ["regdll_a.dll", "regdll_b.dll"], "",
                ["--track-eip"]),
+    "interop": ("experiments/recomp_interop/build.py", {}, "local/interop",
+                "interop", ["idep_a.dll", "idep_b.dll", "fwd.dll",
+                            "ifail.dll"], "", ["--track-eip"]),
     "synth": ("experiments/recomp_synth/build.py", {}, "local/synth",
               "synth", ["synth_geo.dll", "synth_io.dll"],
               "recomp_d3d7,recomp_dsound", []),
@@ -165,6 +170,9 @@ def main():
     ok, line = run_suite(name, args.refresh)
     print(f"{'PASS' if ok else 'FAIL'} {name}: {line}")
     bad += not ok
+  if "interop" in args.suites:
+    import failcases
+    bad += failcases.main()
   if args.patches:
     bad += check_patches()
   return 1 if bad else 0

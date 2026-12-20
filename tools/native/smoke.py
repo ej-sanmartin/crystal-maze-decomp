@@ -71,6 +71,14 @@ def run_smoke(exe, config):
           f"rc={r.returncode} {st['state']} {st['why']}")
     check("last completed stage is recorded", st["last_stage"] == "runtime.entry", st["last_stage"])
     check("crash report written", len(glob.glob(os.path.join(logs, "crashes", "crash-*.txt"))) >= 1)
+    fr = st.get("failure") or {}
+    check("failure record is classified with its context",
+          fr.get("class") == "dispatch.unimplemented_import" and
+          fr.get("function") == "GetSystemPowerStatus" and fr.get("module") == "synth.exe" and
+          fr.get("last_ok") and "--group unimplemented" in st.get("repro", ""), str(fr))
+    crash = sorted(glob.glob(os.path.join(logs, "crashes", "crash-*.txt")))[-1]
+    check("crash report carries the failure record",
+          "failure record:" in open(crash).read())
 
     r = run(exe, ["--group", "unhandled"], logs, env={"CMRNATIVE_BACKGROUND": "1"})
     st = last_run(logs)

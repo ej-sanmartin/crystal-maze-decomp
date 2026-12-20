@@ -1,0 +1,99 @@
+// Loader/interop fixture executable (Sprint 4 phase 2). Groups, chosen by
+// command-line token; no token runs "imp", which is diffed against Wine:
+//   imp          static imports between DLLs, DllMain order, an imported
+//                data symbol, forwarded exports, GetProcAddress by name and
+//                ordinal, missing optional DLLs/functions, a DllMain that
+//                refuses to attach, imports that are never called.
+//   fail_unimpl  calls a provided DLL's function that has no handler.
+//   fail_dll     calls a function of a DLL the runtime does not provide.
+//   fail_data    reads an imported data symbol with no data export.
+// The fail_* groups end the process on purpose and are checked by
+// tools/recomp/failcases.py (they are not Wine records). Original code.
+#include "../recomp_fixtures/rt.h"
+
+#define IMPORT __declspec(dllimport)
+IMPORT int32_t a_calls_b(int32_t);
+IMPORT int32_t a_saw_ready(void);
+IMPORT int32_t fwd_val(int32_t);
+IMPORT int32_t b_tags[8];
+IMPORT int32_t b_ntags;
+IMPORT void b_log(int32_t);
+IMPORT void* WINAPI_ GetModuleHandleA(const char*);
+IMPORT int WINAPI_ FreeLibrary(void*);
+IMPORT DWORD_ WINAPI_ GetLastError(void);
+IMPORT void WINAPI_ SetLastError(DWORD_);
+IMPORT int WINAPI_ GetSystemPowerStatus(void*);
+IMPORT void WINAPI_ InitCommonControls(void);
+IMPORT void WINAPI_ DragAcceptFiles(void*, int);
+IMPORT int32_t NlsMbCodePageTag;
+
+typedef int32_t (*fn1)(int32_t);
+
+// The first four DllMain tags, 16 bits each (the order they ran in).
+static uint64_t tags4(void) {
+  uint64_t v = 0;
+  for (int i = 0; i < 4; i++) v = v << 16 | (b_ntags > i ? b_tags[i] & 0xffff : 0);
+  return v;
+}
+
+static void run_imp(void) {
+  volatile int never = 0;
+  if (never) GetSystemPowerStatus(0);  // imported, never called
+  emit("imp_never_called", 0, 1, 1);
+
+  emit("imp_init_order", 0, tags4(), 16);  // B1 then A1
+  emit("imp_data_import", 0, (uint32_t)a_saw_ready(), 8);
+  emit("imp_cross_call", 5, (uint32_t)a_calls_b(5), 8);
+  emit("imp_forward_static", 7, (uint32_t)fwd_val(7), 8);
+
+  void* fw = LoadLibraryA("fwd.dll");
+  fn1 by_name = (fn1)GetProcAddress(fw, "fwd_val");
+  fn1 by_ord = (fn1)GetProcAddress(fw, (const char*)5);
+  void* ib = GetModuleHandleA("idep_b.dll");
+  emit("imp_forward_gpa", 7, by_name ? (uint32_t)by_name(7) : 0xdead, 8);
+  emit("imp_forward_ord", 7, by_ord ? (uint32_t)by_ord(7) : 0xdead, 8);
+  emit("imp_forward_target", 0, by_name == (fn1)GetProcAddress(ib, "b_val"), 1);
+  emit("imp_gpa_ord_missing", 0, GetProcAddress(fw, (const char*)77) == 0, 1);
+
+  void* a1 = LoadLibraryA("idep_a.dll");
+  void* a2 = LoadLibraryA("idep_a.dll");
+  emit("imp_load_same", 0, a1 && a1 == a2 && a1 == GetModuleHandleA("idep_a.dll"), 1);
+  emit("imp_free_loaded", 0, FreeLibrary(a2) && FreeLibrary(a1), 1);
+
+  SetLastError(0);
+  void* none = LoadLibraryA("nofeature_interop_xyz.dll");
+  emit("imp_missing_dll", 0, none ? 0xdead : GetLastError(), 8);  // 126
+  SetLastError(0);
+  void* k32 = GetModuleHandleA("kernel32.dll");
+  void* nof = GetProcAddress(k32, "NoSuchApiForInterop");
+  emit("imp_missing_proc", 0, nof ? 0xdead : GetLastError(), 8);  // 127
+  emit("imp_optional_present", 0, GetProcAddress(k32, "GetTickCount") != 0, 1);
+
+  const int before = b_ntags;
+  SetLastError(0);
+  void* bad = LoadLibraryA("ifail.dll");
+  emit("imp_init_fail", 0, bad ? 0xdead : GetLastError(), 8);  // 1114
+  uint64_t t = 0;
+  for (int i = before; i < b_ntags && i < 8; i++) t = t << 16 | (b_tags[i] & 0xffff);
+  emit("imp_init_fail_tags", 0, t, 16);  // F1 then F0 (detach after refusal)
+}
+
+void interop_start(void) {
+  const int fu = has_arg(" fail_unimpl"), fd = has_arg(" fail_dll"),
+            fv = has_arg(" fail_data");
+  if (fu) {
+    emit("fail_unimpl_before", 0, 1, 1);
+    GetSystemPowerStatus(0);
+  }
+  if (fd) {
+    emit("fail_dll_before", 0, 1, 1);
+    InitCommonControls();
+    DragAcceptFiles(0, 0);
+  }
+  if (fv) {
+    emit("fail_data_before", 0, 1, 1);
+    emit("fail_data_value", 0, (uint32_t)NlsMbCodePageTag, 8);
+  }
+  if (!(fu || fd || fv)) run_imp();
+  ExitProcess(0);
+}

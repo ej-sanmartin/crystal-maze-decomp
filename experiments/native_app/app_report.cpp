@@ -134,12 +134,12 @@ void Imports(std::string* o, const DiagState& s) {
               (unsigned long long)c[0], (unsigned long long)c[1]);
   *o += "  handler = an HLE entry exists; exercised = called at least once by this run\n"
         "  and classified 'implemented' by the HLE source scan (hle.tsv).\n";
-  Section(o, "missing API implementations (calling one is fatal)");
+  Section(o, "imports without a handler (fatal only if called; a count of 0 is not a startup blocker)");
   for (const Row& r : missing)
-    *o += Fmt("  MISSING  %s!%s  (called %llu times)\n", r.dll.c_str(), r.name.c_str(),
+    *o += Fmt("  NO HANDLER  %s!%s  (called %llu times in this run)\n", r.dll.c_str(), r.name.c_str(),
               (unsigned long long)r.calls);
   for (const auto& [iface, names] : com_missing) {
-    *o += Fmt("  MISSING  COM %s methods:", iface.c_str());
+    *o += Fmt("  NO HANDLER  COM %s methods:", iface.c_str());
     for (const std::string& n : names) *o += " " + n;
     *o += "\n";
   }
@@ -198,7 +198,7 @@ void Census(std::string* o, const DiagState& s) {
   }
   *o += "  hle-implemented means an entry exists, not that the game works with it.\n";
   int shown = 0;
-  *o += "  first unresolved P0 entries (no handler, stub or partial):\n";
+  *o += "  first statically imported entries without a full handler (reachability unproven):\n";
   for (const auto& r : c.census) {
     const std::string scan = HleStatus(r.dll, r.name);
     if (r.priority != "P0" || scan == "implemented") continue;
@@ -223,6 +223,12 @@ std::string DiagReport(const char* state, const std::string& why) {
   Section(&o, "termination");
   o += Fmt("  state: %s\n  reason: %s\n", state, why.c_str());
   if (!s.fatal.empty()) o += Fmt("  fatal: %s\n", s.fatal.c_str());
+  const char* last = "(none)";
+  for (const StageRec& r : s.stages)
+    if (r.name != "guest.exception") last = r.name.c_str();
+  const std::string failure = FailureText(last);
+  if (!failure.empty()) o += "  failure record:\n" + failure;
+  if (!s.opts.repro.empty()) o += Fmt("  reproduce: %s\n", s.opts.repro.c_str());
   const Metrics m = CollectMetrics();
   Section(&o, "performance (secondary)");
   o += Fmt("  frames presented: %llu", (unsigned long long)m.frames);

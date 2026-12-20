@@ -1,7 +1,7 @@
 From c65571832f14e205d7baea437ccd50358adc7283 Mon Sep 17 00:00:00 2001
 From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
 Date: Sun, 20 Dec 2026 00:52:05 -0500
-Subject: [PATCH 14/17] hle: registry enumeration, profile files, ole32 GUID
+Subject: [PATCH 14/18] hle: registry enumeration, profile files, ole32 GUID
  strings, small user32 helpers
 
 Moves ole32/oleaut32 out of advapi32.cpp into ole32.cpp and adds

@@ -189,6 +189,10 @@ std::string WriteCrashReport(const char* kind, const char* reason) {
           g_info.build.c_str());
   dprintf(fd, "pid: %d\nuptime: %.3f s\nlast stage: %s\nlog: %s\n", int(getpid()),
           Uptime(), g_info.last_stage ? g_info.last_stage() : "?", g_path.c_str());
+  if (g_info.failure) {
+    const std::string f = g_info.failure();
+    if (!f.empty()) dprintf(fd, "failure record:\n%s", f.c_str());
+  }
   if (recomp::Thread* th = recomp::CurrentThread()) {
     const recomp::Ctx& c = th->ctx;
     if (recomp::g_proc && recomp::g_proc->x64)

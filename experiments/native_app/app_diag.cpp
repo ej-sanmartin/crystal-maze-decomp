@@ -19,6 +19,8 @@
 namespace cmr {
 namespace {
 
+
+
 using Clock = std::chrono::steady_clock;
 
 std::mutex g_frame_mu;
@@ -37,6 +39,21 @@ std::string Json(const std::string& s) {
   return o + "\"";
 }
 
+// The failure record as a JSON object ("null" if none).
+std::string FailureJson() {
+  recomp::diag::Failure f;
+  if (!recomp::diag::GetFailure(&f)) return "null";
+  std::ostringstream o;
+  char ra[24], lr[24];
+  std::snprintf(ra, sizeof ra, "%08llx", (unsigned long long)f.return_address);
+  std::snprintf(lr, sizeof lr, "%08llx", (unsigned long long)f.last_ok_return);
+  o << "{\"class\": " << Json(f.klass) << ", \"dll\": " << Json(f.dll)
+    << ", \"function\": " << Json(f.function) << ", \"module\": " << Json(f.module)
+    << ", \"return_address\": " << Json(ra) << ", \"last_ok\": " << Json(f.last_ok)
+    << ", \"last_ok_return\": " << Json(lr) << ", \"detail\": " << Json(f.detail) << "}";
+  return o.str();
+}
+
 // The newest stage that marks initialization progress (s.mu is held).
 std::string LastStageLocked(const DiagState& s) {
   std::string last = "(none)";
@@ -53,7 +70,8 @@ void WriteState(DiagState& s, const char* state, const std::string& why) {
   o << "{\n \"state\": " << Json(state) << ",\n \"why\": " << Json(why)
     << ",\n \"build\": " << Json(s.opts.build) << ",\n \"pid\": " << getpid()
     << ",\n \"uptime_s\": " << Uptime() << ",\n \"last_stage\": " << Json(LastStageLocked(s))
-    << ",\n \"log\": " << Json(LogPath()) << ",\n \"stages\": [";
+    << ",\n \"log\": " << Json(LogPath()) << ",\n \"repro\": " << Json(s.opts.repro)
+    << ",\n \"failure\": " << FailureJson() << ",\n \"stages\": [";
   for (size_t i = 0; i < s.stages.size(); i++) {
     const StageRec& r = s.stages[i];
     o << (i ? ",\n  " : "\n  ") << "{\"name\": " << Json(r.name)
@@ -202,6 +220,22 @@ void DiagInstall(DiagOptions opts) {
 }
 
 void DiagStage(const char* name, const char* detail) { OnStage(name, detail); }
+
+std::string FailureText(const char* stage) {
+  recomp::diag::Failure f;
+  if (!recomp::diag::GetFailure(&f)) return {};
+  char buf[1024];
+  std::snprintf(buf, sizeof buf,
+                "  class: %s\n  stage: %s\n  module: %s\n  function: %s!%s\n"
+                "  return address: %08llx\n  last successful operation: %s (returned to %08llx)\n"
+                "  detail: %s\n",
+                f.klass.c_str(), stage, f.module.empty() ? "?" : f.module.c_str(),
+                f.dll.empty() ? "-" : f.dll.c_str(), f.function.empty() ? "-" : f.function.c_str(),
+                (unsigned long long)f.return_address,
+                f.last_ok.empty() ? "(none)" : f.last_ok.c_str(),
+                (unsigned long long)f.last_ok_return, f.detail.c_str());
+  return buf;
+}
 
 const char* DiagLastStage() {
   static thread_local char buf[96];

@@ -102,6 +102,18 @@
       "suite": "regfix",
       "kernels": "reg_.*",
       "min": 20
+    },
+    {
+      "match": "bind-imports-between-lifted",
+      "suite": "interop",
+      "kernels": "imp_.*",
+      "min": 16
+    },
+    {
+      "match": "bind-imports-between-lifted",
+      "suite": "native",
+      "kernels": "smoke",
+      "min": 16
     }
   ]
 }

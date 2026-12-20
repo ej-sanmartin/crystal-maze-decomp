@@ -1,0 +1,760 @@
+From 7c71d7977e586798636106e42c03999976508976 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Sun, 20 Dec 2026 01:33:44 -0500
+Subject: [PATCH 18/18] loader: bind imports between lifted DLLs, forwarders,
+ init order, failure records
+
+Imports of one lifted DLL from another (functions and data), forwarded
+exports (by name and ordinal, through GetProcAddress too), DllMain in
+dependency order at start-up and on LoadLibrary (a refusing DllMain gets
+DETACH and error 1114), and classified failure records (diag::Failure):
+unimplemented import, unmodelled DLL, loader entry point not found and
+imported data with no data export (the thunk region's call half is now
+uncommitted so such an access faults instead of reading zeros).
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ CMakeLists.txt               |   1 +
+ src/runtime/diag.h           |  26 ++++++
+ src/runtime/dispatch.cpp     |  23 ++++-
+ src/runtime/hle/hle.cpp      |  69 +++++++++++++-
+ src/runtime/hle/hle.h        |  12 +++
+ src/runtime/hle/kernel32.cpp |  64 ++++---------
+ src/runtime/log.cpp          |  20 ++++
+ src/runtime/modules.cpp      | 175 +++++++++++++++++++++++++++++++++++
+ src/runtime/modules.h        |  55 +++++++++++
+ src/runtime/pe_image.cpp     |  10 +-
+ src/runtime/pe_image.h       |   7 +-
+ src/runtime/process.cpp      |  23 +++--
+ 12 files changed, 425 insertions(+), 60 deletions(-)
+ create mode 100644 src/runtime/modules.cpp
+ create mode 100644 src/runtime/modules.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 90b59bf..fc04b11 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -90,6 +90,7 @@ add_library(recomp_runtime SHARED
+   src/runtime/pacing.cpp
+   src/runtime/platform.cpp
+   src/runtime/process.cpp
++  src/runtime/modules.cpp
+   src/runtime/watchdog.cpp
+   src/runtime/guest_alloc.cpp
+   src/runtime/lazy_mem.cpp
+diff --git a/src/runtime/diag.h b/src/runtime/diag.h
+index 24520c9..7c05b6c 100644
+--- a/src/runtime/diag.h
++++ b/src/runtime/diag.h
+@@ -39,4 +39,30 @@ struct ImportInfo {
+ };
+ std::vector<ImportInfo> Imports();
+ 
++// A classified failure: what stopped the guest (or what the runtime had to
++// refuse), with the context a report needs. Classes ("<phase>.<kind>"):
++//   loader.dll_init_failed        a DllMain returned FALSE at start-up
++//   loader.entry_point_not_found  an import of a lifted DLL it does not export
++//   dispatch.unimplemented_import a call to an import of a provided DLL that
++//                                 has no handler
++//   dispatch.unmodelled_dll       a call to an import of a DLL not provided at
++//                                 all (Windows would not have loaded the image)
++//   data.import_access            the guest read or wrote an imported symbol
++//                                 that has no data export
++//   guest.unhandled_exception, guest.access_violation, cxx.uncaught
++struct Failure {
++  std::string klass;
++  std::string dll, function;  // the import involved, if any
++  std::string module;         // guest module containing the return address
++  uint64_t return_address = 0;
++  std::string last_ok;        // last import that returned on this thread
++  uint64_t last_ok_return = 0;
++  std::string detail;
++};
++// Records the failure about to end the run (the first record wins: it is
++// the cause, later ones are consequences). Thread-safe; callable from a
++// signal handler only if the strings are short.
++void ReportFailure(Failure f);
++bool GetFailure(Failure* out);
++
+ }  // namespace recomp::diag
+diff --git a/src/runtime/dispatch.cpp b/src/runtime/dispatch.cpp
+index cfcb4ac..eee6470 100644
+--- a/src/runtime/dispatch.cpp
++++ b/src/runtime/dispatch.cpp
+@@ -229,7 +229,28 @@ void FaultHandler(int sig, siginfo_t* si, void* uc) {
+     if (cont) return;  // retry the faulting instruction
+   }
+   int n;
+-  if (g_proc && a - base < g_proc->mem.size() * (g_proc->x64 ? 2 : 1))
++  std::string thunk_dll, thunk_name;
++  if (guest32 && hle::ThunkAt(uint32_t(a - base), &thunk_dll, &thunk_name)) {
++    // The guest touched the call thunk of an import as data: the symbol
++    // has no data export in the HLE (hle.h DataExport), so it would have
++    // read thunk bytes instead of the variable.
++    diag::Failure f;
++    f.klass = "data.import_access";
++    f.dll = thunk_dll;
++    f.function = thunk_name;
++    f.return_address = CurrentThread() ? CurrentThread()->ctx.fault_eip : 0;  // --track-eip
++    f.module = hle::ModuleNameAt(uint32_t(f.return_address));
++    hle::LastReturned(&f.last_ok, &f.last_ok_return);
++    f.detail = std::string(fc.write ? "write" : "read") + " of the imported symbol " +
++               thunk_dll + "!" + thunk_name + ", which has no data export";
++    diag::ReportFailure(f);
++    n = std::snprintf(buf, sizeof buf,
++                      "FATAL: %s: guest %s of imported symbol %s!%s (data.import_access: no data "
++                      "export for it) at guest %08lX\n",
++                      sig == SIGSEGV ? "SIGSEGV" : "SIGBUS", fc.write ? "write" : "read",
++                      thunk_dll.c_str(), thunk_name.c_str(),
++                      static_cast<unsigned long>(a - base));
++  } else if (g_proc && a - base < g_proc->mem.size() * (g_proc->x64 ? 2 : 1))
+     n = std::snprintf(buf, sizeof buf,
+                       "FATAL: %s: guest memory fault at guest %08lX\n",
+                       sig == SIGSEGV ? "SIGSEGV" : "SIGBUS",
+diff --git a/src/runtime/hle/hle.cpp b/src/runtime/hle/hle.cpp
+index 82fd2a2..2208df5 100644
+--- a/src/runtime/hle/hle.cpp
++++ b/src/runtime/hle/hle.cpp
+@@ -13,11 +13,17 @@
+ #include "runtime/diag.h"
+ #include "runtime/hle/win32.h"
+ #include "runtime/log.h"
++#include "runtime/modules.h"
+ #include "runtime/watchdog.h"
+ 
+ namespace recomp::hle {
+ 
+ thread_local int t_hle_depth = 0;
++namespace {
++thread_local const char* t_last_ok_name = nullptr;  // Slot::name, stable
++thread_local const char* t_last_ok_dll = nullptr;
++thread_local uint64_t t_last_ok_ret = 0;
++}  // namespace
+ 
+ namespace {
+ 
+@@ -160,9 +166,29 @@ void CallThunk(Ctx& c, gaddr thunk) {
+   if (!s)
+     FatalF("call to unknown thunk %08llX (return address %08llX)",
+            (unsigned long long)thunk, ret);
+-  if (!s->def)
+-    FatalF("unimplemented import %s!%s called (return address %08llX)",
+-           s->dll.c_str(), s->name.c_str(), ret);
++  if (!s->def) {
++    diag::Failure f;
++    const char* why;
++    if (loader::Find(s->dll)) {
++      f.klass = "loader.entry_point_not_found";
++      why = "a lifted module this image imports does not export it";
++    } else if (DllProvided(s->dll)) {
++      f.klass = "dispatch.unimplemented_import";
++      why = "the DLL is provided but this function has no handler";
++    } else {
++      f.klass = "dispatch.unmodelled_dll";
++      why = "the DLL is not provided at all (Windows would not have loaded the image)";
++    }
++    f.dll = s->dll;
++    f.function = s->name;
++    f.return_address = ret;
++    f.module = ModuleNameAt(gaddr(ret));
++    LastReturned(&f.last_ok, &f.last_ok_return);
++    f.detail = why;
++    diag::ReportFailure(f);
++    FatalF("unimplemented import %s!%s called (return address %08llX) [%s: %s]",
++           s->dll.c_str(), s->name.c_str(), ret, f.klass.c_str(), why);
++  }
+   if (x64 && !s->def->x64)
+     FatalF("import %s!%s called from x64 code: its handler is not audited for "
+            "x64 guests (HLE64) (return address %08llX)",
+@@ -208,6 +234,9 @@ void CallThunk(Ctx& c, gaddr thunk) {
+     if (s->graphics) gl = std::unique_lock<std::recursive_mutex>(graphics_mu);
+     r = d.fn(c);
+   }
++  t_last_ok_dll = s->dll.c_str();
++  t_last_ok_name = s->name.c_str();
++  t_last_ok_ret = ret;
+   if (trace) TraceF("[%04X]   -> %llX\n", CurrentThread()->tid, (unsigned long long)r);
+   if (x64) {
+     c.rax = r;
+@@ -262,6 +291,40 @@ gaddr ThunkFor(const std::string& dll, const std::string& name) {
+   return AddSlot(dll, name);
+ }
+ 
++std::string ModuleNameAt(gaddr va) {
++  if (!g_proc) return {};
++  const PeImage* img = ImageAt(va);
++  if (!img) return {};
++  if (img == &g_proc->img) return Game().exe_name;
++  for (const Module& m : g_proc->modules)
++    if (img == &m.img) return m.name;
++  return {};
++}
++
++bool ThunkAt(gaddr addr, std::string* dll, std::string* name) {
++  const gaddr off = addr - ThunkBase();
++  size_t idx = off / kThunkStride;
++  if (addr < ThunkBase() || off >= kDataExportOffset || idx >= kMaxSlots) return false;
++  const Slot* s = g_slot_table[idx].load(std::memory_order_acquire);
++  if (!s) return false;
++  *dll = s->dll;
++  *name = s->name;
++  return true;
++}
++
++bool DllProvided(const std::string& dll) {
++  if (loader::Find(dll)) return true;
++  const auto& k = KnownDlls();
++  if (std::find(k.begin(), k.end(), dll) != k.end()) return true;
++  auto it = Registry().lower_bound({dll, std::string()});
++  return it != Registry().end() && it->first.first == dll;
++}
++
++void LastReturned(std::string* what, uint64_t* return_address) {
++  *what = t_last_ok_name ? std::string(t_last_ok_dll) + "!" + t_last_ok_name : std::string();
++  *return_address = t_last_ok_ret;
++}
++
+ // TEB LastErrorValue: +0x34 (32-bit), +0x68 (x64).
+ void SetLastError(uint32_t e) {
+   Wr32(CurrentThread()->teb + (g_proc->x64 ? 0x68 : 0x34), e);
+diff --git a/src/runtime/hle/hle.h b/src/runtime/hle/hle.h
+index eff07d9..37ca03b 100644
+--- a/src/runtime/hle/hle.h
++++ b/src/runtime/hle/hle.h
+@@ -141,6 +141,18 @@ gaddr ThunkFor(const std::string& dll, const std::string& name);
+ 
+ void SetLastError(uint32_t e);
+ 
++// Diagnostics. The guest module ("synth.exe", "x.dll") whose image contains
++// va, or "".
++std::string ModuleNameAt(gaddr va);
++// The import whose call thunk contains `addr` (a fault on it means the
++// guest read or wrote an imported symbol that has no data export).
++bool ThunkAt(gaddr addr, std::string* dll, std::string* name);
++// Whether any handler is registered for `dll`, or it is a lifted module.
++bool DllProvided(const std::string& dll);
++// The innermost import that last returned on this thread, and its return
++// address ("" if none yet).
++void LastReturned(std::string* what, uint64_t* return_address);
++
+ // Writes s + NUL to a counted guest buffer the Win32 way: returns the
+ // length written without NUL, or the size needed (with NUL) if it does not
+ // fit.
+diff --git a/src/runtime/hle/kernel32.cpp b/src/runtime/hle/kernel32.cpp
+index 5fdcfbb..b135dbf 100644
+--- a/src/runtime/hle/kernel32.cpp
++++ b/src/runtime/hle/kernel32.cpp
+@@ -16,6 +16,7 @@
+ #include <vector>
+ 
+ #include "runtime/hle/hle.h"
++#include "runtime/modules.h"
+ #include "runtime/hle/kernel32_state.h"
+ #include "runtime/hle/win32.h"
+ #include "runtime/log.h"
+@@ -157,34 +158,13 @@ HLE("kernel32.dll", GetVersionExA, 1) {
+   return 1;
+ }
+ 
+-// Lifted DLLs (GameConfig::lifted_dlls) are mapped at startup; LoadLibrary
+-// counts references and runs DllMain under the loader lock, as Windows
+-// does. After the last FreeLibrary the next load maps the file afresh, so
+-// the DLL sees initial data again as after a real unload.
+-std::recursive_mutex g_loader_mu;
+-
+-Module* LiftedDll(const std::string& name) {
+-  std::string n = NormaliseDll(name);
+-  for (Module& m : g_proc->modules)
+-    if (m.name == n) return &m;
+-  return nullptr;
+-}
+-
+-Module* LoadedDllAt(gaddr hmodule) {
+-  for (Module& m : g_proc->modules)
+-    if (m.refs && m.img.image_base == hmodule) return &m;
+-  return nullptr;
+-}
+-
+-constexpr uint32_t kDllProcessDetach = 0, kDllProcessAttach = 1;
+-
+-// DllMain(hinstDLL, reason, NULL); false if it failed.
+-bool CallDllMain(Ctx& c, Module& m, uint32_t reason) {
+-  if (!m.img.entry) return true;
+-  m.stale = true;
+-  RECOMP_TRACE("  %s: DllMain(%u)\n", m.name.c_str(), reason);
+-  return uint32_t(CallGuest(c, m.img.entry, {m.img.image_base, reason, 0})) != 0;
+-}
++// Lifted DLLs (GameConfig::lifted_dlls) are mapped at startup; the loader
++// (runtime/modules.h) counts references, loads dependencies and runs
++// DllMain under its lock, as Windows does. After the last FreeLibrary the
++// next load maps the file afresh, so the DLL sees initial data again as
++// after a real unload.
++Module* LiftedDll(const std::string& name) { return loader::Find(name); }
++Module* LoadedDllAt(gaddr hmodule) { return loader::LoadedAt(hmodule); }
+ 
+ // A guest string argument, ANSI or UTF-16.
+ std::string GArg(gaddr p, bool wide) { return wide ? Narrow(GWStr(p)) : GStr(p); }
+@@ -196,7 +176,7 @@ gaddr ModuleHandleOf(gaddr name, bool wide) {
+   if (NormaliseDll(n) == exe || Lower(n) == exe.substr(0, exe.rfind('.')))
+     return g_proc->img.image_base;
+   if (Module* m = LiftedDll(n)) {
+-    std::lock_guard<std::recursive_mutex> l(g_loader_mu);
++    std::lock_guard<std::recursive_mutex> l(loader::Lock());
+     if (m->refs) return m->img.image_base;
+     SetLastError(kErrorModNotFound);
+     return 0;
+@@ -214,7 +194,7 @@ HLE64("kernel32.dll", GetModuleFileNameA, 3) {
+   uint32_t size = uint32_t(Arg(c, 2));
+   std::string path = GuestExePath();
+   if (mod && mod != g_proc->img.image_base) {
+-    std::lock_guard<std::recursive_mutex> l(g_loader_mu);
++    std::lock_guard<std::recursive_mutex> l(loader::Lock());
+     Module* m = LoadedDllAt(mod);
+     if (!m) {
+       SetLastError(kErrorModNotFound);
+@@ -232,16 +212,12 @@ HLE64("kernel32.dll", GetModuleFileNameA, 3) {
+ // LoadLibrary(Ex)A/W: lifted DLLs, and the HLE modules.
+ gaddr LoadModule(Ctx& c, const char* api, const std::string& n) {
+   if (Module* m = LiftedDll(n)) {
+-    std::lock_guard<std::recursive_mutex> l(g_loader_mu);
+-    if (m->refs++) return m->img.image_base;
+-    if (m->stale) MapModule(*m);
+-    if (!CallDllMain(c, *m, kDllProcessAttach)) {
++    uint32_t err = 0;
++    if (!loader::Acquire(c, *m, &err)) {
+       WarnF("%s(%s): DllMain failed\n", api, n.c_str());
+-      m->refs = 0;
+-      SetLastError(kErrorDllInitFailed);
++      SetLastError(err);
+       return 0;
+     }
+-    diag::Stage("module.load", ("guest " + m->name).c_str());
+     return m->img.image_base;
+   }
+   gaddr h = ModuleHandle(n);
+@@ -266,9 +242,8 @@ HLE64("kernel32.dll", LoadLibraryExW, 3) {
+ }
+ 
+ HLE64("kernel32.dll", FreeLibrary, 1) {
+-  std::lock_guard<std::recursive_mutex> l(g_loader_mu);
+-  if (Module* m = LoadedDllAt(Arg(c, 0)); m && --m->refs == 0)
+-    CallDllMain(c, *m, kDllProcessDetach);
++  std::lock_guard<std::recursive_mutex> l(loader::Lock());
++  if (Module* m = LoadedDllAt(Arg(c, 0))) loader::Release(c, *m);
+   return 1;
+ }
+ 
+@@ -278,11 +253,12 @@ HLE64("kernel32.dll", DisableThreadLibraryCalls, 1) { return 1; }
+ HLE64("kernel32.dll", GetProcAddress, 2) {
+   gaddr mod = Arg(c, 0), name = Arg(c, 1);
+   {
+-    std::lock_guard<std::recursive_mutex> l(g_loader_mu);
++    std::lock_guard<std::recursive_mutex> l(loader::Lock());
+     if (Module* m = LoadedDllAt(mod)) {
+-      std::string n = name < 0x10000 ? std::string() : GStr(name);
+-      for (const PeExport& e : m->img.exports)
+-        if (name < 0x10000 ? e.ordinal == name : e.name == n) return e.va;
++      std::string sym = name < 0x10000 ? "#" + std::to_string(name) : GStr(name);
++      std::string why;
++      if (gaddr a = loader::ResolveExport(*m, sym, &why)) return a;
++      RECOMP_TRACE("GetProcAddress: %s\n", why.c_str());
+       SetLastError(kErrorProcNotFound);
+       return 0;
+     }
+diff --git a/src/runtime/log.cpp b/src/runtime/log.cpp
+index 0086c76..fdc65c7 100644
+--- a/src/runtime/log.cpp
++++ b/src/runtime/log.cpp
+@@ -8,6 +8,7 @@
+ #include <cstdarg>
+ #include <cstdio>
+ #include <cstdlib>
++#include <mutex>
+ 
+ namespace recomp {
+ 
+@@ -19,6 +20,25 @@ void (*g_stage_hook)(const char*, const char*) = nullptr;
+ void (*g_warn_hook)(const char*) = nullptr;
+ void (*g_frame_hook)() = nullptr;
+ void (*g_crash_hook)(const char*) = nullptr;
++
++namespace {
++std::mutex g_failure_mu;
++Failure g_failure;
++bool g_have_failure = false;
++}  // namespace
++
++void ReportFailure(Failure f) {
++  std::lock_guard<std::mutex> l(g_failure_mu);
++  if (g_have_failure) return;
++  g_failure = std::move(f);
++  g_have_failure = true;
++}
++
++bool GetFailure(Failure* out) {
++  std::lock_guard<std::mutex> l(g_failure_mu);
++  if (g_have_failure) *out = g_failure;
++  return g_have_failure;
++}
+ }  // namespace diag
+ 
+ void FatalF(const char* fmt, ...) {
+diff --git a/src/runtime/modules.cpp b/src/runtime/modules.cpp
+new file mode 100644
+index 0000000..acb52a1
+--- /dev/null
++++ b/src/runtime/modules.cpp
+@@ -0,0 +1,175 @@
++#include "runtime/modules.h"
++
++#include <algorithm>
++#include <cstdlib>
++
++#include "runtime/hle/hle.h"
++#include "runtime/hle/win32.h"
++#include "runtime/log.h"
++
++namespace recomp::loader {
++namespace {
++
++constexpr uint32_t kDllProcessDetach = 0, kDllProcessAttach = 1;
++constexpr uint32_t kErrorDllInitFailed = 1114;
++constexpr int kMaxForwardDepth = 8;
++
++// DllMain(hinstDLL, reason, NULL); false if it failed. Under Lock().
++bool CallDllMain(Ctx& c, Module& m, uint32_t reason) {
++  if (!m.img.entry) return true;
++  m.stale = true;
++  RECOMP_TRACE("  %s: DllMain(%u)\n", m.name.c_str(), reason);
++  return uint32_t(CallGuest(c, m.img.entry, {m.img.image_base, reason, 0})) != 0;
++}
++
++// The lifted modules `img` imports from, in import order, once each.
++std::vector<Module*> Dependencies(const PeImage& img) {
++  std::vector<Module*> deps;
++  for (const PeImport& i : img.imports) {
++    Module* m = Find(i.dll);
++    if (m && std::find(deps.begin(), deps.end(), m) == deps.end()) deps.push_back(m);
++  }
++  return deps;
++}
++
++// Splits "DLL.Name" / "DLL.#12" at the last dot: ("dll.dll", "Name").
++bool SplitForwarder(const std::string& f, std::string* dll, std::string* sym) {
++  size_t dot = f.rfind('.');
++  if (dot == std::string::npos || dot + 1 >= f.size()) return false;
++  *dll = hle::NormaliseDll(f.substr(0, dot));
++  *sym = f.substr(dot + 1);
++  return true;
++}
++
++gaddr ResolveDepth(const Module& m, const std::string& symbol, std::string* why, int depth) {
++  const bool by_ordinal = !symbol.empty() && symbol[0] == '#';
++  const uint32_t ord = by_ordinal ? uint32_t(std::strtoul(symbol.c_str() + 1, nullptr, 10)) : 0;
++  for (const PeExport& e : m.img.exports) {
++    if (by_ordinal ? e.ordinal != ord : e.name != symbol) continue;
++    if (e.forwarder.empty()) return e.va;
++    if (depth >= kMaxForwardDepth) {
++      *why = "forwarder chain too deep at " + m.name + "!" + symbol;
++      return 0;
++    }
++    std::string dll, sym;
++    if (!SplitForwarder(e.forwarder, &dll, &sym)) {
++      *why = "malformed forwarder '" + e.forwarder + "' of " + m.name + "!" + symbol;
++      return 0;
++    }
++    if (const Module* to = Find(dll)) return ResolveDepth(*to, sym, why, depth + 1);
++    if (gaddr h = hle::ModuleHandle(dll)) {
++      // An HLE module: a missing handler is fatal and named when called.
++      if (sym[0] == '#') {
++        if (gaddr a = hle::ProcAddress(h, sym)) return a;
++      } else {
++        return hle::ThunkFor(dll, sym);
++      }
++    }
++    *why = m.name + "!" + symbol + " forwards to " + e.forwarder + ", which is not provided";
++    return 0;
++  }
++  *why = m.name + " has no export " + symbol;
++  return 0;
++}
++
++// Loads the dependencies of m (first reference only). Under Lock().
++bool AcquireDeps(Ctx& c, Module& m, uint32_t* error) {
++  std::vector<Module*> done;
++  for (Module* d : Dependencies(m.img)) {
++    if (d == &m) continue;
++    if (!Acquire(c, *d, error)) {
++      for (auto it = done.rbegin(); it != done.rend(); ++it) Release(c, **it);
++      return false;
++    }
++    done.push_back(d);
++  }
++  return true;
++}
++
++}  // namespace
++
++std::recursive_mutex& Lock() {
++  static std::recursive_mutex mu;
++  return mu;
++}
++
++Module* Find(const std::string& dll) {
++  std::string n = hle::NormaliseDll(dll);
++  for (Module& m : g_proc->modules)
++    if (m.name == n) return &m;
++  return nullptr;
++}
++
++Module* LoadedAt(gaddr hmodule) {
++  for (Module& m : g_proc->modules)
++    if (m.refs && m.img.image_base == hmodule) return &m;
++  return nullptr;
++}
++
++gaddr ResolveExport(const Module& m, const std::string& symbol, std::string* why) {
++  return ResolveDepth(m, symbol, why, 0);
++}
++
++void BindLiftedImports(const PeImage& img, const std::string& owner) {
++  for (const PeImport& i : img.imports) {
++    Module* m = Find(i.dll);
++    if (!m) continue;
++    std::string why;
++    gaddr a = ResolveExport(*m, i.name, &why);
++    if (!a) {
++      // Windows would refuse the image (STATUS_ENTRYPOINT_NOT_FOUND). The
++      // slot keeps its thunk: calling it is fatal and names the import.
++      WarnF("loader: %s imports %s!%s: %s\n", owner.c_str(), m->name.c_str(),
++            i.name.c_str(), why.c_str());
++      continue;
++    }
++    WrPtr(i.iat_va, a);
++  }
++}
++
++bool Acquire(Ctx& c, Module& m, uint32_t* error) {
++  std::lock_guard<std::recursive_mutex> l(Lock());
++  if (m.refs++) return true;
++  if (m.stale) {
++    MapModule(m);
++    BindLiftedImports(m.img, m.name);
++  }
++  if (!AcquireDeps(c, m, error)) {
++    m.refs = 0;
++    return false;
++  }
++  if (!CallDllMain(c, m, kDllProcessAttach)) {
++    WarnF("loader: DllMain of %s failed\n", m.name.c_str());
++    CallDllMain(c, m, kDllProcessDetach);  // the failed load is unloaded
++    std::vector<Module*> deps = Dependencies(m.img);
++    for (auto it = deps.rbegin(); it != deps.rend(); ++it)
++      if (*it != &m) Release(c, **it);
++    m.refs = 0;
++    *error = kErrorDllInitFailed;
++    return false;
++  }
++  diag::Stage("module.load", ("guest " + m.name).c_str());
++  return true;
++}
++
++void Release(Ctx& c, Module& m) {
++  std::lock_guard<std::recursive_mutex> l(Lock());
++  if (!m.refs || --m.refs) return;
++  CallDllMain(c, m, kDllProcessDetach);
++  std::vector<Module*> deps = Dependencies(m.img);
++  for (auto it = deps.rbegin(); it != deps.rend(); ++it)
++    if (*it != &m) Release(c, **it);
++}
++
++void InitStatic(Ctx& c) {
++  std::lock_guard<std::recursive_mutex> l(Lock());
++  for (Module* d : Dependencies(g_proc->img)) {
++    uint32_t err = 0;
++    if (!Acquire(c, *d, &err))
++      FatalF("loader: initialization of %s failed: DllMain returned FALSE "
++             "(Windows reports STATUS_DLL_INIT_FAILED, c0000142)",
++             d->name.c_str());
++  }
++}
++
++}  // namespace recomp::loader
+diff --git a/src/runtime/modules.h b/src/runtime/modules.h
+new file mode 100644
+index 0000000..aa18872
+--- /dev/null
++++ b/src/runtime/modules.h
+@@ -0,0 +1,55 @@
++#pragma once
++// The module loader for lifted code: static imports between the EXE and
++// lifted DLLs, forwarded exports, and DllMain in dependency order.
++//
++// Lifted DLLs (GameConfig::lifted_dlls) are mapped at start-up. A DLL the
++// EXE (or another loaded DLL) imports statically is initialised before the
++// EXE's entry point, dependencies first, as the Windows loader does; a DLL
++// loaded with LoadLibrary brings its dependencies with it. Imports of
++// DLLs that are neither lifted nor provided by the HLE stay bound to a
++// thunk that is fatal and named when called (hle.h): the Windows loader
++// would have refused to start the image, this runtime defers the failure
++// to the first call, which is what lets an image run whose unmodelled
++// imports are never reached.
++
++#include <mutex>
++#include <string>
++#include <vector>
++
++#include "runtime/runtime.h"
++
++namespace recomp::loader {
++
++// Serialises LoadLibrary/FreeLibrary and DllMain calls.
++std::recursive_mutex& Lock();
++
++// The lifted module named `dll` ("foo.dll", any case, path allowed), or null.
++Module* Find(const std::string& dll);
++// The loaded (refs > 0) lifted module mapped at `hmodule`, or null.
++Module* LoadedAt(gaddr hmodule);
++
++// Resolves `symbol` ("Name" or "#ordinal") of a lifted module, following
++// forwarded exports into other lifted modules and HLE modules. 0 with *why
++// set (for a log line) if it does not resolve.
++gaddr ResolveExport(const Module& m, const std::string& symbol, std::string* why);
++
++// Points every IAT slot of `img` that imports from a lifted module at the
++// export it names (functions and data alike). Call after the modules are
++// mapped, and again after one is remapped.
++void BindLiftedImports(const PeImage& img, const std::string& owner);
++
++// LoadLibrary of a lifted module: counts the reference; on the first one
++// loads its lifted dependencies and runs DllMain(PROCESS_ATTACH). False
++// (and *error set to a Win32 error) if a DllMain fails; the module is
++// then unloaded again (DLL_PROCESS_DETACH is sent to the one that failed).
++bool Acquire(Ctx& c, Module& m, uint32_t* error);
++// FreeLibrary: DllMain(PROCESS_DETACH) at the last reference, then the
++// dependencies are released.
++void Release(Ctx& c, Module& m);
++
++// Start-up: initialises the lifted DLLs the EXE imports (transitively),
++// dependencies first. A DllMain that fails is fatal
++// (STATUS_DLL_INIT_FAILED on Windows). Runs on the guest main thread.
++void InitStatic(Ctx& c);
++
++}  // namespace recomp::loader
+diff --git a/src/runtime/pe_image.cpp b/src/runtime/pe_image.cpp
+index 2ca7a55..c6a4997 100644
+--- a/src/runtime/pe_image.cpp
++++ b/src/runtime/pe_image.cpp
+@@ -205,9 +205,13 @@ bool PeImage::Load(const std::string& path, GuestMemory& mem,
+     }
+     for (uint32_t i = 0; i < nfuncs; i++) {
+       uint32_t rva = mem.read<uint32_t>(funcs + 4 * i);
+-      if (!rva || (rva >= exp_rva && rva < exp_rva + exp_size))
+-        continue;  // unused slot, or a forwarder string
+-      exports.push_back({by_index[i], ord_base + i, image_base + rva});
++      if (!rva) continue;  // unused slot
++      if (rva >= exp_rva && rva < exp_rva + exp_size) {
++        // Inside the export directory: a forwarder string, "DLL.Name".
++        exports.push_back({by_index[i], ord_base + i, 0, CStr(mem, image_base + rva)});
++        continue;
++      }
++      exports.push_back({by_index[i], ord_base + i, image_base + rva, {}});
+     }
+   }
+ 
+diff --git a/src/runtime/pe_image.h b/src/runtime/pe_image.h
+index b2dd2cd..7eda32a 100644
+--- a/src/runtime/pe_image.h
++++ b/src/runtime/pe_image.h
+@@ -42,7 +42,10 @@ struct PeImport {
+ struct PeExport {
+   std::string name;  // empty for exports by ordinal only
+   uint32_t ordinal;
+-  gaddr va;
++  gaddr va;          // 0 for a forwarded export
++  // A forwarded export ("KERNEL32.Sleep", "OTHER.#12") names the export
++  // that provides it; empty for a function or data defined in the image.
++  std::string forwarder;
+ };
+ 
+ struct PeTls {
+@@ -75,7 +78,7 @@ struct PeImage {
+   bool x64 = false;  // PE32+ for AMD64
+   std::vector<PeSection> sections;
+   std::vector<PeImport> imports;
+-  std::vector<PeExport> exports;  // forwarded exports are left out
++  std::vector<PeExport> exports;
+   std::vector<PeFunction> functions;  // x64 .pdata, in address order
+   PeTls tls;
+   bool has_tls = false;
+diff --git a/src/runtime/process.cpp b/src/runtime/process.cpp
+index 6171907..44feea2 100644
+--- a/src/runtime/process.cpp
++++ b/src/runtime/process.cpp
+@@ -25,6 +25,7 @@
+ #include "runtime/log.h"
+ #include "runtime/platform.h"
+ #include "runtime/runtime.h"
++#include "runtime/modules.h"
+ #include "runtime/sse.h"
+ #include "runtime/watchdog.h"
+ 
+@@ -259,7 +260,7 @@ static void CheckHostFp() {
+ // point, or with `param`) on the calling host thread as guest thread t.
+ // Returns its exit code.
+ static uint32_t RunGuestThread(Thread* t, gaddr entry,
+-                               const uint64_t* param) {
++                               const uint64_t* param, bool main_thread = false) {
+   // Thread start is a full barrier on Windows. pthread_create already
+   // makes the creator's writes visible here; the fence states it for
+   // weakly ordered hosts like every other guest sync point
+@@ -271,6 +272,9 @@ static uint32_t RunGuestThread(Thread* t, gaddr entry,
+   RegisterGuestHostThread("guest", t->tid);
+   uint32_t r;
+   try {
++    // The loader initialises the DLLs the EXE imports before its entry
++    // point runs, on the main thread.
++    if (main_thread) loader::InitStatic(t->ctx);
+     r = uint32_t(param ? CallGuest(t->ctx, entry, {*param}) : CallGuest(t->ctx, entry, {}));
+   } catch (const GuestThreadExit& e) {
+     r = e.code;
+@@ -338,7 +342,7 @@ gaddr g_main_entry = 0;
+ uint32_t g_main_exit = 0;
+ 
+ void GuestMainTrampoline() {
+-  g_main_exit = RunGuestThread(g_main_thread, g_main_entry, nullptr);
++  g_main_exit = RunGuestThread(g_main_thread, g_main_entry, nullptr, true);
+ }
+ }  // namespace
+ 
+@@ -403,13 +407,15 @@ int RunProcess(const GameConfig& game, const std::string& exe_path,
+   g_guest_base = p.mem.base();
+   diag::Stage("runtime.arena", "");
+   // Calls to import thunks go to HLE handlers (Dispatch); nothing runs
+-  // there, but the IAT values point at committed memory as on Windows.
++  // there. The lower half, which holds the call thunks, is left
++  // uncommitted: a guest that reads or writes one as data (an imported
++  // variable with no data export) faults and is told so
++  // (data.import_access) instead of seeing zeros.
+   const gaddr thunks = p.x64 ? kThunkBase64 : kThunkBase;
+-  if (!p.mem.Commit(thunks, kThunkRegionSize, Prot::R))
++  const gaddr data = thunks + hle::kDataExportOffset;
++  // The upper half holds the HLE's data exports, which are variables.
++  if (!p.mem.Commit(data, kThunkRegionSize - hle::kDataExportOffset, Prot::RW))
+     FatalF("cannot commit the thunk region");
+-  // Its upper half holds the HLE's data exports, which are variables.
+-  p.mem.Protect(thunks + hle::kDataExportOffset, kThunkRegionSize - hle::kDataExportOffset,
+-                Prot::RW);
+   std::string err;
+   if (!p.img.Load(exe_path, p.mem, &err, 0, hle::ImportThunk))
+     FatalF("%s", err.c_str());
+@@ -422,6 +428,9 @@ int RunProcess(const GameConfig& game, const std::string& exe_path,
+     MapModule(m);
+     diag::Stage("runtime.module", m.name.c_str());
+   }
++  // Imports between the EXE and the lifted DLLs, now that all are mapped.
++  loader::BindLiftedImports(p.img, game.exe_name);
++  for (const Module& m : p.modules) loader::BindLiftedImports(m.img, m.name);
+ 
+   if (p.x64) {
+     // Everything above 4 GiB, below the TEBs (runtime.h).

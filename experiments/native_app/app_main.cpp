@@ -164,12 +164,15 @@ int main(int argc, char** argv) {
   dopt.state_dir = logged ? logs : "";
   dopt.print_report = opt.diag;
   dopt.preflight_only = opt.preflight;
+  dopt.repro = std::string("cmr-native");
+  for (int i = 1; i < argc; i++) dopt.repro += std::string(" ") + argv[i];
   const std::string res = ResourcesDir();
   const bool have_compat = cmr::LoadCompat(res, &dopt.compat);
   cmr::DiagInstall(std::move(dopt));
   cmr::CrashInfo ci;
   ci.build = CMR_BUILD_ID;
   ci.last_stage = cmr::DiagLastStage;
+  ci.failure = [] { return cmr::FailureText(cmr::DiagLastStage()); };
   ci.on_crash = [](const char* reason) { cmr::DiagFinish("crashed", reason); };
   cmr::InstallCrashHandlers(ci);
   cmr::DiagStage("app.start", opt.group.c_str());

@@ -1,0 +1,4 @@
+LIBRARY fwd.dll
+EXPORTS
+  fwd_val = idep_b.b_val @5
+  fwd_log = idep_b.b_log @6
