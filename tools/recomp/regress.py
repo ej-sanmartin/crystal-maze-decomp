@@ -98,6 +98,13 @@ def run_suite(name, refresh):
   """Runs one suite. Returns (ok, one-line summary)."""
   ref, gargs, expect_fail = SUITES[name]
   exe = json.load(open(APPS))[name]["exe"]
+  if refresh and name == "interop":
+    # The COM fixture's type library is written by Wine's CreateTypeLib2.
+    r = drive("ref", "--out", "local/interop/tlbgen.txt", "--timeout", "120",
+              os.path.join(ROOT, "local/interop/tlbgen.exe"))
+    if r.returncode or not os.path.exists(
+        os.path.join(ROOT, "local/interop/isrv.tlb")):
+      return False, "tlbgen under Wine failed: " + r.stderr[-200:]
   if refresh:
     r = drive("ref", "--out", ref, "--timeout", "600", exe, *gargs)
     if r.returncode:

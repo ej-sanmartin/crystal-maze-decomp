@@ -1,0 +1,831 @@
+From f4561df053412d2d096f288bd4fa3a7f1470c54a Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Sun, 20 Dec 2026 02:05:18 -0500
+Subject: [PATCH 20/20] runtime: type-library loading and registration
+ (ITypeLib/ITypeInfo basics)
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ CMakeLists.txt                       |   3 +
+ src/runtime/hle/registry.cpp         |  22 +++
+ src/runtime/hle/registry.h           |   4 +
+ src/runtime/hle/typelib.cpp          | 154 +++++++++++++++
+ src/runtime/hle/typelib.h            |  53 +++++
+ src/runtime/hle/typelib_com.cpp      | 281 +++++++++++++++++++++++++++
+ src/runtime/hle/typelib_com.h        |  35 ++++
+ src/runtime/hle/typelib_registry.cpp | 196 +++++++++++++++++++
+ 8 files changed, 748 insertions(+)
+ create mode 100644 src/runtime/hle/typelib.cpp
+ create mode 100644 src/runtime/hle/typelib.h
+ create mode 100644 src/runtime/hle/typelib_com.cpp
+ create mode 100644 src/runtime/hle/typelib_com.h
+ create mode 100644 src/runtime/hle/typelib_registry.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index dffc888..2491071 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -109,6 +109,9 @@ add_library(recomp_runtime SHARED
+   src/runtime/hle/ole32.cpp
+   src/runtime/hle/com_activation.cpp
+   src/runtime/hle/oleaut32.cpp
++  src/runtime/hle/typelib.cpp
++  src/runtime/hle/typelib_com.cpp
++  src/runtime/hle/typelib_registry.cpp
+   src/runtime/hle/generic_api.cpp
+   src/runtime/hle/user32_input.cpp
+   src/runtime/hle/user32_window.cpp
+diff --git a/src/runtime/hle/registry.cpp b/src/runtime/hle/registry.cpp
+index a8ba8bd..936ac81 100644
+--- a/src/runtime/hle/registry.cpp
++++ b/src/runtime/hle/registry.cpp
+@@ -170,4 +170,26 @@ bool KeyExists(const std::string& path) {
+   return Keys().count(win32::Lower(path)) != 0;
+ }
+ 
++bool DeleteTree(const std::string& path) {
++  std::lock_guard<std::mutex> l(g_mu);
++  const std::string p = win32::Lower(path), below = p + "\\";
++  auto& keys = Keys();
++  bool any = false;
++  for (auto it = keys.begin(); it != keys.end();) {
++    if (it->first == p || it->first.compare(0, below.size(), below) == 0) {
++      it = keys.erase(it);
++      any = true;
++    } else {
++      ++it;
++    }
++  }
++  if (any) Save();
++  return any;
++}
++
++std::vector<std::string> ListSubKeys(const std::string& path) {
++  std::lock_guard<std::mutex> l(g_mu);
++  return SubKeys(win32::Lower(path));
++}
++
+ }  // namespace recomp::registry
+diff --git a/src/runtime/hle/registry.h b/src/runtime/hle/registry.h
+index b9c9bf5..a457d0a 100644
+--- a/src/runtime/hle/registry.h
++++ b/src/runtime/hle/registry.h
+@@ -58,5 +58,9 @@ bool ReadString(const std::string& path, const std::string& name,
+ void WriteString(const std::string& path, const std::string& name,
+                  const std::string& value);
+ bool KeyExists(const std::string& path);
++// Deletes `path` and everything below it; false if it did not exist.
++bool DeleteTree(const std::string& path);
++// The immediate subkey names of `path` (lower case), in name order.
++std::vector<std::string> ListSubKeys(const std::string& path);
+ 
+ }  // namespace recomp::registry
+diff --git a/src/runtime/hle/typelib.cpp b/src/runtime/hle/typelib.cpp
+new file mode 100644
+index 0000000..255cac5
+--- /dev/null
++++ b/src/runtime/hle/typelib.cpp
+@@ -0,0 +1,154 @@
++// MSFT type library reader (see typelib.h). Layout, as written by Wine's
++// CreateTypeLib2 and checked against a file it produced: a 84-byte header,
++// one offset per type info, a 15-entry segment directory (absolute file
++// offsets), then the segments. Per-type function data starts at the type's
++// memoffset: a byte count, the function records, the member ids and the
++// name offsets.
++
++#include "runtime/hle/typelib.h"
++
++#include <cstring>
++
++namespace recomp::typelib {
++namespace {
++
++struct Bad {
++  std::string why;
++};
++
++class Reader {
++ public:
++  explicit Reader(const std::vector<uint8_t>& d) : d_(d) {}
++  void Need(int64_t off, uint64_t len) const {
++    if (off < 0 || uint64_t(off) + len > d_.size()) throw Bad{"read outside the file"};
++  }
++  uint32_t U32(int64_t off) const {
++    Need(off, 4);
++    uint32_t v;
++    std::memcpy(&v, &d_[size_t(off)], 4);
++    return v;
++  }
++  int32_t I32(int64_t off) const { return int32_t(U32(off)); }
++  uint16_t U16(int64_t off) const {
++    Need(off, 2);
++    uint16_t v;
++    std::memcpy(&v, &d_[size_t(off)], 2);
++    return v;
++  }
++  std::string Chars(int64_t off, uint32_t n) const {
++    Need(off, n);
++    return std::string(reinterpret_cast<const char*>(&d_[size_t(off)]), n);
++  }
++
++ private:
++  const std::vector<uint8_t>& d_;
++};
++
++constexpr int kSegNames = 7, kSegStrings = 8, kSegGuids = 5, kSegTypeInfos = 0;
++constexpr int64_t kHeaderSize = 84;
++constexpr uint32_t kHelpDllFlag = 0x100;
++
++struct Segments {
++  int64_t off[15];
++  int64_t len[15];
++};
++
++std::string NameAt(const Reader& r, const Segments& s, int32_t off) {
++  if (off < 0) return {};
++  const int64_t at = s.off[kSegNames] + off;
++  return r.Chars(at + 12, r.U32(at + 8) & 0xff);
++}
++
++std::string StringAt(const Reader& r, const Segments& s, int32_t off) {
++  if (off < 0) return {};
++  const int64_t at = s.off[kSegStrings] + off;
++  return r.Chars(at + 2, r.U16(at));
++}
++
++guest::GUID GuidAt(const Reader& r, const Segments& s, int32_t off) {
++  guest::GUID g{};
++  if (off < 0) return g;
++  const int64_t at = s.off[kSegGuids] + off;
++  r.Need(at, 16);
++  g.Data1 = r.U32(at);
++  g.Data2 = r.U16(at + 4);
++  g.Data3 = r.U16(at + 6);
++  for (int i = 0; i < 8; i++) g.Data4[i] = uint8_t(r.Chars(at + 8 + i, 1)[0]);
++  return g;
++}
++
++// The functions of a type: records at `mem`, then the id and name arrays.
++void ReadFuncs(const Reader& r, const Segments& s, int64_t mem, Info* ti) {
++  const int64_t infolen = r.I32(mem);
++  int64_t rec = mem + 4;
++  const int64_t arrays = mem + 4 + infolen;
++  const int64_t n = ti->cfuncs, nvars = ti->cvars;
++  ti->funcs.resize(size_t(n));
++  for (int64_t f = 0; f < n; f++) {
++    const uint16_t size = r.U16(rec);
++    uint16_t index = r.U16(rec + 2);
++    const uint16_t nargs = r.U16(rec + 20);
++    if (size < 24 + 12u * nargs || index >= n) throw Bad{"malformed function record"};
++    Func& fn = ti->funcs[index];
++    fn.memid = r.I32(arrays + 4 * index);
++    fn.name = NameAt(r, s, r.I32(arrays + 4 * (n + nvars) + 4 * index));
++    for (uint16_t a = 0; a < nargs; a++)
++      fn.params.push_back(NameAt(r, s, r.I32(rec + size - 12 * (nargs - a) + 4)));
++    rec += size;
++  }
++}
++
++}  // namespace
++
++std::shared_ptr<Lib> Parse(const std::vector<uint8_t>& file, std::string* why) {
++  try {
++    Reader r(file);
++    if (r.U32(0) != 0x5446534D || r.U32(4) != 0x00010002) throw Bad{"not an MSFT type library"};
++    auto lib = std::make_shared<Lib>();
++    const uint32_t count = r.U32(0x20);
++    if (count > 4096) throw Bad{"implausible type info count"};
++    const int64_t dir =
++        kHeaderSize + ((r.U32(0x14) & kHelpDllFlag) ? 4 : 0) + 4 * int64_t(count);
++    Segments s;
++    for (int i = 0; i < 15; i++) {
++      s.off[i] = r.I32(dir + 16 * i);
++      s.len[i] = r.I32(dir + 16 * i + 4);
++    }
++    lib->guid = GuidAt(r, s, r.I32(8));
++    lib->lcid = r.U32(0x10);  // lcid2; 0x0c is the string LCID
++    lib->syskind = int(r.U32(0x14) & 0xf);
++    lib->major = uint16_t(r.U32(0x18));
++    lib->minor = uint16_t(r.U32(0x18) >> 16);
++    lib->flags = uint16_t(r.U32(0x1c));
++    lib->doc = StringAt(r, s, r.I32(0x24));
++    lib->help_context = r.U32(0x2c);
++    lib->name = NameAt(r, s, r.I32(0x38));
++    lib->helpfile = StringAt(r, s, r.I32(0x3c));
++    for (uint32_t i = 0; i < count; i++) {
++      const int64_t b = s.off[kSegTypeInfos] + r.U32(dir - 4 * int64_t(count) + 4 * i);
++      Info ti;
++      const int32_t kind = r.I32(b);
++      ti.kind = kind & 0xf;
++      ti.align = uint16_t((kind >> 11) & 0x1f);
++      ti.cfuncs = uint16_t(r.U32(b + 24));
++      ti.cvars = uint16_t(r.U32(b + 24) >> 16);
++      ti.guid = GuidAt(r, s, r.I32(b + 44));
++      ti.flags = r.U32(b + 48);
++      ti.name = NameAt(r, s, r.I32(b + 52));
++      ti.major = uint16_t(r.U32(b + 56));
++      ti.minor = uint16_t(r.U32(b + 56) >> 16);
++      ti.doc = StringAt(r, s, r.I32(b + 60));
++      ti.cimpl = uint16_t(r.U32(b + 76));
++      ti.vft_size = uint16_t(r.U32(b + 76) >> 16);
++      ti.instance_size = r.U32(b + 80);
++      if (ti.cfuncs) ReadFuncs(r, s, r.I32(b + 4), &ti);
++      lib->infos.push_back(std::move(ti));
++    }
++    return lib;
++  } catch (const Bad& b) {
++    *why = b.why;
++    return nullptr;
++  }
++}
++
++}  // namespace recomp::typelib
+diff --git a/src/runtime/hle/typelib.h b/src/runtime/hle/typelib.h
+new file mode 100644
+index 0000000..cb130ed
+--- /dev/null
++++ b/src/runtime/hle/typelib.h
+@@ -0,0 +1,53 @@
++#pragma once
++// Type libraries in the MSFT binary format (the .tlb files MIDL, MKTYPLIB
++// and Wine's CreateTypeLib2 write): a bounds-checked reader of what
++// ITypeLib/ITypeInfo basics need. Not read: variables, parameter types,
++// custom data, imported libraries; those methods are not provided.
++
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "runtime/hle/ddraw_types.h"
++
++namespace recomp::typelib {
++
++constexpr int kTkindEnum = 0, kTkindRecord = 1, kTkindModule = 2,
++              kTkindInterface = 3, kTkindDispatch = 4, kTkindCoclass = 5,
++              kTkindAlias = 6, kTkindUnion = 7;
++
++struct Func {
++  int32_t memid = 0;
++  std::string name;
++  std::vector<std::string> params;  // names, "" where the file has none
++};
++
++struct Info {
++  int kind = 0;
++  guest::GUID guid{};
++  std::string name, doc;
++  uint16_t cfuncs = 0, cvars = 0, cimpl = 0, vft_size = 0;
++  uint16_t major = 0, minor = 0, align = 0;
++  uint32_t flags = 0, instance_size = 0;
++  std::vector<Func> funcs;
++  uint32_t guest_object = 0;  // the ITypeInfo handed out, if still alive
++};
++
++constexpr uint16_t kLibFlagHasDiskImage = 8;
++
++struct Lib {
++  guest::GUID guid{};
++  uint32_t lcid = 0, help_context = 0;
++  int syskind = 1;
++  uint16_t major = 0, minor = 0, flags = 0;
++  std::string name, doc, helpfile, path;
++  std::vector<Info> infos;
++  uint32_t guest_object = 0;  // the ITypeLib handed out, if still alive
++};
++
++// Parses `file`; null with *why set if it is not a type library this
++// reader understands.
++std::shared_ptr<Lib> Parse(const std::vector<uint8_t>& file, std::string* why);
++
++}  // namespace recomp::typelib
+diff --git a/src/runtime/hle/typelib_com.cpp b/src/runtime/hle/typelib_com.cpp
+new file mode 100644
+index 0000000..ec4794e
+--- /dev/null
++++ b/src/runtime/hle/typelib_com.cpp
+@@ -0,0 +1,281 @@
++// oleaut32: the ITypeLib and ITypeInfo objects that LoadTypeLib returns.
++// Basics only: counts, kinds, attributes,
++// documentation and names. FUNCDESC/VARDESC, member lookup, Invoke and
++// ITypeInfo2/ITypeComp are not provided: their vtable slots are fatal and
++// named when called, rather than returning invented data.
++
++#include <fstream>
++#include <iterator>
++
++#include "runtime/hle/com.h"
++#include "runtime/hle/hle.h"
++#include "runtime/hle/kernel32_state.h"
++#include "runtime/hle/typelib_com.h"
++#include "runtime/log.h"
++
++namespace recomp::hle {
++namespace {
++
++using typelib::Info;
++using typelib::Lib;
++
++constexpr guest::GUID kIidIUnknown = {0, 0, 0, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
++constexpr guest::GUID kIidITypeLib = {0x00020402, 0, 0, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
++constexpr guest::GUID kIidITypeInfo = {0x00020401, 0, 0, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
++constexpr uint32_t kMemidNil = 0xFFFFFFFF;
++
++struct LibObj : com::Object {
++  std::shared_ptr<Lib> lib;
++};
++struct InfoObj : com::Object {
++  std::shared_ptr<Lib> lib;
++  size_t index = 0;
++};
++
++uint32_t LibVtable() {
++  return com::Vtable("oleaut32.dll", "ITypeLib",
++                     {"QueryInterface", "AddRef", "Release", "GetTypeInfoCount",
++                      "GetTypeInfo", "GetTypeInfoType", "GetTypeInfoOfGuid", "GetLibAttr",
++                      "GetTypeComp", "GetDocumentation", "IsName", "FindName",
++                      "ReleaseTLibAttr"});
++}
++uint32_t InfoVtable() {
++  return com::Vtable("oleaut32.dll", "ITypeInfo",
++                     {"QueryInterface", "AddRef", "Release", "GetTypeAttr", "GetTypeComp",
++                      "GetFuncDesc", "GetVarDesc", "GetNames", "GetRefTypeOfImplType",
++                      "GetImplTypeFlags", "GetIDsOfNames", "Invoke", "GetDocumentation",
++                      "GetDllEntry", "GetRefTypeInfo", "AddressOfMember", "CreateInstance",
++                      "GetMOPS", "GetContainingTypeLib", "ReleaseTypeAttr",
++                      "ReleaseFuncDesc", "ReleaseVarDesc"});
++}
++
++LibObj* LibObjOf(uint32_t self) { return dynamic_cast<LibObj*>(com::Lookup(self).get()); }
++InfoObj* InfoObjOf(uint32_t self) { return dynamic_cast<InfoObj*>(com::Lookup(self).get()); }
++
++// The ITypeInfo for type `index`: the one handed out before while it is
++// alive (as Windows does), else a new one.
++uint32_t WrapInfo(const std::shared_ptr<Lib>& lib, size_t index) {
++  Info& ti = lib->infos[index];
++  if (ti.guest_object && com::Lookup(ti.guest_object)) {
++    com::AddRef(ti.guest_object);
++    return ti.guest_object;
++  }
++  auto o = std::make_shared<InfoObj>();
++  o->lib = lib;
++  o->index = index;
++  return ti.guest_object = com::Publish(o, InfoVtable());
++}
++
++// Stores a BSTR copy of `s` (NULL for an empty one) at guest out, if out.
++void PutBstr(uint32_t out, const std::string& s) {
++  if (!out) return;
++  Wr32(out, s.empty() ? 0 : com::AllocBstr(std::u16string(s.begin(), s.end())));
++}
++
++uint32_t Qi(uint32_t self, uint32_t iid, uint32_t out, const guest::GUID& own) {
++  if (com::GuidEq(iid, kIidIUnknown) || com::GuidEq(iid, own)) {
++    com::AddRef(self);
++    Wr32(out, self);
++    return 0;
++  }
++  Wr32(out, 0);
++  return com::kE_NOINTERFACE;
++}
++
++}  // namespace
++
++namespace tlb {
++
++uint32_t LoadFile(const std::string& guest_path, std::shared_ptr<Lib>* lib) {
++  std::ifstream f(HostPath(guest_path), std::ios::binary);
++  if (!f) return kTypeECantLoadLibrary;
++  std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), {});
++  std::string why;
++  *lib = typelib::Parse(bytes, &why);
++  if (!*lib) {
++    WarnF("LoadTypeLib(%s): %s\n", guest_path.c_str(), why.c_str());
++    return kTypeECantLoadLibrary;
++  }
++  (*lib)->path = guest_path;
++  (*lib)->flags |= typelib::kLibFlagHasDiskImage;  // a library loaded from a file
++  return 0;
++}
++
++uint32_t WrapLib(const std::shared_ptr<Lib>& lib) {
++  if (lib->guest_object && com::Lookup(lib->guest_object)) {
++    com::AddRef(lib->guest_object);
++    return lib->guest_object;
++  }
++  auto o = std::make_shared<LibObj>();
++  o->lib = lib;
++  return lib->guest_object = com::Publish(o, LibVtable());
++}
++
++std::shared_ptr<Lib> LibOf(uint32_t itypelib) {
++  LibObj* o = LibObjOf(itypelib);
++  return o ? o->lib : nullptr;
++}
++
++}  // namespace tlb
++
++namespace {
++
++// ---- ITypeLib ----------------------------------------------------------------
++
++HLE_NAMED("oleaut32.dll", "ITypeLib::QueryInterface", TL_QueryInterface, 3) {
++  return Qi(Arg(c, 0), Arg(c, 1), Arg(c, 2), kIidITypeLib);
++}
++HLE_NAMED("oleaut32.dll", "ITypeLib::AddRef", TL_AddRef, 1) { return com::AddRef(Arg(c, 0)); }
++HLE_NAMED("oleaut32.dll", "ITypeLib::Release", TL_Release, 1) { return com::Release(Arg(c, 0)); }
++
++HLE_NAMED("oleaut32.dll", "ITypeLib::GetTypeInfoCount", TL_GetTypeInfoCount, 1) {
++  return uint32_t(LibObjOf(Arg(c, 0))->lib->infos.size());
++}
++
++// (this, index, ppTInfo)
++HLE_NAMED("oleaut32.dll", "ITypeLib::GetTypeInfo", TL_GetTypeInfo, 3) {
++  auto& lib = LibObjOf(Arg(c, 0))->lib;
++  const uint32_t out = Arg(c, 2);
++  if (Arg(c, 1) >= lib->infos.size()) return tlb::kTypeEElementNotFound;
++  Wr32(out, WrapInfo(lib, Arg(c, 1)));
++  return 0;
++}
++
++// (this, index, pTKind)
++HLE_NAMED("oleaut32.dll", "ITypeLib::GetTypeInfoType", TL_GetTypeInfoType, 3) {
++  auto& lib = LibObjOf(Arg(c, 0))->lib;
++  if (Arg(c, 1) >= lib->infos.size()) return tlb::kTypeEElementNotFound;
++  Wr32(Arg(c, 2), uint32_t(lib->infos[Arg(c, 1)].kind));
++  return 0;
++}
++
++// (this, guid, ppTInfo)
++HLE_NAMED("oleaut32.dll", "ITypeLib::GetTypeInfoOfGuid", TL_GetTypeInfoOfGuid, 3) {
++  auto& lib = LibObjOf(Arg(c, 0))->lib;
++  Wr32(Arg(c, 2), 0);
++  for (size_t i = 0; i < lib->infos.size(); i++)
++    if (com::GuidEq(Arg(c, 1), lib->infos[i].guid)) {
++      Wr32(Arg(c, 2), WrapInfo(lib, i));
++      return 0;
++    }
++  return tlb::kTypeEElementNotFound;
++}
++
++// (this, ppTLibAttr): TLIBATTR is guid, lcid, syskind, major, minor, flags.
++HLE_NAMED("oleaut32.dll", "ITypeLib::GetLibAttr", TL_GetLibAttr, 2) {
++  const Lib& lib = *LibObjOf(Arg(c, 0))->lib;
++  const uint32_t a = HeapAllocProcess(32, true);
++  std::memcpy(GPtr(a), &lib.guid, 16);
++  Wr32(a + 16, lib.lcid);
++  Wr32(a + 20, uint32_t(lib.syskind));
++  Wr16(a + 24, lib.major);
++  Wr16(a + 26, lib.minor);
++  Wr16(a + 28, lib.flags);
++  Wr32(Arg(c, 1), a);
++  return 0;
++}
++HLE_NAMED("oleaut32.dll", "ITypeLib::ReleaseTLibAttr", TL_ReleaseTLibAttr, 2) {
++  if (Arg(c, 1)) HeapFreeProcess(Arg(c, 1));
++  return 0;
++}
++
++// (this, index, pBstrName, pBstrDocString, pdwHelpContext, pBstrHelpFile):
++// index -1 is the library itself.
++HLE_NAMED("oleaut32.dll", "ITypeLib::GetDocumentation", TL_GetDocumentation, 6) {
++  const Lib& lib = *LibObjOf(Arg(c, 0))->lib;
++  const int32_t index = int32_t(Arg(c, 1));
++  if (index != -1 && uint32_t(index) >= lib.infos.size()) return tlb::kTypeEElementNotFound;
++  const bool whole = index == -1;
++  PutBstr(Arg(c, 2), whole ? lib.name : lib.infos[size_t(index)].name);
++  PutBstr(Arg(c, 3), whole ? lib.doc : lib.infos[size_t(index)].doc);
++  if (Arg(c, 4)) Wr32(Arg(c, 4), whole ? lib.help_context : 0);
++  PutBstr(Arg(c, 5), lib.helpfile);
++  return 0;
++}
++
++// ---- ITypeInfo ---------------------------------------------------------------
++
++HLE_NAMED("oleaut32.dll", "ITypeInfo::QueryInterface", TI_QueryInterface, 3) {
++  return Qi(Arg(c, 0), Arg(c, 1), Arg(c, 2), kIidITypeInfo);
++}
++HLE_NAMED("oleaut32.dll", "ITypeInfo::AddRef", TI_AddRef, 1) { return com::AddRef(Arg(c, 0)); }
++HLE_NAMED("oleaut32.dll", "ITypeInfo::Release", TI_Release, 1) {
++  InfoObj* o = InfoObjOf(Arg(c, 0));
++  auto lib = o->lib;
++  const size_t index = o->index;
++  const uint32_t left = com::Release(Arg(c, 0));
++  if (!left) lib->infos[index].guest_object = 0;
++  return left;
++}
++
++// (this, ppTypeAttr): the 76-byte TYPEATTR of a 32-bit guest.
++HLE_NAMED("oleaut32.dll", "ITypeInfo::GetTypeAttr", TI_GetTypeAttr, 2) {
++  InfoObj* o = InfoObjOf(Arg(c, 0));
++  const Info& ti = o->lib->infos[o->index];
++  const uint32_t a = HeapAllocProcess(76, true);
++  std::memcpy(GPtr(a), &ti.guid, 16);
++  Wr32(a + 16, o->lib->lcid);
++  Wr32(a + 24, kMemidNil);  // memidConstructor
++  Wr32(a + 28, kMemidNil);  // memidDestructor
++  Wr32(a + 36, ti.instance_size);
++  Wr32(a + 40, uint32_t(ti.kind));
++  Wr16(a + 44, ti.cfuncs);
++  Wr16(a + 46, ti.cvars);
++  Wr16(a + 48, ti.cimpl);
++  Wr16(a + 50, ti.vft_size);
++  Wr16(a + 52, ti.align);
++  Wr16(a + 54, uint16_t(ti.flags));
++  Wr16(a + 56, ti.major);
++  Wr16(a + 58, ti.minor);
++  Wr32(Arg(c, 1), a);
++  return 0;
++}
++HLE_NAMED("oleaut32.dll", "ITypeInfo::ReleaseTypeAttr", TI_ReleaseTypeAttr, 2) {
++  if (Arg(c, 1)) HeapFreeProcess(Arg(c, 1));
++  return 0;
++}
++
++// (this, memid, rgBstrNames, cMaxNames, pcNames): the member's name, then
++// its parameters'.
++HLE_NAMED("oleaut32.dll", "ITypeInfo::GetNames", TI_GetNames, 5) {
++  InfoObj* o = InfoObjOf(Arg(c, 0));
++  const Info& ti = o->lib->infos[o->index];
++  const typelib::Func* fn = nullptr;
++  for (const typelib::Func& f : ti.funcs)
++    if (f.memid == int32_t(Arg(c, 1))) fn = &f;
++  if (!fn) return tlb::kTypeEElementNotFound;
++  std::vector<std::string> names{fn->name};
++  names.insert(names.end(), fn->params.begin(), fn->params.end());
++  const uint32_t n = std::min<uint32_t>(uint32_t(Arg(c, 3)), uint32_t(names.size()));
++  for (uint32_t i = 0; i < n; i++) PutBstr(Arg(c, 2) + 4 * i, names[i]);
++  Wr32(Arg(c, 4), n);
++  return 0;
++}
++
++// (this, memid, pBstrName, pBstrDocString, pdwHelpContext, pBstrHelpFile):
++// memid -1 is the type itself.
++HLE_NAMED("oleaut32.dll", "ITypeInfo::GetDocumentation", TI_GetDocumentation, 6) {
++  InfoObj* o = InfoObjOf(Arg(c, 0));
++  const Info& ti = o->lib->infos[o->index];
++  const bool whole = Arg(c, 1) == kMemidNil;
++  const typelib::Func* fn = nullptr;
++  for (const typelib::Func& f : ti.funcs)
++    if (f.memid == int32_t(Arg(c, 1))) fn = &f;
++  if (!whole && !fn) return tlb::kTypeEElementNotFound;
++  PutBstr(Arg(c, 2), whole ? ti.name : fn->name);
++  PutBstr(Arg(c, 3), whole ? ti.doc : std::string());
++  if (Arg(c, 4)) Wr32(Arg(c, 4), 0);
++  PutBstr(Arg(c, 5), whole ? o->lib->helpfile : std::string());
++  return 0;
++}
++
++// (this, ppTLB, pIndex)
++HLE_NAMED("oleaut32.dll", "ITypeInfo::GetContainingTypeLib", TI_GetContainingTypeLib, 3) {
++  InfoObj* o = InfoObjOf(Arg(c, 0));
++  if (Arg(c, 1)) Wr32(Arg(c, 1), tlb::WrapLib(o->lib));
++  if (Arg(c, 2)) Wr32(Arg(c, 2), uint32_t(o->index));
++  return 0;
++}
++
++}  // namespace
++}  // namespace recomp::hle
+diff --git a/src/runtime/hle/typelib_com.h b/src/runtime/hle/typelib_com.h
+new file mode 100644
+index 0000000..631d362
+--- /dev/null
++++ b/src/runtime/hle/typelib_com.h
+@@ -0,0 +1,35 @@
++#pragma once
++// oleaut32 type library objects (ITypeLib, ITypeInfo) over the reader in
++// typelib.h, shared by the API handlers (typelib_com.cpp) and the registry
++// side (typelib_registry.cpp).
++
++#include <memory>
++#include <string>
++
++#include "runtime/hle/typelib.h"
++
++namespace recomp::hle::tlb {
++
++constexpr uint32_t kTypeELibNotRegistered = 0x8002801D,
++                   kTypeECantLoadLibrary = 0x80029C4A,
++                   kTypeEElementNotFound = 0x8002802B,
++                   kTypeEInvalidState = 0x80028029;
++
++// Loads and parses the type library file at a guest path. 0 or the
++// HRESULT LoadTypeLib returns (TYPE_E_CANTLOADLIBRARY).
++uint32_t LoadFile(const std::string& guest_path, std::shared_ptr<typelib::Lib>* lib);
++// A guest ITypeLib for `lib` (reference count 1 more than before).
++uint32_t WrapLib(const std::shared_ptr<typelib::Lib>& lib);
++// The library behind a guest ITypeLib; null if it is not ours.
++std::shared_ptr<typelib::Lib> LibOf(uint32_t itypelib);
++
++// Registry side (typelib_registry.cpp).
++// Registers `lib` (HKCR\TypeLib and the Interface keys of its interfaces).
++void Register(const typelib::Lib& lib, const std::string& path,
++              const std::string& help_dir);
++// The registered file of {guid} version >= major.minor (same major), or ""
++// with *hr set (TYPE_E_LIBNOTREGISTERED).
++std::string RegisteredPath(uint32_t guid_va, uint16_t major, uint16_t minor,
++                           uint32_t lcid, uint32_t* hr, unsigned* found_minor = nullptr);
++
++}  // namespace recomp::hle::tlb
+diff --git a/src/runtime/hle/typelib_registry.cpp b/src/runtime/hle/typelib_registry.cpp
+new file mode 100644
+index 0000000..7181f93
+--- /dev/null
++++ b/src/runtime/hle/typelib_registry.cpp
+@@ -0,0 +1,196 @@
++// oleaut32: type library registration (HKCR\TypeLib, HKCR\Interface) and
++// LoadRegTypeLib. Registered paths are the guest's own.
++
++#include <cstdio>
++
++#include "runtime/hle/com.h"
++#include "runtime/hle/hle.h"
++#include "runtime/hle/kernel32_state.h"
++#include "runtime/hle/registry.h"
++#include "runtime/hle/typelib_com.h"
++#include "runtime/hle/win32.h"
++#include "runtime/log.h"
++
++namespace recomp::hle {
++namespace tlb {
++namespace {
++
++constexpr uint32_t kTypeFlagDual = 0x40, kTypeFlagOleAutomation = 0x100;
++const char kPsOleAutomation[] = "{00020424-0000-0000-C000-000000000046}";
++
++std::string Guid(const guest::GUID& g) {
++  const uint32_t p = HeapAllocProcess(16, false);
++  std::memcpy(GPtr(p), &g, 16);
++  std::string s = com::GuidString(p);
++  HeapFreeProcess(p);
++  return s;
++}
++
++std::string Hex(unsigned v) {
++  char b[16];
++  std::snprintf(b, sizeof b, "%x", v);
++  return b;
++}
++
++std::string VersionKey(const std::string& libkey, unsigned major, unsigned minor) {
++  return libkey + "\\" + Hex(major) + "." + Hex(minor);
++}
++
++}  // namespace
++
++void Register(const typelib::Lib& lib, const std::string& path,
++              const std::string& help_dir) {
++  namespace reg = registry;
++  const std::string libkey = "hkcr\\typelib\\" + Guid(lib.guid);
++  const std::string ver = VersionKey(libkey, lib.major, lib.minor);
++  reg::WriteString(ver, "", lib.doc.empty() ? lib.name : lib.doc);
++  reg::WriteString(ver + "\\" + Hex(lib.lcid & 0xffff) + "\\win32", "", path);
++  reg::WriteString(ver + "\\flags", "",
++                   Hex(lib.flags & ~typelib::kLibFlagHasDiskImage));
++  std::string dir = help_dir;
++  if (dir.empty()) dir = path.substr(0, path.find_last_of("\\/") == std::string::npos
++                                           ? 0 : path.find_last_of("\\/"));
++  reg::WriteString(ver + "\\helpdir", "", dir);
++  for (const typelib::Info& ti : lib.infos) {
++    // Like Wine, only automation-compatible interfaces get an Interface key.
++    const bool automation = ti.flags & (kTypeFlagDual | kTypeFlagOleAutomation);
++    if (ti.kind != typelib::kTkindDispatch &&
++        !(ti.kind == typelib::kTkindInterface && automation))
++      continue;
++    const std::string key = "hkcr\\interface\\" + Guid(ti.guid);
++    reg::WriteString(key, "", ti.name);
++    if (ti.flags & (kTypeFlagDual | kTypeFlagOleAutomation))
++      reg::WriteString(key + "\\proxystubclsid32", "", kPsOleAutomation);
++    reg::WriteString(key + "\\typelib", "", Guid(lib.guid));
++    reg::WriteString(key + "\\typelib", "version",
++                     Hex(lib.major) + "." + Hex(lib.minor));
++  }
++}
++
++std::string RegisteredPath(uint32_t guid_va, uint16_t major, uint16_t minor,
++                           uint32_t lcid, uint32_t* hr, unsigned* found_minor) {
++  const std::string libkey = "hkcr\\typelib\\" + com::GuidString(guid_va);
++  // The best registered version: same major, minor not below the request.
++  int best = -1;
++  for (const std::string& sub : registry::ListSubKeys(libkey)) {
++    unsigned maj = 0, min = 0;
++    if (std::sscanf(sub.c_str(), "%x.%x", &maj, &min) == 2 && maj == major && min >= minor &&
++        int(min) > best)
++      best = int(min);
++  }
++  *hr = kTypeELibNotRegistered;
++  if (best < 0) return {};
++  const std::string ver = VersionKey(libkey, major, unsigned(best));
++  if (found_minor) *found_minor = unsigned(best);
++  // The language, its primary language, then neutral.
++  for (uint32_t l : {lcid & 0xffff, lcid & 0x3ff, 0u}) {
++    std::string path;
++    if (registry::ReadString(ver + "\\" + Hex(l) + "\\win32", "", &path)) {
++      *hr = 0;
++      return path;
++    }
++  }
++  return {};
++}
++
++}  // namespace tlb
++
++namespace {
++
++// Registered paths may end in "\<n>" (a resource index): only files here.
++std::string PlainPath(std::string p) {
++  const size_t slash = p.find_last_of('\\');
++  const size_t dot = p.find_last_of('.');
++  if (dot != std::string::npos && slash != std::string::npos && dot < slash &&
++      p.find_first_not_of("0123456789", slash + 1) == std::string::npos)
++    p.erase(slash);
++  return p;
++}
++
++// (szFile, pptlib)
++HLE_NAMED("oleaut32.dll", "#161", LoadTypeLib, 2) {
++  std::shared_ptr<typelib::Lib> lib;
++  Wr32(Arg(c, 1), 0);
++  if (uint32_t hr = tlb::LoadFile(NarrowPath(GWStr(Arg(c, 0))), &lib)) return hr;
++  Wr32(Arg(c, 1), tlb::WrapLib(lib));
++  return 0;
++}
++static OrdinalName n161{"oleaut32.dll", "LoadTypeLib", 161};
++
++// (szFile, regkind, pptlib): REGKIND_DEFAULT (0), REGISTER (1), NONE (2).
++HLE_NAMED("oleaut32.dll", "#183", LoadTypeLibEx, 3) {
++  std::shared_ptr<typelib::Lib> lib;
++  Wr32(Arg(c, 2), 0);
++  const std::string path = NarrowPath(GWStr(Arg(c, 0)));
++  if (uint32_t hr = tlb::LoadFile(path, &lib)) return hr;
++  if (Arg(c, 1) == 1) tlb::Register(*lib, path, "");
++  Wr32(Arg(c, 2), tlb::WrapLib(lib));
++  return 0;
++}
++static OrdinalName n183{"oleaut32.dll", "LoadTypeLibEx", 183};
++
++// (rguid, wVerMajor, wVerMinor, lcid, pptlib)
++HLE_NAMED("oleaut32.dll", "#162", LoadRegTypeLib, 5) {
++  uint32_t hr = 0;
++  Wr32(Arg(c, 4), 0);
++  const std::string path = tlb::RegisteredPath(Arg(c, 0), uint16_t(Arg(c, 1)),
++                                               uint16_t(Arg(c, 2)), uint32_t(Arg(c, 3)), &hr);
++  if (hr) return hr;
++  std::shared_ptr<typelib::Lib> lib;
++  if (uint32_t err = tlb::LoadFile(PlainPath(path), &lib)) return err;
++  Wr32(Arg(c, 4), tlb::WrapLib(lib));
++  return 0;
++}
++static OrdinalName n162{"oleaut32.dll", "LoadRegTypeLib", 162};
++
++// (rguid, wVerMajor, wVerMinor, lcid, lpbstrPathName)
++HLE_NAMED("oleaut32.dll", "#164", QueryPathOfRegTypeLib, 5) {
++  uint32_t hr = 0;
++  const std::string path = tlb::RegisteredPath(Arg(c, 0), uint16_t(Arg(c, 1)),
++                                               uint16_t(Arg(c, 2)), uint32_t(Arg(c, 3)), &hr);
++  if (hr) return hr;
++  const std::string plain = PlainPath(path);
++  Wr32(Arg(c, 4), com::AllocBstr(std::u16string(plain.begin(), plain.end())));
++  return 0;
++}
++static OrdinalName n164{"oleaut32.dll", "QueryPathOfRegTypeLib", 164};
++
++// (ptlib, szFullPath, szHelpDir)
++HLE_NAMED("oleaut32.dll", "#163", RegisterTypeLib, 3) {
++  auto lib = tlb::LibOf(Arg(c, 0));
++  if (!lib) return com::kE_NOINTERFACE;
++  tlb::Register(*lib, NarrowPath(GWStr(Arg(c, 1))),
++                Arg(c, 2) ? NarrowPath(GWStr(Arg(c, 2))) : std::string());
++  return 0;
++}
++static OrdinalName n163{"oleaut32.dll", "RegisterTypeLib", 163};
++
++// (libID, wVerMajor, wVerMinor, lcid, syskind): removes the registration
++// and the Interface keys of the library's interfaces.
++HLE_NAMED("oleaut32.dll", "#186", UnRegisterTypeLib, 5) {
++  uint32_t hr = 0;
++  unsigned found = 0;
++  const uint16_t major = uint16_t(Arg(c, 1)), minor = uint16_t(Arg(c, 2));
++  const std::string path =
++      tlb::RegisteredPath(Arg(c, 0), major, minor, uint32_t(Arg(c, 3)), &hr, &found);
++  if (hr) return hr;
++  std::shared_ptr<typelib::Lib> lib;
++  if (!tlb::LoadFile(PlainPath(path), &lib)) {
++    for (const typelib::Info& ti : lib->infos) {
++      const uint32_t p = HeapAllocProcess(16, false);
++      std::memcpy(GPtr(p), &ti.guid, 16);
++      registry::DeleteTree("hkcr\\interface\\" + com::GuidString(p));
++      HeapFreeProcess(p);
++    }
++  }
++  const std::string libkey = "hkcr\\typelib\\" + com::GuidString(Arg(c, 0));
++  char ver[24];
++  std::snprintf(ver, sizeof ver, "\\%x.%x", unsigned(major), found);
++  registry::DeleteTree(libkey + ver);
++  if (registry::ListSubKeys(libkey).empty()) registry::DeleteTree(libkey);
++  return 0;
++}
++static OrdinalName n186{"oleaut32.dll", "UnRegisterTypeLib", 186};
++
++}  // namespace
++}  // namespace recomp::hle

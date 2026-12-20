@@ -11,6 +11,7 @@
 Import libraries come from the linker (--out-implib) or dlltool .def files.
 Needs `python -m ziglang` in local/venv. Usage: build.py
 """
+import glob
 import os
 import sys
 
@@ -76,12 +77,21 @@ def main():
   exe = f"{OUT}/interop.exe"
   fx.run(fx.ZIG + fx.X86 + [os.path.join(HERE, "imp_main.c"),
                             os.path.join(HERE, "grp_com.c"),
+                            os.path.join(HERE, "grp_tlb.c"),
                             os.path.join(fx.HERE, "rt.c"), *libs, "-o", exe,
                             "-nostdlib", "-lkernel32",
-                            "-lole32", "-Wl,--entry=interop_start", "-Wl,--subsystem,console",
+                            "-lole32", "-ladvapi32", "-Wl,--entry=interop_start", "-Wl,--subsystem,console",
                             "-Wl,--no-dynamicbase", "-Wl,--image-base=0x400000"])
   fx.strip_relocs(exe)
   open(f"{OUT}/interop.manifest", "w").write("")
+  # Wine-only helper that writes isrv.tlb (regress.py --refresh runs it).
+  inc = glob.glob(os.path.join(fx.ROOT, "local/venv/lib/python*/site-packages/"
+                               "ziglang/lib/libc/include/any-windows-any"))[0]
+  fx.run(fx.ZIG + fx.X86 + ["-isystem", inc, os.path.join(HERE, "tlbgen.c"), "-o",
+                            f"{OUT}/tlbgen.exe", "-nostdlib", "-lkernel32",
+                            "-lole32", "-loleaut32",
+                            "-Wl,--entry=tlbgen_start", "-Wl,--subsystem,console",
+                            "-Wl,--no-dynamicbase"])
 
 
 if __name__ == "__main__":

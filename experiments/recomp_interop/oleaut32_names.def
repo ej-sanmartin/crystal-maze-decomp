@@ -8,3 +8,6 @@ EXPORTS
   VariantInit@4
   VariantClear@4
   VariantCopy@8
+  LoadRegTypeLib@20
+  QueryPathOfRegTypeLib@20
+  LoadTypeLib@8

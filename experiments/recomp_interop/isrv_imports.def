@@ -3,3 +3,6 @@ EXPORTS
   SysAllocStringLen@8 @4 NONAME
   SysStringLen@4 @7 NONAME
   VariantClear@4 @9 NONAME
+  LoadTypeLib@8 @161 NONAME
+  RegisterTypeLib@12 @163 NONAME
+  UnRegisterTypeLib@20 @186 NONAME

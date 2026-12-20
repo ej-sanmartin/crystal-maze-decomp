@@ -43,5 +43,38 @@ typedef struct {
 } IClassFactoryVtbl;
 typedef struct { const IClassFactoryVtbl* vt; } IClassFactory_;
 
+// ITypeLib (13 methods) and ITypeInfo (22): the slots the fixture calls.
+typedef struct {
+  int32_t (WINAPI_* QueryInterface)(void*, const GUID_*, void**);
+  uint32_t (WINAPI_* AddRef)(void*);
+  uint32_t (WINAPI_* Release)(void*);
+  uint32_t (WINAPI_* GetTypeInfoCount)(void*);
+  int32_t (WINAPI_* GetTypeInfo)(void*, uint32_t, void**);
+  int32_t (WINAPI_* GetTypeInfoType)(void*, uint32_t, int32_t*);
+  int32_t (WINAPI_* GetTypeInfoOfGuid)(void*, const GUID_*, void**);
+  int32_t (WINAPI_* GetLibAttr)(void*, uint8_t**);
+  void* GetTypeComp;
+  int32_t (WINAPI_* GetDocumentation)(void*, int32_t, BSTR_*, BSTR_*, uint32_t*, BSTR_*);
+  void* IsName;
+  void* FindName;
+  void (WINAPI_* ReleaseTLibAttr)(void*, uint8_t*);
+} ITypeLibVtbl;
+typedef struct {
+  int32_t (WINAPI_* QueryInterface)(void*, const GUID_*, void**);
+  uint32_t (WINAPI_* AddRef)(void*);
+  uint32_t (WINAPI_* Release)(void*);
+  int32_t (WINAPI_* GetTypeAttr)(void*, uint8_t**);
+  void* GetTypeComp, *GetFuncDesc, *GetVarDesc;
+  int32_t (WINAPI_* GetNames)(void*, int32_t, BSTR_*, uint32_t, uint32_t*);
+  void* GetRefTypeOfImplType, *GetImplTypeFlags, *GetIDsOfNames, *Invoke;
+  int32_t (WINAPI_* GetDocumentation)(void*, int32_t, BSTR_*, BSTR_*, uint32_t*, BSTR_*);
+  void* GetDllEntry, *GetRefTypeInfo, *AddressOfMember, *CreateInstance, *GetMOPS;
+  int32_t (WINAPI_* GetContainingTypeLib)(void*, void**, uint32_t*);
+  void (WINAPI_* ReleaseTypeAttr)(void*, uint8_t*);
+  void* ReleaseFuncDesc, *ReleaseVarDesc;
+} ITypeInfoVtbl;
+typedef struct { const ITypeLibVtbl* vt; } ITypeLib_;
+typedef struct { const ITypeInfoVtbl* vt; } ITypeInfo_;
+
 #define PROGID_INTEROP "Interop.Server.1"
 #endif  // COM_IDS_H_

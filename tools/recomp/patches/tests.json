@@ -116,6 +116,12 @@
       "min": 57
     },
     {
+      "match": "type-library",
+      "suite": "interop",
+      "kernels": "com_t[li]_.*",
+      "min": 50
+    },
+    {
       "match": "bind-imports-between-lifted",
       "suite": "native",
       "kernels": "smoke",

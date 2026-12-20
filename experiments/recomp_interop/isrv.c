@@ -12,6 +12,9 @@ IMPORT void WINAPI_ CoTaskMemFree(void*);
 IMPORT BSTR_ WINAPI_ SysAllocStringLen(const WCHAR_*, uint32_t);
 IMPORT uint32_t WINAPI_ SysStringLen(BSTR_);
 IMPORT int32_t WINAPI_ VariantClear(VARIANT_*);
+IMPORT int32_t WINAPI_ LoadTypeLib(const WCHAR_*, void**);
+IMPORT int32_t WINAPI_ RegisterTypeLib(void*, const WCHAR_*, const WCHAR_*);
+IMPORT int32_t WINAPI_ UnRegisterTypeLib(const GUID_*, uint16_t, uint16_t, uint32_t, int32_t);
 IMPORT DWORD_ WINAPI_ GetModuleFileNameA(void*, char*, DWORD_);
 IMPORT DWORD_ WINAPI_ RegCreateKeyExA(void*, const char*, DWORD_, char*, DWORD_, DWORD_,
                                       void*, void**, DWORD_*);
@@ -153,7 +156,27 @@ static int set_value(const char* key, const char* name, const char* value) {
   RegCloseKey(h);
   return bad;
 }
-// Writes the class registration (CLSID, InprocServer32, ProgID).
+// Registers isrv.tlb (next to the DLL) the way ATL servers do.
+static int register_typelib(const char* dll_path) {
+  WCHAR_ wide[260];
+  uint32_t n = 0;
+  while (dll_path[n] && n < 255) {
+    wide[n] = (WCHAR_)(uint8_t)dll_path[n];
+    n++;
+  }
+  wide[n] = 0;
+  if (n < 3) return 1;
+  wide[n - 3] = 't';
+  wide[n - 2] = 'l';
+  wide[n - 1] = 'b';
+  struct { const void* qi; const void* addref; uint32_t (WINAPI_* release)(void*); }** tl = 0;
+  if (LoadTypeLib(wide, (void**)&tl)) return 1;
+  int bad = RegisterTypeLib(tl, wide, 0) != 0;
+  (*tl)->release(tl);
+  return bad;
+}
+// Writes the class registration (CLSID, InprocServer32, ProgID) and the
+// type library.
 EXPORT int32_t WINAPI_ DllRegisterServer(void) {
   char id[40], key[160], path[260];
   clsid_string(id);
@@ -170,6 +193,7 @@ EXPORT int32_t WINAPI_ DllRegisterServer(void) {
   bad |= set_value(PROGID_INTEROP, 0, "Interop Server");
   cat(key, PROGID_INTEROP, "\\CLSID");
   bad |= set_value(key, 0, id);
+  bad |= register_typelib(path);
   return bad ? (int32_t)0x80004005 : 0;
 }
 EXPORT int32_t WINAPI_ DllUnregisterServer(void) {
@@ -181,6 +205,7 @@ EXPORT int32_t WINAPI_ DllUnregisterServer(void) {
   RegDeleteKeyA((void*)0x80000000, base);
   cat(key, PROGID_INTEROP, "\\CLSID"); RegDeleteKeyA((void*)0x80000000, key);
   RegDeleteKeyA((void*)0x80000000, PROGID_INTEROP);
+  UnRegisterTypeLib(&LIBID_Interop, 1, 0, 0, 1);  // SYS_WIN32
   return 0;
 }
 int WINAPI_ mod_entry(void* h, uint32_t reason, void* r) {

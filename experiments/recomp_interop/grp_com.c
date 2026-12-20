@@ -44,6 +44,9 @@ static const WCHAR_ kBraced[] = {'{', '7', 'A', '3', 'B', '1', 'C', '2', '0', '-
                                  '-', '0', 'B', '2', 'C', '3', 'D', '4', 'E', '5', 'F', '6',
                                  '0', '}', 0};
 
+void run_typelib(void*);
+void run_typelib_unregistered(void);
+
 static void run_init(void) {
   void* p = (void*)0xdeadbeef;
   emit("com_cci_uninit", 0, (uint32_t)CoCreateInstance(&CLSID_Interop, 0, CTX_INPROC,
@@ -87,6 +90,7 @@ static void run_registered(void) {
   emit("com_clsid_to_progid", hr, hr ? 0 : wfnv(back, 16), 16);
   if (back) CoTaskMemFree(back);
 
+  run_typelib(lib);
   emit("com_cci_local_only", 0, (uint32_t)CoCreateInstance(&CLSID_Interop, 0, CTX_LOCAL,
                                                           &IID_IInterop, &p), 8);
   IInterop* o = 0;
@@ -170,6 +174,7 @@ static void run_registered(void) {
   emit("com_can_unload_idle", 0, (uint32_t)can_unload(), 8);  // S_OK
 
   emit("com_unregister", 0, (uint32_t)unreg(), 8);
+  run_typelib_unregistered();
   emit("com_cci_unregistered", 0, (uint32_t)CoCreateInstance(&CLSID_Interop, 0, CTX_INPROC,
                                                             &IID_IInterop, &bad), 8);
   CoUninitialize();
