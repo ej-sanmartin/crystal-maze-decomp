@@ -1,0 +1,89 @@
+{
+ "comment": "Inputs of the compatibility census. Paths are under local/ (gitignored). `meta_only` modules are described from PE headers and tables only (protection layer: documented, never analysed or altered).",
+ "ghidra_export_root": "local/analysis/ghidra_export",
+ "observed_log": "local/run/logs/launch.log",
+ "wine_summary": "local/analysis/wine_trace/run1_summary.json",
+ "fixtures": [
+  "local/lift/fix_all.exe",
+  "local/regfix/reg_all.exe",
+  "local/regfix/regdll_a.dll",
+  "local/regfix/regdll_b.dll",
+  "local/synth/synth.exe",
+  "local/synth/synth_geo.dll",
+  "local/synth/synth_io.dll"
+ ],
+ "modules": [
+  {
+   "name": "Maze.exe",
+   "path": "local/analysis/unpacked/Maze_unpacked.exe",
+   "ghidra": "Maze_unpacked.exe",
+   "role": "exe"
+  },
+  {
+   "name": "webdriver.dll",
+   "path": "local/original/Crystal Maze/WebDriver/webdriver.dll",
+   "ghidra": "webdriver.dll"
+  },
+  {
+   "name": "wdengine.dll",
+   "path": "local/original/Crystal Maze/WebDriver/wdengine.dll",
+   "ghidra": "wdengine.dll"
+  },
+  {
+   "name": "actorobject.dll",
+   "path": "local/original/Crystal Maze/WebDriver/actorobject.dll",
+   "ghidra": "actorobject.dll"
+  },
+  {
+   "name": "ObjectBundle.dll",
+   "path": "local/original/Crystal Maze/WebDriver/ObjectBundle.dll",
+   "ghidra": "ObjectBundle.dll"
+  },
+  {
+   "name": "Sound.dll",
+   "path": "local/original/Crystal Maze/WebDriver/Sound.dll",
+   "ghidra": "Sound.dll"
+  },
+  {
+   "name": "dx7drv.dll",
+   "path": "local/original/Crystal Maze/WebDriver/dx7drv.dll",
+   "ghidra": "dx7drv.dll"
+  },
+  {
+   "name": "dx5drv.dll",
+   "path": "local/original/Crystal Maze/WebDriver/dx5drv.dll",
+   "ghidra": "dx5drv.dll"
+  },
+  {
+   "name": "SaveFileDLL.dll",
+   "path": "local/original/Crystal Maze/SaveFileDLL.dll",
+   "ghidra": "SaveFileDLL.dll"
+  },
+  {
+   "name": "msvcp71.dll",
+   "path": "local/original/Crystal Maze/msvcp71.dll",
+   "meta_only": true
+  },
+  {
+   "name": "msvcr71.dll",
+   "path": "local/original/Crystal Maze/msvcr71.dll",
+   "meta_only": true
+  },
+  {
+   "name": "GDF.dll",
+   "path": "local/original/Crystal Maze/GDF.dll",
+   "meta_only": true
+  },
+  {
+   "name": "wtap.dll",
+   "path": "local/original/Crystal Maze/wtap.dll",
+   "meta_only": true
+  }
+ ],
+ "priority_notes": {
+  "dx5drv.dll": {
+   "priority_cap": "P3",
+   "reason": "loaded, unloaded and reloaded; no device traffic through it was seen (docs/RUNTIME_OBSERVATIONS.md)"
+  }
+ }
+}
