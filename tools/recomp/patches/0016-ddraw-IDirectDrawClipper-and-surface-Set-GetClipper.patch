@@ -1,0 +1,310 @@
+From 158b511613f1475b2ea8d04d180e5b2a0fd99514 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Sun, 20 Dec 2026 00:58:00 -0500
+Subject: [PATCH 16/16] ddraw: IDirectDrawClipper and surface Set/GetClipper
+
+CreateClipper, a clipper that holds a window or a clip list (kept as a
+GDI-style banded region), the surface's clipper attachment with reference
+counting. SetClipper was an unconditional DD_OK; GetClipper and CreateClipper
+were declared but unimplemented.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ CMakeLists.txt                    |   1 +
+ src/runtime/hle/ddraw.cpp         |   3 +-
+ src/runtime/hle/ddraw_clipper.cpp | 240 ++++++++++++++++++++++++++++++
+ src/runtime/hle/ddraw_impl.h      |   1 +
+ 4 files changed, 243 insertions(+), 2 deletions(-)
+ create mode 100644 src/runtime/hle/ddraw_clipper.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ec854d6..78e303a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -254,6 +254,7 @@ endif()
+ # DirectDraw 7 / Direct3D 7 over gfx::Device.
+ add_library(recomp_d3d7 SHARED
+   src/runtime/hle/ddraw.cpp
++  src/runtime/hle/ddraw_clipper.cpp
+   src/runtime/hle/d3d7.cpp)
+ target_link_libraries(recomp_d3d7 PUBLIC recomp_runtime recomp_gfx)
+ 
+diff --git a/src/runtime/hle/ddraw.cpp b/src/runtime/hle/ddraw.cpp
+index ba66078..46c7a56 100644
+--- a/src/runtime/hle/ddraw.cpp
++++ b/src/runtime/hle/ddraw.cpp
+@@ -194,6 +194,7 @@ Surface::~Surface() {
+   } else if (mem) {
+     HeapFreeProcess(mem);
+   }
++  if (clipper) com::Release(clipper);
+   if (s.backbuffer == this) s.backbuffer = nullptr;
+ }
+ 
+@@ -1018,8 +1019,6 @@ HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::GetUniquenessValue", DDS7_GetUnique
+   return DD_OK;
+ }
+ 
+-HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::SetClipper", DDS7_SetClipper, 2) { return DD_OK; }
+-
+ // ---- IDirectDrawGammaControl -------------------------------------------------------
+ // The ramp is stored; applying it needs a post-process pass in the backend
+ // (SDL3 has no window gamma ramps). TODO(gfx): apply.
+diff --git a/src/runtime/hle/ddraw_clipper.cpp b/src/runtime/hle/ddraw_clipper.cpp
+new file mode 100644
+index 0000000..b41ba13
+--- /dev/null
++++ b/src/runtime/hle/ddraw_clipper.cpp
+@@ -0,0 +1,240 @@
++// ddraw: IDirectDrawClipper, IDirectDraw7::CreateClipper and the surface's
++// SetClipper/GetClipper.
++//
++// A clipper holds either a window (SetHWnd) or an application clip list
++// (SetClipList), never both. The list is kept as a GDI-style region (the
++// union of the RGNDATA's rectangles in y-x banded form), as Windows and
++// Wine's ddraw do; the window's visible region is not modelled, so
++// GetClipList/IsClipListChanged on a window clipper fail loudly instead of
++// returning an invented list. Behaviour that differs from the header
++// documentation follows Wine's ddraw (the oracle in the fixtures): a
++// first Initialize succeeds, SetClipList ignores its flags and GetClipList
++// with a buffer that is too small reports success with a size of 0.
++
++#include <algorithm>
++#include <cstring>
++#include <utility>
++#include <vector>
++
++#include "runtime/hle/ddraw_impl.h"
++#include "runtime/hle/hle.h"
++#include "runtime/log.h"
++
++namespace recomp::hle {
++namespace {
++
++using namespace ddraw;
++
++constexpr guest::GUID kIID_IUnknown = {0, 0, 0, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
++constexpr guest::GUID kIID_IDirectDrawClipper = {
++    0x6C14DB85, 0xA733, 0x11CE, {0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60}};
++constexpr uint32_t kErrAlreadyInitialized = 0x88760005;
++constexpr uint32_t kErrNoClipList = 0x887600CD;
++constexpr uint32_t kErrClipperIsUsingHwnd = 0x88760237;
++constexpr uint32_t kErrNoClipperAttached = 0x88760238;
++constexpr uint32_t kNoAggregation = 0x80040110;
++constexpr uint32_t kRgnHeaderSize = 32;  // RGNDATAHEADER
++
++struct Rect {
++  int32_t l, t, r, b;
++};
++
++struct Clipper : com::Object {
++  uint32_t hwnd = 0;
++  bool initialized = false;
++  bool has_list = false;
++  std::vector<Rect> rects;
++};
++
++// The union of `in` as a y-x banded region: bands of equal x spans that
++// touch vertically are merged, spans that touch horizontally are joined.
++std::vector<Rect> Banded(const std::vector<Rect>& in) {
++  std::vector<int32_t> ys;
++  for (const Rect& r : in)
++    if (r.r > r.l && r.b > r.t) ys.insert(ys.end(), {r.t, r.b});
++  std::sort(ys.begin(), ys.end());
++  ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
++  std::vector<Rect> out;
++  std::vector<std::pair<int32_t, int32_t>> prev;
++  for (size_t i = 0; i + 1 < ys.size(); i++) {
++    std::vector<std::pair<int32_t, int32_t>> spans;
++    for (const Rect& r : in)
++      if (r.r > r.l && r.t <= ys[i] && r.b >= ys[i + 1]) spans.push_back({r.l, r.r});
++    std::sort(spans.begin(), spans.end());
++    std::vector<std::pair<int32_t, int32_t>> merged;
++    for (auto sp : spans) {
++      if (!merged.empty() && sp.first <= merged.back().second)
++        merged.back().second = std::max(merged.back().second, sp.second);
++      else
++        merged.push_back(sp);
++    }
++    if (merged.empty()) {
++      prev.clear();
++      continue;
++    }
++    bool extend = merged == prev && !out.empty() && out.back().b == ys[i];
++    if (extend) {
++      for (size_t k = out.size() - merged.size(); k < out.size(); k++) out[k].b = ys[i + 1];
++    } else {
++      for (auto sp : merged) out.push_back({sp.first, ys[i], sp.second, ys[i + 1]});
++    }
++    prev = merged;
++  }
++  return out;
++}
++
++uint32_t ClipperVtable() {
++  return com::Vtable("ddraw.dll", "IDirectDrawClipper",
++                     {"QueryInterface", "AddRef", "Release", "GetClipList",
++                      "GetHWnd", "Initialize", "IsClipListChanged",
++                      "SetClipList", "SetHWnd"});
++}
++
++Clipper* ClipperOf(uint32_t self) {
++  return static_cast<Clipper*>(com::Lookup(self).get());
++}
++
++HLE_NAMED("ddraw.dll", "IDirectDraw7::CreateClipper", DD7_CreateClipper, 4) {
++  if (Arg(c, 3)) return kNoAggregation;
++  if (!Arg(c, 2)) return DDERR_INVALIDPARAMS;
++  Wr32(Arg(c, 2), com::Publish(std::make_shared<Clipper>(), ClipperVtable()));
++  return DD_OK;
++}
++
++HLE_NAMED("ddraw.dll", "IDirectDrawClipper::QueryInterface", DDC_QueryInterface, 3) {
++  if (com::GuidEq(Arg(c, 1), kIID_IUnknown) ||
++      com::GuidEq(Arg(c, 1), kIID_IDirectDrawClipper)) {
++    com::AddRef(Arg(c, 0));
++    Wr32(Arg(c, 2), Arg(c, 0));
++    return DD_OK;
++  }
++  Wr32(Arg(c, 2), 0);
++  return com::kE_NOINTERFACE;
++}
++HLE_NAMED("ddraw.dll", "IDirectDrawClipper::AddRef", DDC_AddRef, 1) { return com::AddRef(Arg(c, 0)); }
++HLE_NAMED("ddraw.dll", "IDirectDrawClipper::Release", DDC_Release, 1) { return com::Release(Arg(c, 0)); }
++
++// (this, flags, hwnd): flags must be 0. A window replaces any clip list.
++HLE_NAMED("ddraw.dll", "IDirectDrawClipper::SetHWnd", DDC_SetHWnd, 3) {
++  if (Arg(c, 1)) return DDERR_INVALIDPARAMS;
++  Clipper* k = ClipperOf(Arg(c, 0));
++  k->hwnd = Arg(c, 2);
++  k->has_list = false;
++  k->rects.clear();
++  return DD_OK;
++}
++
++HLE_NAMED("ddraw.dll", "IDirectDrawClipper::GetHWnd", DDC_GetHWnd, 2) {
++  if (!Arg(c, 1)) return DDERR_INVALIDPARAMS;
++  Wr32(Arg(c, 1), ClipperOf(Arg(c, 0))->hwnd);
++  return DD_OK;
++}
++
++HLE_NAMED("ddraw.dll", "IDirectDrawClipper::Initialize", DDC_Initialize, 3) {
++  Clipper* k = ClipperOf(Arg(c, 0));
++  if (k->initialized) return kErrAlreadyInitialized;
++  k->initialized = true;
++  return DD_OK;
++}
++
++HLE_NAMED("ddraw.dll", "IDirectDrawClipper::IsClipListChanged", DDC_IsClipListChanged, 2) {
++  Clipper* k = ClipperOf(Arg(c, 0));
++  if (k->hwnd) {
++    WarnF("IDirectDrawClipper::IsClipListChanged: window clip lists are not modelled\n");
++    return DDERR_UNSUPPORTED;
++  }
++  if (!Arg(c, 1)) return DDERR_INVALIDPARAMS;
++  Wr32(Arg(c, 1), 0);  // an application list changes only through SetClipList
++  return DD_OK;
++}
++
++// (this, rgndata, flags): NULL removes the list; the flags are ignored. The
++// data's header counts the RECTs that follow it.
++HLE_NAMED("ddraw.dll", "IDirectDrawClipper::SetClipList", DDC_SetClipList, 3) {
++  Clipper* k = ClipperOf(Arg(c, 0));
++  if (k->hwnd) return kErrClipperIsUsingHwnd;
++  k->rects.clear();
++  k->has_list = Arg(c, 1) != 0;
++  if (!k->has_list) return DD_OK;
++  uint32_t data = Arg(c, 1), n = Rd32(data + 8);
++  std::vector<Rect> raw;
++  for (uint32_t i = 0; i < n; i++) {
++    uint32_t r = data + kRgnHeaderSize + 16 * i;
++    raw.push_back({int32_t(Rd32(r)), int32_t(Rd32(r + 4)),
++                   int32_t(Rd32(r + 8)), int32_t(Rd32(r + 12))});
++  }
++  k->rects = Banded(raw);
++  return DD_OK;
++}
++
++// (this, rect, rgndata, pdwSize): the list clipped to `rect` (if given) as
++// RGNDATA; with a NULL rgndata only the size is returned.
++HLE_NAMED("ddraw.dll", "IDirectDrawClipper::GetClipList", DDC_GetClipList, 4) {
++  Clipper* k = ClipperOf(Arg(c, 0));
++  if (!Arg(c, 3)) return DDERR_INVALIDPARAMS;
++  if (k->hwnd) {
++    WarnF("IDirectDrawClipper::GetClipList: window clip lists are not modelled\n");
++    return DDERR_UNSUPPORTED;
++  }
++  if (!k->has_list) return kErrNoClipList;
++  std::vector<Rect> cut;
++  for (Rect r : k->rects) {
++    if (Arg(c, 1)) {
++      uint32_t q = Arg(c, 1);
++      r = {std::max(r.l, int32_t(Rd32(q))), std::max(r.t, int32_t(Rd32(q + 4))),
++           std::min(r.r, int32_t(Rd32(q + 8))), std::min(r.b, int32_t(Rd32(q + 12)))};
++    }
++    cut.push_back(r);
++  }
++  std::vector<Rect> out = Banded(cut);
++  uint32_t need = kRgnHeaderSize + 16 * uint32_t(out.size());
++  uint32_t data = Arg(c, 2), size = Rd32(Arg(c, 3));
++  if (!data) {
++    Wr32(Arg(c, 3), need);
++    return DD_OK;
++  }
++  if (size < need) {  // as Wine's: GDI's GetRegionData fails, ddraw says OK
++    Wr32(Arg(c, 3), 0);
++    return DD_OK;
++  }
++  Rect bound = out.empty() ? Rect{0, 0, 0, 0} : out[0];
++  for (const Rect& r : out)
++    bound = {std::min(bound.l, r.l), std::min(bound.t, r.t),
++             std::max(bound.r, r.r), std::max(bound.b, r.b)};
++  Wr32(data, kRgnHeaderSize);
++  Wr32(data + 4, 1);  // RDH_RECTANGLES
++  Wr32(data + 8, uint32_t(out.size()));
++  Wr32(data + 12, 16 * uint32_t(out.size()));
++  std::memcpy(GPtr(data + 16), &bound, 16);
++  std::memcpy(GPtr(data + kRgnHeaderSize), out.data(), 16 * out.size());
++  Wr32(Arg(c, 3), need);
++  return DD_OK;
++}
++
++// ---- surface side --------------------------------------------------------------
++
++// (this, clipper): attaches (AddRef) or, for NULL, detaches the clipper.
++HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::SetClipper", DDS7_SetClipper, 2) {
++  auto s = std::static_pointer_cast<Surface>(com::Lookup(Arg(c, 0)));
++  uint32_t k = Arg(c, 1);
++  if (k == s->clipper) return DD_OK;
++  if (k) com::AddRef(k);
++  if (s->clipper) com::Release(s->clipper);
++  s->clipper = k;
++  return DD_OK;
++}
++
++HLE_NAMED("ddraw.dll", "IDirectDrawSurface7::GetClipper", DDS7_GetClipper, 2) {
++  auto s = std::static_pointer_cast<Surface>(com::Lookup(Arg(c, 0)));
++  if (!Arg(c, 1)) return DDERR_INVALIDPARAMS;
++  if (!s->clipper) {
++    Wr32(Arg(c, 1), 0);
++    return kErrNoClipperAttached;
++  }
++  com::AddRef(s->clipper);
++  Wr32(Arg(c, 1), s->clipper);
++  return DD_OK;
++}
++
++}  // namespace
++}  // namespace recomp::hle
+diff --git a/src/runtime/hle/ddraw_impl.h b/src/runtime/hle/ddraw_impl.h
+index bad4ee7..b935ce3 100644
+--- a/src/runtime/hle/ddraw_impl.h
++++ b/src/runtime/hle/ddraw_impl.h
+@@ -102,6 +102,7 @@ struct Surface : com::Object {
+   // changed (games often lock just to wait for the GPU).
+   std::unique_ptr<lazy::LazyImage> shadow;
+   uint32_t priority = 0, lod = 0;
++  uint32_t clipper = 0;  // attached IDirectDrawClipper (guest pointer, ref held)
+   ~Surface() override;
+ };
+ 

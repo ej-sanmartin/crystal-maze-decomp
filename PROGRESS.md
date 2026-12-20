@@ -52,12 +52,19 @@ Native-execution research (no change to the launcher), 88 Python tests:
    `MaterialRes::FillDriverLayer`). Whether it was the credits is
    unconfirmed; Wine vs. original-bug is unknown (OPEN_QUESTIONS 20).
 
+## Native build (Sprint 3)
+
+A native arm64 `CMRNative.app` runs the synthetic multi-module app through
+x86recomp with diagnostics, crash reports and a Wine-diffed regression
+suite. It is not the game; see `docs/NATIVE_APP.md` for commands,
+what it shows and what is unresolved.
+
 ## Next actions
 
 1. Launcher and packaging work is frozen. Wine stays the reference
    environment (`docs/PACKAGING.md` is a record, not a queue).
-2. Native execution: next milestone in `docs/RECOMP_FINDINGS.md` §4
-   (32-bit C++ EH, then msvcrt/msvcp60). Do not decode `WLD3` payloads.
+2. Native execution: next milestone in `docs/NATIVE_APP.md` (DirectDraw v1,
+   msvcrt/msvcp60 breadth, first lifted run of a real image). Do not decode `WLD3` payloads.
    The census lifted the game images locally; nothing was executed.
 3. Windows: validation tooling is ready (`docs/WINDOWS_VALIDATION.md`);
    not run on hardware yet (issue #4).

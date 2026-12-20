@@ -8,6 +8,11 @@
 __declspec(dllimport) DWORD_ WINAPI_ GetLastError(void);
 void run_gfx(void);
 void run_audio(void);
+void run_demo(void);
+void run_unimplemented(void);
+void run_unhandled(void);
+void run_cxx(void);
+void throw_int(int v);  // grp_cxx.c
 
 __attribute__((naked, used)) void resume_to(void) { __asm__ volatile("jmp *%eax"); }
 
@@ -218,8 +223,10 @@ static void run_seh(void) {
   io_delete(kCfg);
 }
 
-void synth_start(void) {
-  const int all = !(has_arg(" core") || has_arg(" gfx") || has_arg(" audio"));
+// The records suites: every group unless one is named.
+static void start_records(void) {
+  const int all = !(has_arg(" core") || has_arg(" gfx") || has_arg(" audio") ||
+                    has_arg(" cxx"));
   if (all || has_arg(" core")) {
     load_modules();
     run_com();
@@ -228,7 +235,18 @@ void synth_start(void) {
     run_seh();
     run_config_cleanup();
   }
+  if (all || has_arg(" cxx")) run_cxx();  // grp_cxx.c (recomp_fixtures)
   if (all || has_arg(" audio")) run_audio();
   if (all || has_arg(" gfx")) run_gfx();
+}
+
+void synth_start(void) {
+  // Groups that are not part of the records suites (synth_demo.c,
+  // synth_diag.c); with none of their tokens the behaviour is unchanged.
+  if (has_arg(" cxxfatal")) throw_int(1);  // no handler: reported fatal
+  else if (has_arg(" demo")) run_demo();
+  else if (has_arg(" unimplemented")) run_unimplemented();
+  else if (has_arg(" unhandled")) run_unhandled();
+  else start_records();
   ExitProcess(0);
 }

@@ -1,0 +1,403 @@
+From 5e66150538c887a0717b4cdadcecfc25450b4803 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Sun, 20 Dec 2026 00:41:12 -0500
+Subject: [PATCH 13/16] msvcrt: 32-bit MSVC C++ exception handling
+
+_CxxThrowException and __CxxFrameHandler (also the -2 and -3 entry points)
+over the guest SEH chain: typed catch matching with base-class and
+virtual-base adjustment, catch parameter copy, destructor unwinding from
+the FuncInfo unwind maps, rethrow, throwing out of a catch block (the
+caught object is destroyed by a guard frame), and resuming at the catch
+continuation (GuestResume). msvcrt.dll becomes a known module.
+RtlUnwind's frame walk is shared with the C++ handler.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ CMakeLists.txt                   |   1 +
+ src/runtime/hle/hle.cpp          |   3 +-
+ src/runtime/hle/kernel32_seh.cpp |  39 +++--
+ src/runtime/hle/kernel32_state.h |   8 +
+ src/runtime/hle/msvcrt_eh.cpp    | 256 +++++++++++++++++++++++++++++++
+ 5 files changed, 294 insertions(+), 13 deletions(-)
+ create mode 100644 src/runtime/hle/msvcrt_eh.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 335e10c..d42454c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -100,6 +100,7 @@ add_library(recomp_runtime SHARED
+   src/runtime/hle/kernel32_sync.cpp
+   src/runtime/hle/kernel32_seh.cpp
+   src/runtime/hle/seh64.cpp
++  src/runtime/hle/msvcrt_eh.cpp
+   src/runtime/hle/kernel32_misc.cpp
+   src/runtime/hle/advapi32.cpp
+   src/runtime/hle/user32_input.cpp
+diff --git a/src/runtime/hle/hle.cpp b/src/runtime/hle/hle.cpp
+index cf97b30..82fd2a2 100644
+--- a/src/runtime/hle/hle.cpp
++++ b/src/runtime/hle/hle.cpp
+@@ -63,7 +63,8 @@ const std::vector<std::string>& KnownDlls() {
+       "kernel32.dll", "user32.dll",  "gdi32.dll",    "advapi32.dll",
+       "ole32.dll",    "version.dll", "winmm.dll",    "wsock32.dll",
+       "ddraw.dll",    "mss32.dll",   "binkw32.dll",  "dbghelp.dll",
+-      "imm32.dll",    "shfolder.dll", "ntdll.dll",   "opengl32.dll", "dsound.dll"};
++      "imm32.dll",    "shfolder.dll", "ntdll.dll",   "opengl32.dll", "dsound.dll",
++      "msvcrt.dll"};
+   return dlls;
+ }
+ 
+diff --git a/src/runtime/hle/kernel32_seh.cpp b/src/runtime/hle/kernel32_seh.cpp
+index 28a3b1f..6c291b8 100644
+--- a/src/runtime/hle/kernel32_seh.cpp
++++ b/src/runtime/hle/kernel32_seh.cpp
+@@ -141,27 +141,20 @@ HLE64("kernel32.dll", RaiseException, 4) {
+   return c.eax;
+ }
+ 
+-// RtlUnwind(TargetFrame, TargetIp, ExceptionRecord, ReturnValue): calls the
+-// handlers of every frame above TargetFrame with the unwinding flag and
+-// pops them. The CRT always passes its own return address as TargetIp, so
+-// "continue at TargetIp" is a plain return here.
+-HLE("kernel32.dll", RtlUnwind, 4) {
+-  uint32_t target = Arg(c, 0), target_ip = Arg(c, 1), exc = Arg(c, 2),
+-           retval = Arg(c, 3);
+-  if (target_ip && target_ip != Rd32(c.esp))
+-    FatalF("RtlUnwind to %08X, not its return address %08X: unsupported",
+-           target_ip, Rd32(c.esp));
++// Calls the handlers of every frame above `target` (0: all) with the
++// unwinding flag and pops them. `rec` is the exception record to pass (0:
++// a STATUS_UNWIND one); `eip` is the CONTEXT's EIP.
++void UnwindFrames(Ctx& c, uint32_t target, uint32_t rec, uint32_t eip) {
+   uint32_t teb = c.fs_base;
+   uint32_t saved_esp = c.esp;
+   c.esp -= 0x800;
+-  uint32_t rec = exc;
+   if (!rec) {
+     rec = c.esp + 0x10;
+     std::memset(GPtr(rec), 0, kRecordSize);
+     Wr32(rec, 0xC0000027);  // STATUS_UNWIND
+   }
+   uint32_t ctx = c.esp + 0x10 + kRecordSize;
+-  FillContext(ctx, c, Rd32(saved_esp), saved_esp + 4 + 16);
++  FillContext(ctx, c, eip, saved_esp + 4 + 16);
+   Wr32(rec + 4, Rd32(rec + 4) | kExceptionUnwinding |
+                     (target ? 0 : kExceptionExitUnwind));
+   for (uint32_t reg = Rd32(teb); reg != kEnd && reg && reg != target;
+@@ -171,6 +164,18 @@ HLE("kernel32.dll", RtlUnwind, 4) {
+     Wr32(teb, Rd32(reg));  // pop the frame
+   }
+   c.esp = saved_esp;
++}
++
++// RtlUnwind(TargetFrame, TargetIp, ExceptionRecord, ReturnValue). The CRT
++// always passes its own return address as TargetIp, so "continue at
++// TargetIp" is a plain return here.
++HLE("kernel32.dll", RtlUnwind, 4) {
++  uint32_t target = Arg(c, 0), target_ip = Arg(c, 1), exc = Arg(c, 2),
++           retval = Arg(c, 3);
++  if (target_ip && target_ip != Rd32(c.esp))
++    FatalF("RtlUnwind to %08X, not its return address %08X: unsupported",
++           target_ip, Rd32(c.esp));
++  UnwindFrames(c, target, exc, Rd32(c.esp));
+   return retval;
+ }
+ 
+@@ -215,6 +220,16 @@ void CompleteHostPage(Ctx& c, uint32_t addr) {
+ 
+ }  // namespace
+ 
++bool SehDispatch(Ctx& c, uint32_t code, uint32_t flags, uint32_t nparams,
++                 const uint32_t* params, uint32_t eip) {
++  return DispatchException(c, code, flags & kExceptionNoncontinuable,
++                           nparams, params, eip);
++}
++
++void SehUnwind(Ctx& c, uint32_t target, uint32_t rec, uint32_t eip) {
++  UnwindFrames(c, target, rec, eip);
++}
++
+ // A host fault in guest memory, delivered as EXCEPTION_ACCESS_VIOLATION.
+ // Called from the SIGSEGV handler on the faulting thread (signal stack).
+ // Registers in `c` are those of the last spill (lifted code keeps them in
+diff --git a/src/runtime/hle/kernel32_state.h b/src/runtime/hle/kernel32_state.h
+index 8363ee7..b0ea7dc 100644
+--- a/src/runtime/hle/kernel32_state.h
++++ b/src/runtime/hle/kernel32_state.h
+@@ -32,6 +32,14 @@ uint32_t NewThread(uint64_t stack, gaddr entry, uint64_t param, bool suspended,
+ // Waits for the thread behind handle h to finish: its exit code, or false
+ // if h is not a thread.
+ bool JoinThread(uint32_t h, uint32_t* exit_code);
++// Raises an exception through the guest's SEH chain (RaiseException's
++// walk). Returns true if a handler asked to continue execution.
++bool SehDispatch(Ctx& c, uint32_t code, uint32_t flags, uint32_t nparams,
++                 const uint32_t* params, uint32_t eip);
++// RtlUnwind's frame walk: calls the handlers of the frames above `target`
++// with the unwinding flag and pops them. `rec` 0 makes a STATUS_UNWIND
++// record. `eip` is the CONTEXT's EIP.
++void SehUnwind(Ctx& c, uint32_t target, uint32_t rec, uint32_t eip);
+ }  // namespace hle
+ 
+ // QueryPerformanceCounter's clock: 100 ns ticks (QueryPerformanceFrequency
+diff --git a/src/runtime/hle/msvcrt_eh.cpp b/src/runtime/hle/msvcrt_eh.cpp
+new file mode 100644
+index 0000000..a32bd92
+--- /dev/null
++++ b/src/runtime/hle/msvcrt_eh.cpp
+@@ -0,0 +1,256 @@
++// msvcrt: C++ exception handling of 32-bit MSVC code (VC6 to VC2008):
++// _CxxThrowException and __CxxFrameHandler (also the later -2 and -3
++// entry points, which read the same tables).
++//
++// A C++ function registers an SEH frame whose handler loads the FuncInfo
++// address into EAX and jumps to __CxxFrameHandler. The frame is
++// {prev, handler, state, saved ebp}: the function's EBP is frame + 0xC
++// and its ESP at the try is saved at frame - 4 (the layout the compilers
++// emit and Wine reads; fixtures: experiments/recomp_fixtures/grp_cxx.c).
++//
++// On the throw's dispatch pass a frame whose try block (state range) has
++// a handler for the thrown type catches: the frames below it are unwound
++// (their handlers run the destructors), its own objects are destroyed
++// down to the try block's level, the object is copied to the catch
++// parameter, the catch funclet runs with EBP = the frame's and returns
++// the continuation address, and execution resumes there with the saved
++// ESP (GuestResume, as for SEH __except blocks). While a catch funclet
++// runs, a guard frame destroys the exception object if the funclet is
++// left by another exception; `throw;` rethrows the innermost caught one.
++// On an unwind pass the frame's objects are destroyed down to state -1.
++//
++// Not supported: pointer conversions in catch matching (catch(void*)),
++// exception specifications (unexpected), /EHa translation of SEH
++// exceptions to catch(...), terminate handlers.
++
++#include <cstring>
++#include <vector>
++
++#include "runtime/hle/hle.h"
++#include "runtime/hle/kernel32_state.h"
++#include "runtime/lifted.h"
++#include "runtime/log.h"
++
++namespace recomp::hle {
++namespace {
++
++constexpr uint32_t kCxxCode = 0xE06D7363;  // 'msc' | 0xE0000000
++constexpr uint32_t kCxxMagic = 0x19930520;
++constexpr uint32_t kUnwindFlags = 0x2 | 0x4;  // UNWINDING | EXIT_UNWIND
++constexpr uint32_t kContinueSearch = 1;
++// HandlerType adjectives, ThrowInfo attributes, CatchableType properties.
++constexpr uint32_t kHtConst = 1, kHtVolatile = 2, kHtRef = 8;
++constexpr uint32_t kTiConst = 1, kTiVolatile = 2;
++constexpr uint32_t kCtSimple = 1, kCtVirtualBase = 4;
++
++// A catch funclet that is running: its exception object stays alive until
++// the last such catch of it ends.
++struct Caught {
++  uint32_t obj, ti, guard;
++  bool rethrown;  // a `throw;` is in flight; the catcher takes it over
++};
++thread_local std::vector<Caught> t_caught;
++
++// FuncInfo field offsets (the tables of VC6 to VC2008 share them; EHFlags
++// and the ESTypeList only exist from magic 0x19930521 and 0x19930522 on).
++void CheckMagic(uint32_t fi) {
++  uint32_t m = Rd32(fi);
++  if (m < kCxxMagic || m > kCxxMagic + 2)
++    FatalF("__CxxFrameHandler: FuncInfo %08X has unsupported magic %08X",
++           fi, m);
++}
++
++std::string TypeName(uint32_t td) { return td ? GStr(td + 8) : "(...)"; }
++
++// Calls an unwind action or catch funclet with EBP set to its frame's.
++uint32_t CallFunclet(Ctx& c, uint32_t fn, uint32_t ebp) {
++  uint32_t saved = c.ebp;
++  c.ebp = ebp;
++  uint32_t r = uint32_t(CallGuest(c, fn, {}));
++  c.ebp = saved;
++  return r;
++}
++
++// Runs the frame's unwind actions from its current state down to `stop`.
++void LocalUnwind(Ctx& c, uint32_t frame, uint32_t fi, int32_t stop) {
++  const uint32_t map = Rd32(fi + 8);
++  const int32_t max = int32_t(Rd32(fi + 4));
++  int32_t s = int32_t(Rd32(frame + 8));
++  while (s != stop) {
++    if (s < 0 || s >= max)
++      FatalF("C++ frame %08X: state %d outside its unwind map (%d entries)",
++             frame, s, max);
++    const uint32_t e = map + 8 * uint32_t(s);
++    const int32_t to = int32_t(Rd32(e));
++    const uint32_t action = Rd32(e + 4);
++    Wr32(frame + 8, uint32_t(to));
++    if (action) CallFunclet(c, action, frame + 0xC);
++    s = to;
++  }
++}
++
++// The CatchableType of `ti` that handler `h` accepts, 0 if none; *all is
++// set for catch(...).
++uint32_t Match(uint32_t h, uint32_t ti, bool* all) {
++  const uint32_t adj = Rd32(h), type = Rd32(h + 4);
++  *all = type == 0;
++  if (*all) return 0;
++  if ((Rd32(ti) & kTiConst) && !(adj & kHtConst)) return 0;
++  if ((Rd32(ti) & kTiVolatile) && !(adj & kHtVolatile)) return 0;
++  const uint32_t cta = Rd32(ti + 12), n = Rd32(cta);
++  for (uint32_t i = 0; i < n; i++) {
++    const uint32_t ct = Rd32(cta + 4 + 4 * i), ctype = Rd32(ct + 4);
++    if (ctype != type && TypeName(ctype) != TypeName(type)) continue;
++    return ct;
++  }
++  return 0;
++}
++
++// The object's address converted to the catchable type (base class
++// offset, virtual base through the vbtable).
++uint32_t Adjust(uint32_t obj, uint32_t ct) {
++  const int32_t mdisp = int32_t(Rd32(ct + 8)), pdisp = int32_t(Rd32(ct + 12)),
++                vdisp = int32_t(Rd32(ct + 16));
++  uint32_t p = obj + uint32_t(mdisp);
++  if (pdisp >= 0) {
++    p += uint32_t(pdisp);
++    p += Rd32(Rd32(p) + uint32_t(vdisp));
++  }
++  return p;
++}
++
++// Initialises the catch parameter at dest from the exception object.
++void InitCatchObject(Ctx& c, uint32_t dest, uint32_t h, uint32_t ct,
++                     uint32_t obj) {
++  const uint32_t src = Adjust(obj, ct);
++  if (Rd32(h) & kHtRef) {
++    Wr32(dest, src);
++    return;
++  }
++  const uint32_t props = Rd32(ct), size = Rd32(ct + 20), copy = Rd32(ct + 24);
++  if ((props & kCtSimple) || !copy) {
++    std::memmove(GPtr(dest), GPtr(src), size);
++    return;
++  }
++  c.ecx = dest;  // thiscall copy constructor(src [, 1 for virtual bases])
++  if (props & kCtVirtualBase) CallGuest(c, copy, {src, 1});
++  else CallGuest(c, copy, {src});
++}
++
++// Calls the thrown type's destructor on the object.
++void DestroyObject(Ctx& c, uint32_t obj, uint32_t ti) {
++  if (const uint32_t dtor = Rd32(ti + 4)) {
++    c.ecx = obj;
++    CallGuest(c, dtor, {});
++  }
++}
++
++// Ends a catch: the object is destroyed unless a rethrow took it over or
++// an enclosing catch still handles it.
++void EndCatch(Ctx& c, size_t index) {
++  const Caught e = t_caught[index];
++  t_caught.erase(t_caught.begin() + long(index));
++  if (e.rethrown) return;
++  for (const Caught& o : t_caught)
++    if (o.obj == e.obj) return;
++  DestroyObject(c, e.obj, e.ti);
++}
++
++// Runs the catch funclet under a guard frame; returns the continuation.
++uint32_t RunCatch(Ctx& c, uint32_t funclet, uint32_t ebp, uint32_t obj,
++                  uint32_t ti) {
++  const uint32_t teb = c.fs_base, saved_esp = c.esp;
++  c.esp -= 0x10;
++  const uint32_t guard = c.esp, prev = Rd32(teb);
++  Wr32(guard, prev);
++  Wr32(guard + 4, ThunkFor("msvcrt.dll", "__CatchGuardHandler"));
++  Wr32(teb, guard);
++  for (Caught& e : t_caught)
++    if (e.obj == obj) e.rethrown = false;  // a rethrow came back to us
++  t_caught.push_back({obj, ti, guard, false});
++  const uint32_t cont = CallFunclet(c, funclet, ebp);
++  Wr32(teb, prev);
++  EndCatch(c, t_caught.size() - 1);
++  c.esp = saved_esp;
++  return cont;
++}
++
++}  // namespace
++
++HLE("msvcrt.dll", _CxxThrowException, 2) {
++  uint32_t obj = Arg(c, 0), ti = Arg(c, 1);
++  if (!obj && !ti) {  // throw; : the exception being handled
++    if (t_caught.empty())
++      FatalF("`throw;` with no exception being handled (terminate)");
++    t_caught.back().rethrown = true;
++    obj = t_caught.back().obj;
++    ti = t_caught.back().ti;
++  }
++  const uint32_t params[3] = {kCxxMagic, obj, ti};
++  const uint32_t eip = ThunkFor("msvcrt.dll", "_CxxThrowException");
++  if (!SehDispatch(c, kCxxCode, 1, 3, params, eip)) {
++    std::string name = "?";
++    if (ti && Rd32(ti + 12) && Rd32(Rd32(ti + 12)))
++      name = TypeName(Rd32(Rd32(Rd32(ti + 12) + 4) + 4));
++    FatalF("unhandled C++ exception of type '%s' (terminate)", name.c_str());
++  }
++  return 0;
++}
++
++// EXCEPTION_DISPOSITION __cdecl __CxxFrameHandler(rec, frame, ctx, dc);
++// EAX = the function's FuncInfo.
++HLE("msvcrt.dll", __CxxFrameHandler, kCdecl) {
++  const uint32_t fi = c.eax;
++  const uint32_t rec = uint32_t(Arg(c, 0)), frame = uint32_t(Arg(c, 1));
++  CheckMagic(fi);
++  if (Rd32(rec + 4) & kUnwindFlags) {  // this frame is being left
++    LocalUnwind(c, frame, fi, -1);
++    return kContinueSearch;
++  }
++  if (Rd32(rec) != kCxxCode || Rd32(rec + 0x10) < 3 ||
++      Rd32(rec + 0x14) != kCxxMagic)
++    return kContinueSearch;
++  const uint32_t obj = Rd32(rec + 0x18), ti = Rd32(rec + 0x1C);
++  const int32_t state = int32_t(Rd32(frame + 8));
++  const uint32_t tries = Rd32(fi + 16), ntries = Rd32(fi + 12);
++  for (uint32_t i = 0; i < ntries; i++) {
++    const uint32_t tb = tries + 20 * i;
++    if (state < int32_t(Rd32(tb)) || state > int32_t(Rd32(tb + 4))) continue;
++    for (uint32_t j = 0; j < Rd32(tb + 12); j++) {
++      const uint32_t h = Rd32(tb + 16) + 16 * j;
++      bool all = false;
++      const uint32_t ct = Match(h, ti, &all);
++      if (!ct && !all) continue;
++      const uint32_t ebp = frame + 0xC, from = Rd32(rec + 0xC);
++      SehUnwind(c, frame, rec, from);
++      LocalUnwind(c, frame, fi, int32_t(Rd32(tb)));
++      if (Rd32(h + 4) && Rd32(h + 8))
++        InitCatchObject(c, ebp + Rd32(h + 8), h, ct, obj);
++      Wr32(frame + 8, Rd32(tb + 8));  // the catch block's state
++      const uint32_t cont = RunCatch(c, Rd32(h + 12), ebp, obj, ti);
++      c.esp = Rd32(frame - 4);
++      c.ebp = ebp;
++      throw GuestResume{cont, ebp, from};
++    }
++  }
++  return kContinueSearch;
++}
++
++HLE("msvcrt.dll", __CxxFrameHandler2, kCdecl) { return hle___CxxFrameHandler(c); }
++HLE("msvcrt.dll", __CxxFrameHandler3, kCdecl) { return hle___CxxFrameHandler(c); }
++
++// The guard frame of a running catch funclet: when an exception unwinds
++// through it, the caught exception object is destroyed (unless the
++// exception is that object being rethrown).
++HLE("msvcrt.dll", __CatchGuardHandler, kCdecl) {
++  const uint32_t rec = uint32_t(Arg(c, 0)), frame = uint32_t(Arg(c, 1));
++  if (!(Rd32(rec + 4) & kUnwindFlags)) return kContinueSearch;
++  for (size_t i = t_caught.size(); i-- > 0;)
++    if (t_caught[i].guard == frame) {
++      EndCatch(c, i);
++      break;
++    }
++  return kContinueSearch;
++}
++
++}  // namespace recomp::hle

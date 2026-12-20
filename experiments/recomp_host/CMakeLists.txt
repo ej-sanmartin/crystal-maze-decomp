@@ -18,20 +18,7 @@ set(CMAKE_LINK_DEPENDS_NO_SHARED ON)
 enable_testing()
 add_subdirectory("${X86RECOMP_DIR}" x86recomp EXCLUDE_FROM_ALL)
 
-# cmr_add_app(NAME <n> GEN_DIR <dir> [DLLS a.dll;b.dll] [LIBS recomp_d3d7;...])
-# One executable per lifted application: the lifter's function table is
-# linked in (recomp_add_lifted), the guest image is read at run time.
-function(cmr_add_app)
-  cmake_parse_arguments(A "" "NAME;GEN_DIR" "DLLS;LIBS" ${ARGN})
-  recomp_add_lifted(${A_NAME}_lifted "${A_GEN_DIR}")
-  add_executable(${A_NAME} "${CMAKE_CURRENT_SOURCE_DIR}/host_main.cpp"
-                 $<TARGET_OBJECTS:${A_NAME}_lifted>)
-  target_link_libraries(${A_NAME} PRIVATE recomp_runtime ${A_LIBS})
-  target_compile_features(${A_NAME} PRIVATE cxx_std_20)
-  string(REPLACE ";" "," _dlls "${A_DLLS}")
-  target_compile_definitions(${A_NAME} PRIVATE
-    CMR_APP_ID="${A_NAME}" CMR_APP_DLLS="${_dlls}")
-endfunction()
+include("${CMAKE_CURRENT_LIST_DIR}/cmr_app.cmake")  # cmr_add_app()
 
 if(CMR_APPS_FILE)
   include("${CMR_APPS_FILE}")

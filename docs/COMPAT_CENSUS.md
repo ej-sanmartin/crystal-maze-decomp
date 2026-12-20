@@ -54,16 +54,17 @@ Priority table (unique names): P0 398 (151 missing, 163 in unmodelled DLLs,
 
 ## Highest-impact gaps (ranked by priority, impact and effort)
 
-1. **32-bit C++ exception handling [C].** Five images use
-   `__CxxFrameHandler`/`_CxxThrowException`; the x86recomp HLE has them for
-   x64 only (`vcruntime_eh.cpp`). Needs the v1 FuncInfo unwinder.
+1. **32-bit C++ exception handling [C], closed for the fixtures in
+   Sprint 3** (patch 0013; gaps in `docs/OPEN_QUESTIONS.md`). Five images use
+   `__CxxFrameHandler`/`_CxxThrowException`; not yet run on a real image.
 2. **msvcrt/msvcp60 ABI.** 119 plus 52 names, 696 and 934 call sites, no HLE
    DLL; MSVC6 STL mangled names. msvcrt can partly alias ucrtbase [P].
 3. **Win32 breadth** (kernel32, user32, advapi32, gdi32, winmm, oleaut32,
    ole32): many small P0 names; unknown how many are on the live path.
 4. **Legacy DirectDraw v1 interfaces and `IDirectDrawClipper`** [C]: seen
    thousands of times in the trace (`IDirectDrawSurface::Blt` 2451,
-   `IDirectDrawClipper::GetClipList` 2740). `TestCooperativeLevel` (11971
+   `IDirectDrawClipper::GetClipList` 2740). `IDirectDrawClipper` itself is
+   implemented since Sprint 3 (patch 0016); the v1 interfaces are not). `TestCooperativeLevel` (11971
    calls) and `IDirect3DVertexBuffer7::Unlock` (7314) are stubs; DirectSound
    `Lock` is partial (4671).
 5. **Out of scope by rule:** `wtap.dll` (protection layer, documented not

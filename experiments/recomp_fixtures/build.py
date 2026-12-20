@@ -21,7 +21,8 @@ ZIG = [os.path.join(ROOT, "local/venv/bin/python"), "-m", "ziglang", "cc"]
 X86 = ["-target", "x86-windows-gnu", "-mcpu=pentium_mmx", "-mmmx", "-O1",
        "-fno-builtin", "-fno-stack-protector", "-fno-asynchronous-unwind-tables",
        "-fno-omit-frame-pointer", "-Wno-unused-label"]
-SRCS = ["rt.c", "grp_core.c", "grp_x87.c", "grp_mmx.c", "grp_exc.c", "reg_main.c"]
+SRCS = ["rt.c", "grp_core.c", "grp_x87.c", "grp_mmx.c", "grp_exc.c",
+        "grp_cxx.c", "grp_api.c", "grp_api_crt.c", "reg_main.c"]
 
 
 def run(cmd):
@@ -29,6 +30,14 @@ def run(cmd):
   env = dict(os.environ, ZIG_GLOBAL_CACHE_DIR=os.path.join(ROOT, "local/zigcache"),
              ZIG_LOCAL_CACHE_DIR=os.path.join(ROOT, "local/zigcache"))
   subprocess.run(cmd, check=True, cwd=HERE, env=env)
+
+
+def msvcrt_eh_lib(out):
+  """Import library for the two msvcrt exports the C++ EH fixtures call."""
+  lib = os.path.join(out, "libmsvcrt_eh.a")
+  run(ZIG[:3] + ["dlltool", "-m", "i386", "-d",
+                 os.path.join(HERE, "msvcrt_eh.def"), "-l", lib])
+  return lib
 
 
 def strip_relocs(path):
@@ -74,14 +83,17 @@ def export_rva(path, name):
 
 def main():
   os.makedirs(OUT, exist_ok=True)
+  eh_lib = msvcrt_eh_lib(OUT)
   dll = ["-shared", "-nostdlib", "-lkernel32", "-Wl,--entry=mod_entry@12",
          "-Wl,--no-dynamicbase"]
   for tag, base in (("a", "0x10000000"), ("b", "0x10100000")):
-    run(ZIG + X86 + [f"-DMOD_{tag.upper()}", "modlib.c", "rt.c", "-o",
+    extra = ["cxx_mod.c", eh_lib] if tag == "a" else []
+    run(ZIG + X86 + [f"-DMOD_{tag.upper()}", "modlib.c", "rt.c", *extra, "-o",
                      f"{OUT}/regdll_{tag}.dll", f"-Wl,--image-base={base}"] + dll)
     strip_relocs(f"{OUT}/regdll_{tag}.dll")
   exe = f"{OUT}/reg_all.exe"
-  run(ZIG + X86 + SRCS + ["-o", exe, "-nostdlib", "-lkernel32", "-lntdll",
+  run(ZIG + X86 + SRCS + [eh_lib, "-o", exe, "-nostdlib", "-lkernel32",
+                          "-lntdll", "-luser32", "-ladvapi32", "-lole32",
                           "-Wl,--entry=reg_start", "-Wl,--subsystem,console",
                           "-Wl,--no-dynamicbase", "-Wl,--image-base=0x400000"])
   strip_relocs(exe)

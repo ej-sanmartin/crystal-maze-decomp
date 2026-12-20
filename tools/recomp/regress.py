@@ -107,6 +107,19 @@ def run_suite(name, refresh):
                                  else "") + line
 
 
+def _native_smoke_ok(patch, t):
+  """Prints and returns whether the last native smoke run passed."""
+  path = os.path.join(ROOT, "local/native/smoke_last.json")
+  try:
+    r = json.load(open(path))
+  except (OSError, ValueError):
+    r = {"passed": 0, "total": 0}
+  ok = r["passed"] == r["total"] and r["total"] >= t["min"]
+  print(f"{'PASS' if ok else 'FAIL'} {patch[:48]}: native smoke "
+        f"{r['passed']}/{r['total']} checks")
+  return ok
+
+
 def check_patches():
   """Checks patches/tests.json against the last diff.json of each suite.
   Returns the number of failed checks (printed)."""
@@ -119,6 +132,9 @@ def check_patches():
       print(f"FAIL {p}: no regression test declared")
       bad += 1
     for t in ts:
+      if t["suite"] == "native":
+        bad += not _native_smoke_ok(p, t)
+        continue
       path = os.path.join(ROOT, "local/recomp", t["suite"], "diff.json")
       recs = [r for r in json.load(open(path))["records"]
               if re.fullmatch(t["kernels"], r["name"])]

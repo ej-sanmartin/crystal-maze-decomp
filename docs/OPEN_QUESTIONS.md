@@ -145,7 +145,19 @@ See `docs/NATIVE_FEASIBILITY.md` for the measured blockers.
   (e.g. `+relay` replacement) or a lifted run [U].
 - Does the engine use its own `dx7drv.dll` D3D7 path or the HLE `ddraw`?
   Affects which of the observed `ddraw` gaps matter [U].
-- 32-bit C++ EH (`__CxxFrameHandler`, `_CxxThrowException`, FuncInfo v1) is
-  not in x86recomp and is used by five images; scope of a patch [U].
 - Does `--track-eip` cost matter for the real images (one store per memory
   instruction)? Not measured [U].
+- C++ EH (patch 0013) gaps [U]: a `try` inside a catch handler of the same
+  frame; pointer conversions (`catch (void*)`); exception specifications;
+  `/EHa` SEH-to-`catch(...)`; `terminate`. Wine ignores
+  `CT_ByReferenceOnly` while MSVC reportedly enforces it, so that rule is
+  untested. The ESP-at-`[frame-4]` layout is verified against Wine only.
+- Rosetta/Wine `fninit` leaves the x87 control word such that
+  `_control87(0,0)` still reports 53-bit precision (0x9001F); the lifted
+  runtime reports 64-bit (0x8001F) after `fninit`. Which is right for
+  hardware is unverified; the `ctl_*` records start from `fldcw 0x27F` [U].
+- Wine's ddraw `GetClipList` with a too-small buffer returns `DD_OK` and
+  size 0, `SetClipList` ignores flags and a first `Initialize` succeeds;
+  adopted as-is, not checked on Windows [P].
+- Registry enumeration order and name case differ from Windows (see
+  `docs/NATIVE_APP.md`) [C].

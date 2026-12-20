@@ -51,8 +51,11 @@ def main():
       fx.ZIG[:3] + ["env"], text=True).split('.lib_dir = "')[1].split('"')[0]
   zig_lib = os.path.join(fx.ROOT, zig_lib)  # absolute paths pass through
   win = ["-isystem", os.path.join(zig_lib, "libc/include/any-windows-any")]
-  run(fx.ZIG + fx.X86 + win + CFLAGS + ["-I" + FIX, "synth_core.c", "synth_gfx.c",
-                         "synth_audio.c", rt, "-o", exe, "-nostdlib",
+  eh_lib = fx.msvcrt_eh_lib(OUT)
+  run(fx.ZIG + fx.X86 + win + CFLAGS + ["-I" + FIX, "-DCXX_NO_XMOD", "synth_core.c",
+                         "synth_gfx.c", "synth_clipper.c", "synth_audio.c", "synth_demo.c",
+                         "synth_diag.c", os.path.join(FIX, "grp_cxx.c"), rt, eh_lib,
+                         "-o", exe, "-nostdlib",
                          "-lkernel32", "-luser32", "-lddraw", "-lntdll",
                          "-Wl,--entry=synth_start", "-Wl,--subsystem,console",
                          "-Wl,--no-dynamicbase", "-Wl,--image-base=0x400000"])

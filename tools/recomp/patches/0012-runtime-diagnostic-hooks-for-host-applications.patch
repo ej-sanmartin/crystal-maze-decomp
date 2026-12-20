@@ -1,0 +1,367 @@
+From 7a35ff7d6724b86621c5525f7b92d5c00c2111a0 Mon Sep 17 00:00:00 2001
+From: cmr-research <noreply@example.invalid>
+Date: Sun, 20 Dec 2026 00:05:38 -0500
+Subject: [PATCH 12/16] runtime: diagnostic hooks for host applications
+
+diag.h: stage, warning and frame hooks plus an import-table snapshot
+(handler present, call count). Hooks are null unless a host sets them.
+---
+ src/runtime/audio/mixer.cpp       |  1 +
+ src/runtime/diag.h                | 42 +++++++++++++++++++++++++++++++
+ src/runtime/dispatch.cpp          |  2 ++
+ src/runtime/gfx/gpu_device.cpp    |  2 ++
+ src/runtime/hle/hle.cpp           | 24 ++++++++++++++++--
+ src/runtime/hle/kernel32.cpp      |  4 +++
+ src/runtime/hle/kernel32_seh.cpp  |  5 ++++
+ src/runtime/hle/present.cpp       |  1 +
+ src/runtime/hle/user32_window.cpp |  2 ++
+ src/runtime/log.cpp               | 15 +++++++++--
+ src/runtime/log.h                 |  2 ++
+ src/runtime/process.cpp           |  7 ++++++
+ 12 files changed, 103 insertions(+), 4 deletions(-)
+ create mode 100644 src/runtime/diag.h
+
+diff --git a/src/runtime/audio/mixer.cpp b/src/runtime/audio/mixer.cpp
+index d1de2c6..a190ca7 100644
+--- a/src/runtime/audio/mixer.cpp
++++ b/src/runtime/audio/mixer.cpp
+@@ -186,6 +186,7 @@ bool Mixer::Open(int rate) {
+   SDL_ResumeAudioStreamDevice(stream_);
+   WarnF("audio: %d Hz stereo on SDL driver '%s'\n", rate,
+         SDL_GetCurrentAudioDriver());
++  diag::Stage("audio.device", SDL_GetCurrentAudioDriver());
+   return true;
+ }
+ 
+diff --git a/src/runtime/diag.h b/src/runtime/diag.h
+new file mode 100644
+index 0000000..24520c9
+--- /dev/null
++++ b/src/runtime/diag.h
+@@ -0,0 +1,42 @@
++#pragma once
++// Observer hooks for host applications that report on the runtime (a launcher
++// with a diagnostic mode): start-up stages, warnings, presented frames and
++// the import table of the loaded guest. All hooks are null by default and
++// cost one predictable branch where they are called.
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace recomp::diag {
++
++// A start-up or run-time milestone, reported once it has been reached:
++// "runtime.image" (EXE mapped, imports bound), "gfx.device",
++// "audio.device", "guest.exit"... `detail` may be empty.
++extern void (*g_stage_hook)(const char* stage, const char* detail);
++// Every WarnF message, formatted (including its trailing newline).
++extern void (*g_warn_hook)(const char* msg);
++// Called after each frame handed to the display.
++extern void (*g_frame_hook)();
++// Called from the host fault handler (SIGSEGV/SIGBUS the runtime cannot
++// attribute to the guest) just before the process exits; `what` says why.
++// Runs in a signal handler.
++extern void (*g_crash_hook)(const char* what);
++
++inline void Stage(const char* stage, const char* detail = "") {
++  if (g_stage_hook) g_stage_hook(stage, detail);
++}
++inline void Frame() {
++  if (g_frame_hook) g_frame_hook();
++}
++
++// One import the HLE bound to a thunk (a static import of the EXE or a
++// lifted DLL, or a GetProcAddress result).
++struct ImportInfo {
++  std::string dll, name;
++  bool has_handler;    // false: calling it is fatal and names it
++  uint64_t calls;      // times the guest has called it
++};
++std::vector<ImportInfo> Imports();
++
++}  // namespace recomp::diag
+diff --git a/src/runtime/dispatch.cpp b/src/runtime/dispatch.cpp
+index c29f039..cfcb4ac 100644
+--- a/src/runtime/dispatch.cpp
++++ b/src/runtime/dispatch.cpp
+@@ -221,6 +221,7 @@ void FaultHandler(int sig, siginfo_t* si, void* uc) {
+         const char m[] = "FATAL: cannot resume after a guest exception "
+                          "from a fault on this host\n";
+         (void)!write(2, m, sizeof m - 1);
++        if (diag::g_crash_hook) diag::g_crash_hook(m);
+         _exit(4);
+       }
+     }
+@@ -252,6 +253,7 @@ void FaultHandler(int sig, siginfo_t* si, void* uc) {
+   void* frames[48];
+   int nf = backtrace(frames, 48);
+   backtrace_symbols_fd(frames, nf, 2);
++  if (diag::g_crash_hook) diag::g_crash_hook(buf);
+   _exit(4);
+ }
+ }  // namespace
+diff --git a/src/runtime/gfx/gpu_device.cpp b/src/runtime/gfx/gpu_device.cpp
+index 3cdadac..0477de7 100644
+--- a/src/runtime/gfx/gpu_device.cpp
++++ b/src/runtime/gfx/gpu_device.cpp
+@@ -409,6 +409,7 @@ class GpuDevice final : public Device {
+ 
+     InitDefaults();
+     std::fprintf(stderr, "gfx: SDL_GPU (%s)\n", SDL_GetGPUDeviceDriver(dev_));
++    diag::Stage("gfx.device", SDL_GetGPUDeviceDriver(dev_));
+     return true;
+   }
+ 
+@@ -477,6 +478,7 @@ class GpuDevice final : public Device {
+     BindTarget();
+     std::fprintf(stderr, "gfx: back buffer %dx%d%s\n", w, h,
+                  vsync ? " (vsync)" : mailbox_emulated_ ? " (mailbox on vsync)" : "");
++    diag::Stage("gfx.backbuffer", (std::to_string(w) + "x" + std::to_string(h)).c_str());
+   }
+ 
+   // ---- resources
+diff --git a/src/runtime/hle/hle.cpp b/src/runtime/hle/hle.cpp
+index 65031ec..cf97b30 100644
+--- a/src/runtime/hle/hle.cpp
++++ b/src/runtime/hle/hle.cpp
+@@ -10,6 +10,7 @@
+ #include <deque>
+ #include <vector>
+ 
++#include "runtime/diag.h"
+ #include "runtime/hle/win32.h"
+ #include "runtime/log.h"
+ #include "runtime/watchdog.h"
+@@ -40,6 +41,9 @@ struct Slot {
+   // its worker thread uploads textures while the main thread renders,
+   // and neither our ddraw state nor the d3d9 device is reentrant.
+   bool graphics;
++  std::atomic<uint64_t> calls{0};  // diag::Imports
++  Slot(std::string d, std::string n, const Def* f, bool g)
++      : dll(std::move(d)), name(std::move(n)), def(f), graphics(g) {}
+ };
+ 
+ std::mutex g_slots_mu;  // serialises AddSlot
+@@ -75,8 +79,8 @@ gaddr AddSlot(const std::string& dll, const std::string& name) {
+   if (g_slots.size() >= kMaxSlots) FatalF("thunk region exhausted");
+   gaddr thunk = ThunkBase() + uint32_t(g_slots.size()) * kThunkStride;
+   auto it = Registry().find({dll, name});
+-  g_slots.push_back({dll, name, it == Registry().end() ? nullptr : &it->second,
+-                     dll == "ddraw.dll"});
++  g_slots.emplace_back(dll, name, it == Registry().end() ? nullptr : &it->second,
++                       dll == "ddraw.dll");
+   g_slot_table[g_slots.size() - 1].store(&g_slots.back(),
+                                          std::memory_order_release);
+   return thunk;
+@@ -163,6 +167,7 @@ void CallThunk(Ctx& c, gaddr thunk) {
+            "x64 guests (HLE64) (return address %08llX)",
+            s->dll.c_str(), s->name.c_str(), ret);
+   const Def& d = *s->def;
++  const_cast<Slot*>(s)->calls.fetch_add(1, std::memory_order_relaxed);
+   // <ID>_TRACE_FILTER=mss32 (substring of "dll!name") narrows the trace.
+   static const char* filter = Env("TRACE_FILTER");
+   const bool trace = g_trace && (!filter || (s->dll + "!" + s->name).find(filter) !=
+@@ -212,6 +217,21 @@ void CallThunk(Ctx& c, gaddr thunk) {
+   }
+ }
+ 
++}  // namespace recomp::hle
++
++namespace recomp::diag {
++std::vector<ImportInfo> Imports() {
++  std::vector<ImportInfo> out;
++  std::lock_guard<std::mutex> l(hle::g_slots_mu);
++  for (const auto& s : hle::g_slots)
++    out.push_back({s.dll, s.name, s.def != nullptr,
++                   s.calls.load(std::memory_order_relaxed)});
++  return out;
++}
++}  // namespace recomp::diag
++
++namespace recomp::hle {
++
+ gaddr ModuleHandle(const std::string& dll) {
+   std::string n = NormaliseDll(dll);
+   const auto& k = KnownDlls();
+diff --git a/src/runtime/hle/kernel32.cpp b/src/runtime/hle/kernel32.cpp
+index fd47fac..5fdcfbb 100644
+--- a/src/runtime/hle/kernel32.cpp
++++ b/src/runtime/hle/kernel32.cpp
+@@ -241,12 +241,15 @@ gaddr LoadModule(Ctx& c, const char* api, const std::string& n) {
+       SetLastError(kErrorDllInitFailed);
+       return 0;
+     }
++    diag::Stage("module.load", ("guest " + m->name).c_str());
+     return m->img.image_base;
+   }
+   gaddr h = ModuleHandle(n);
+   if (!h) {
+     WarnF("%s(%s): not provided\n", api, n.c_str());
+     SetLastError(kErrorModNotFound);
++  } else {
++    diag::Stage("module.load", ("runtime " + NormaliseDll(n)).c_str());
+   }
+   return h;
+ }
+@@ -389,6 +392,7 @@ HLE64("kernel32.dll", ExitProcess, 1) {
+   std::fflush(stdout);
+   std::fprintf(stderr, "ExitProcess(%u)\n", code);
+   std::fflush(stderr);
++  diag::Stage("guest.exit", std::to_string(code).c_str());
+   std::_Exit(int(code));
+ }
+ 
+diff --git a/src/runtime/hle/kernel32_seh.cpp b/src/runtime/hle/kernel32_seh.cpp
+index 35eb0c3..28a3b1f 100644
+--- a/src/runtime/hle/kernel32_seh.cpp
++++ b/src/runtime/hle/kernel32_seh.cpp
+@@ -74,6 +74,11 @@ bool DispatchException(Ctx& c, uint32_t code, uint32_t flags, uint32_t nparams,
+   Wr32(rec + 0x10, nparams);
+   for (uint32_t i = 0; i < nparams; i++) Wr32(rec + 0x14 + 4 * i, params[i]);
+   FillContext(ctx, c, eip, saved_esp + 4 + 16);
++  {
++    char what[48];
++    std::snprintf(what, sizeof what, "%08X at %08X", code, eip);
++    diag::Stage("guest.exception", what);
++  }
+ 
+   RECOMP_TRACE("  exception %08X at %08X (params %u: %08X %08X), walking SEH chain\n",
+             code, eip, nparams, nparams > 0 ? params[0] : 0,
+diff --git a/src/runtime/hle/present.cpp b/src/runtime/hle/present.cpp
+index 1d15152..79a5aac 100644
+--- a/src/runtime/hle/present.cpp
++++ b/src/runtime/hle/present.cpp
+@@ -45,6 +45,7 @@ void PresentFrame(gfx::Device& dev, int w, int h) {
+     }
+   }
+   dev.Present();
++  diag::Frame();
+   // Loading screens present without pumping messages; keep answering the
+   // window system (compositor pings) so the window does not look hung.
+   // Events are only queued for the game, as Windows would.
+diff --git a/src/runtime/hle/user32_window.cpp b/src/runtime/hle/user32_window.cpp
+index 0b622ea..09a87df 100644
+--- a/src/runtime/hle/user32_window.cpp
++++ b/src/runtime/hle/user32_window.cpp
+@@ -1002,6 +1002,7 @@ uint32_t CreateSdl2Window(const std::string& title_utf8, int w, int h, SDL_Windo
+   win.sdl = SDL_CreateWindow(title_utf8.c_str(), ToPoints(nullptr, w), ToPoints(nullptr, h),
+                              flags | SDL_WINDOW_HIGH_PIXEL_DENSITY | hle::GfxWindowFlags());
+   if (!win.sdl) return 0;
++  diag::Stage("window.created", title_utf8.c_str());
+   win.title = title_utf8;
+   win.w = w;
+   win.h = h;
+@@ -1243,6 +1244,7 @@ HLE("user32.dll", CreateWindowExA, 12) {
+                                SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY |
+                                    GfxWindowFlags());
+     if (!win.sdl) FatalF("SDL_CreateWindow: %s", SDL_GetError());
++    diag::Stage("window.created", win.title.c_str());
+   }
+   uint32_t hwnd = win.hwnd;
+   {
+diff --git a/src/runtime/log.cpp b/src/runtime/log.cpp
+index ebc39d2..0086c76 100644
+--- a/src/runtime/log.cpp
++++ b/src/runtime/log.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "runtime/log.h"
+ 
++#include "runtime/diag.h"
++
+ #include <cstdarg>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -12,6 +14,13 @@ namespace recomp {
+ bool g_trace = false;
+ void (*g_fatal_report)(const char* msg) = nullptr;
+ 
++namespace diag {
++void (*g_stage_hook)(const char*, const char*) = nullptr;
++void (*g_warn_hook)(const char*) = nullptr;
++void (*g_frame_hook)() = nullptr;
++void (*g_crash_hook)(const char*) = nullptr;
++}  // namespace diag
++
+ void FatalF(const char* fmt, ...) {
+   char msg[2048];
+   va_list ap;
+@@ -25,11 +34,13 @@ void FatalF(const char* fmt, ...) {
+ }
+ 
+ void WarnF(const char* fmt, ...) {
+-  std::fprintf(stderr, "warning: ");
++  char msg[2048];
+   va_list ap;
+   va_start(ap, fmt);
+-  std::vfprintf(stderr, fmt, ap);
++  std::vsnprintf(msg, sizeof msg, fmt, ap);
+   va_end(ap);
++  std::fprintf(stderr, "warning: %s", msg);
++  if (diag::g_warn_hook) diag::g_warn_hook(msg);
+ }
+ 
+ void TraceF(const char* fmt, ...) {
+diff --git a/src/runtime/log.h b/src/runtime/log.h
+index d961619..8084624 100644
+--- a/src/runtime/log.h
++++ b/src/runtime/log.h
+@@ -4,6 +4,8 @@
+ 
+ #include <cstdio>
+ 
++#include "runtime/diag.h"
++
+ namespace recomp {
+ 
+ extern bool g_trace;
+diff --git a/src/runtime/process.cpp b/src/runtime/process.cpp
+index 0682266..6171907 100644
+--- a/src/runtime/process.cpp
++++ b/src/runtime/process.cpp
+@@ -18,6 +18,7 @@
+ #include <memory>
+ #include <mutex>
+ 
++#include "runtime/diag.h"
+ #include "runtime/hle/hle.h"
+ #include "runtime/hle/kernel32_state.h"
+ #include "runtime/lifted.h"
+@@ -397,8 +398,10 @@ int RunProcess(const GameConfig& game, const std::string& exe_path,
+   p.game_args = game_args;
+   StartWatchdog();
+   p.x64 = PeImage::IsX64File(exe_path);
++  diag::Stage("runtime.start", p.x64 ? "x64 guest" : "x86 guest");
+   if (!p.mem.Reserve(p.x64 ? kArenaBits64 : 32)) FatalF("cannot reserve the guest arena");
+   g_guest_base = p.mem.base();
++  diag::Stage("runtime.arena", "");
+   // Calls to import thunks go to HLE handlers (Dispatch); nothing runs
+   // there, but the IAT values point at committed memory as on Windows.
+   const gaddr thunks = p.x64 ? kThunkBase64 : kThunkBase;
+@@ -410,12 +413,14 @@ int RunProcess(const GameConfig& game, const std::string& exe_path,
+   std::string err;
+   if (!p.img.Load(exe_path, p.mem, &err, 0, hle::ImportThunk))
+     FatalF("%s", err.c_str());
++  diag::Stage("runtime.image", game.exe_name.c_str());
+   for (const auto& d : game.lifted_dlls) {
+     Module& m = p.modules.emplace_back();
+     m.name = hle::NormaliseDll(d.name);
+     m.host_path = HostPath(GuestGameDir() + "\\" + d.name);
+     m.base = d.base;
+     MapModule(m);
++    diag::Stage("runtime.module", m.name.c_str());
+   }
+ 
+   if (p.x64) {
+@@ -456,8 +461,10 @@ int RunProcess(const GameConfig& game, const std::string& exe_path,
+ 
+   InitDispatch();
+   InitKernel32State();
++  diag::Stage("runtime.dispatch", "");
+ 
+   Thread* main = CreateGuestThread(p.img.stack_reserve);
++  diag::Stage("runtime.entry", "");
+   return int(RunOnMainThread(main, p.img.entry));
+ }
+ 

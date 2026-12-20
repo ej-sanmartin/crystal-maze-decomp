@@ -31,6 +31,9 @@ Static reverse engineering and research on *Crystal Maze* (2003, WildTangent,
  (`windows_bundle.py`, `windows_compare.py`, `windows/`). Fixtures and
  host in `experiments/recomp_*`. See `docs/RECOMP_EVALUATION.md`,
  `docs/COMPAT_CENSUS.md`, `docs/WINDOWS_VALIDATION.md`.
+- `tools/native/` - native macOS app driver: `cmr_native.py` (build, run,
+ verify, test, symbolicate, lldb), bundling, smoke suite. App sources in
+ `experiments/native_app/`. See `docs/NATIVE_APP.md`.
 - `tests/` - Python unit tests with synthetic in-memory fixtures
   (`tests/fixtures/synthetic.py`). Never put real game bytes in fixtures.
 - `experiments/` - original C++20 code (CMake + Ninja): `core/` library and

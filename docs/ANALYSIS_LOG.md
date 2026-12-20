@@ -298,3 +298,10 @@ Failed, discarded or confounded approaches (so they are not repeated):
 - **Wine for the MMX tag word.** Rosetta reports FFFF; `mmx_tag_all_written`
   pins the architectural 0xAAAA via `expect` instead.
 - **Windows validation** is tooling only; no run was possible here.
+
+### Sprint 3 failed approaches (flag: this file is over 300 lines)
+
+- Wine `CT_ByReferenceOnly` test (hier4): Wine matches by-ref-only types,
+  so the check was removed and replaced by a handler-order record.
+- `ctl_initial` differed after the mmx group (`fninit`), not a runtime bug;
+  fixtures now `fldcw` first. Clip lists must be banded like GDI regions.

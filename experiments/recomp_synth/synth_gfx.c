@@ -14,6 +14,8 @@
 #include "emit.h"
 #include "synth.h"
 
+void run_clipper(IDirectDraw7* dd, IDirectDrawSurface7* surf, HWND wnd);
+
 // -DSYNTH_STAGE0_DEFAULT leaves texture stage 0 at its D3D7 defaults for the
 // untextured draws (minimal repro for the no-texture MODULATE finding).
 // Render-target surface: -DSYNTH_RT_OFFSCREEN selects a plain offscreen
@@ -82,6 +84,7 @@ void run_gfx(void) {
   sd.ddsCaps.dwCaps = SYNTH_RT_CAPS;
   IDirectDrawSurface7* rt = 0;
   emit("gfx_surface", 0, (uint32_t)IDirectDraw7_CreateSurface(dd, &sd, &rt, 0), 8);
+  run_clipper(dd, rt, wnd);
   IDirect3D7* d3d = 0;
   emit("gfx_d3d_qi", 0, (uint32_t)IDirectDraw7_QueryInterface(dd, &IID_IDirect3D7, (void**)&d3d), 8);
   IDirect3DDevice7* dev = 0;

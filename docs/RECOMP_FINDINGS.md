@@ -84,9 +84,8 @@ The sprint-1 census is done (`COMPAT_CENSUS.md`). D3D7 stage 0 and
 offscreen targets, and `ExceptionAddress`, are fixed on fixtures.
 Remaining work, in order:
 
-1. **32-bit MSVC C++ EH.** Fixture with hand-built FuncInfo tables
-   (throw/catch, unwinding destructors, rethrow across modules), then
-   implement `__CxxFrameHandler` / `_CxxThrowException` for PE32.
+1. ~~32-bit MSVC C++ EH~~ done in Sprint 3 (patch 0013, 22 records
+   against Wine).
 2. **msvcrt and msvcp60.** Alias msvcrt names that match ucrtbase; add
    the MSVC6 C++ ABI only as far as the live path needs it.
 3. **Win32 and DirectDraw v1.** Fill the P0 names that a first lifted
@@ -94,7 +93,7 @@ Remaining work, in order:
    `IDirectDrawSurface` / clipper methods.
 4. **Windows hardware reference** (`WINDOWS_VALIDATION.md`) when a
    Windows x86-64 machine is available. Not run yet.
-5. Upstream the eleven patches as separate pull requests once the user
+5. Upstream the sixteen patches as separate pull requests once the user
    approves. Nothing has been pushed upstream.
 
 A first native boot of the real images is not the next step: C++ EH,

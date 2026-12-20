@@ -1,0 +1,12 @@
+# LLDB setup for CMRNative (python3 tools/native/cmr_native.py lldb).
+# The runtime turns guest memory faults into guest exceptions with SIGSEGV
+# and SIGBUS, so the debugger must pass them on silently; only a fault the
+# runtime cannot attribute to the guest ends the process (and then shows up
+# as the app's own crash report).
+process handle SIGSEGV -n false -p true -s false
+process handle SIGBUS -n false -p true -s false
+# Stop where the runtime reports a fatal error or the app finishes badly.
+breakpoint set -n recomp::FatalF -N fatal
+breakpoint set -n abort -N abort
+settings set target.process.stop-on-exec false
+settings set target.inline-breakpoint-strategy always

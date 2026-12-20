@@ -7,15 +7,20 @@ void run_x87(void);
 void run_mmx(void);
 void run_seh(void);
 void run_xmod(void);
+void run_cxx(void);
+void run_api(void);
 
 void reg_start(void) {
   // Group selection by command-line token; no token runs everything.
   const int all = !(has_arg(" core") || has_arg(" x87") || has_arg(" mmx") ||
-                    has_arg(" seh") || has_arg(" xmod"));
+                    has_arg(" seh") || has_arg(" xmod") ||
+                    has_arg(" cxx") || has_arg(" api"));
   if (all || has_arg(" core")) run_core();
   if (all || has_arg(" x87")) run_x87();
   if (all || has_arg(" mmx")) run_mmx();
   if (all || has_arg(" seh")) run_seh();
   if (all || has_arg(" xmod")) run_xmod();
+  if (all || has_arg(" cxx")) run_cxx();
+  if (all || has_arg(" api")) run_api();
   ExitProcess(0);
 }

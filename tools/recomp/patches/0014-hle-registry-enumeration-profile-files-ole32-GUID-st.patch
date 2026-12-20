@@ -1,0 +1,652 @@
+From c65571832f14e205d7baea437ccd50358adc7283 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Sun, 20 Dec 2026 00:52:05 -0500
+Subject: [PATCH 14/16] hle: registry enumeration, profile files, ole32 GUID
+ strings, small user32 helpers
+
+Moves ole32/oleaut32 out of advapi32.cpp into ole32.cpp and adds
+CLSIDFromString, StringFromCLSID and CoTaskMemRealloc. Adds RegOpenKeyA,
+RegDeleteValueA, RegDeleteKeyA, RegEnumKeyExA, RegEnumValueA, the private
+profile functions, lstrlenW, CharNextA, CharLowerBuffA and UnionRect.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ CMakeLists.txt                  |   2 +
+ src/runtime/hle/advapi32.cpp    | 178 ++++++++++++------------
+ src/runtime/hle/generic_api.cpp | 235 ++++++++++++++++++++++++++++++++
+ src/runtime/hle/ole32.cpp       | 154 +++++++++++++++++++++
+ 4 files changed, 485 insertions(+), 84 deletions(-)
+ create mode 100644 src/runtime/hle/generic_api.cpp
+ create mode 100644 src/runtime/hle/ole32.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d42454c..2988d1c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -103,6 +103,8 @@ add_library(recomp_runtime SHARED
+   src/runtime/hle/msvcrt_eh.cpp
+   src/runtime/hle/kernel32_misc.cpp
+   src/runtime/hle/advapi32.cpp
++  src/runtime/hle/ole32.cpp
++  src/runtime/hle/generic_api.cpp
+   src/runtime/hle/user32_input.cpp
+   src/runtime/hle/user32_window.cpp
+   src/runtime/hle/gdi32.cpp
+diff --git a/src/runtime/hle/advapi32.cpp b/src/runtime/hle/advapi32.cpp
+index 28458ca..d20281e 100644
+--- a/src/runtime/hle/advapi32.cpp
++++ b/src/runtime/hle/advapi32.cpp
+@@ -1,9 +1,10 @@
+-// advapi32 (registry, user name) and the small ole32/oleaut32 surface the
+-// game uses.
++// advapi32: the registry and the user name.
+ //
+ // The registry is an in-memory tree persisted to
+ // $XDG_DATA_HOME/<id>/registry.txt. It is seeded with what the retail
+-// installer would have written (GameConfig::registry).
++// installer would have written (GameConfig::registry). Key and value names
++// are kept lower case, and enumeration is in name order (Windows lists
++// values in creation order and keeps the case).
+ 
+ #include <cstdlib>
+ #include <cstring>
+@@ -28,6 +29,7 @@ using namespace win32;
+ constexpr uint32_t kHkeyClassesRoot = 0x80000000, kHkeyCurrentUser = 0x80000001,
+                    kHkeyLocalMachine = 0x80000002, kHkeyUsers = 0x80000003;
+ constexpr uint32_t kRegSz = 1;
++constexpr uint32_t kErrorNoMoreItems = 259;
+ 
+ struct RegValue {
+   uint32_t type;
+@@ -201,101 +203,109 @@ HLE("advapi32.dll", RegSetValueExA, 6) {
+   return kErrorSuccess;
+ }
+ 
+-HLE("advapi32.dll", GetUserNameA, 2) {
+-  std::string n = "Player";
+-  uint32_t buf = Arg(c, 0), psize = Arg(c, 1);
+-  if (Rd32(psize) < n.size() + 1) {
+-    Wr32(psize, uint32_t(n.size() + 1));
+-    SetLastError(kErrorInsufficientBuffer);
+-    return 0;
+-  }
+-  PutStr(buf, n);
+-  Wr32(psize, uint32_t(n.size() + 1));
+-  return 1;
++// (hkey, subkey, phkResult): the pre-"Ex" open.
++HLE("advapi32.dll", RegOpenKeyA, 3) {
++  std::lock_guard<std::mutex> l(g_reg_mu);
++  LoadOnce();
++  std::string base = RootName(Arg(c, 0));
++  if (base.empty()) return kErrorInvalidHandle;
++  std::string path = Join(base, Arg(c, 1) ? GStr(Arg(c, 1)) : "");
++  if (!g_reg.count(path) && path != base) return kErrorFileNotFound;
++  uint32_t h = g_next_hkey += 4;
++  g_open[h] = path;
++  Wr32(Arg(c, 2), h);
++  return kErrorSuccess;
+ }
+ 
+-// ---- ole32 ------------------------------------------------------------------
+-
+-HLE("ole32.dll", CoInitialize, 1) { return 0; }  // S_OK
+-HLE("ole32.dll", CoInitializeEx, 2) { return 0; }
+-HLE("ole32.dll", CoUninitialize, 0) { return 0; }
+-
+-// The COM task allocator: the process heap (a NULL free is a no-op).
+-HLE64("ole32.dll", CoTaskMemAlloc, 1) { return HeapAllocProcess(Arg(c, 0), false); }
+-HLE64("ole32.dll", CoTaskMemFree, 1) {
+-  if (Arg(c, 0)) HeapFreeProcess(Arg(c, 0));
+-  return 0;
++HLE("advapi32.dll", RegDeleteValueA, 2) {
++  std::lock_guard<std::mutex> l(g_reg_mu);
++  LoadOnce();
++  auto k = g_reg.find(RootName(Arg(c, 0)));
++  if (k == g_reg.end()) return kErrorInvalidHandle;
++  if (!k->second.erase(Lower(Arg(c, 1) ? GStr(Arg(c, 1)) : ""))) return kErrorFileNotFound;
++  Save();
++  return kErrorSuccess;
+ }
+ 
+-// (rclsid, pUnkOuter, dwClsContext, riid, ppv): the classes HLE modules
+-// register (com.h). The others games create are optional and
+-// REGDB_E_CLASSNOTREG reads as "not installed", as on a system without
+-// them: DirectPlay8 (multiplayer), the Zone update object and the Game
+-// Explorer (VerifyAccess: access is then not denied).
+-HLE("ole32.dll", CoCreateInstance, 5) {
+-  uint32_t clsid = Arg(c, 0), out = Arg(c, 4);
+-  if (com::CreateFn create = com::FindCoClass(clsid)) {
+-    uint32_t obj = 0;
+-    uint32_t hr = create(Arg(c, 3), &obj);
+-    if (out) Wr32(out, obj);
+-    return hr;
+-  }
+-  WarnF("CoCreateInstance({%08X-...}): class not available\n", Rd32(clsid));
+-  if (out) Wr32(out, 0);
+-  return 0x80040154;
++// The immediate subkey names of `path`, in name order.
++std::vector<std::string> SubKeys(const std::string& path) {
++  std::vector<std::string> names;
++  std::string prefix = path + "\\";
++  for (const auto& [k, v] : g_reg)
++    if (k.compare(0, prefix.size(), prefix) == 0 &&
++        k.find('\\', prefix.size()) == std::string::npos)
++      names.push_back(k.substr(prefix.size()));
++  return names;
+ }
+ 
+-// (pProxy, dwAuthnSvc, dwAuthzSvc, pServerPrincName, dwAuthnLevel,
+-// dwImpLevel, pAuthInfo, dwCapabilities): the objects are in-process, so
+-// there is no proxy security to set.
+-HLE("ole32.dll", CoSetProxyBlanket, 8) { return 0; }
+-
+-HLE("ole32.dll", CoCreateGuid, 1) {
+-  static std::mt19937_64 rng{std::random_device{}()};
+-  uint32_t g = Arg(c, 0);
+-  for (int i = 0; i < 4; i++) Wr32(g + 4 * i, uint32_t(rng()));
+-  Wr8(g + 7, uint8_t((g_proc->mem.read<uint8_t>(g + 7) & 0x0F) | 0x40));  // v4
+-  return 0;
++// NT semantics: a key with subkeys cannot be deleted (Windows 9x deleted
++// the whole subtree).
++HLE("advapi32.dll", RegDeleteKeyA, 2) {
++  std::lock_guard<std::mutex> l(g_reg_mu);
++  LoadOnce();
++  std::string base = RootName(Arg(c, 0));
++  if (base.empty()) return kErrorInvalidHandle;
++  std::string path = Join(base, GStr(Arg(c, 1)));
++  if (!g_reg.count(path)) return kErrorFileNotFound;
++  if (!SubKeys(path).empty()) return kErrorAccessDenied;
++  g_reg.erase(path);
++  Save();
++  return kErrorSuccess;
+ }
+ 
+-HLE("ole32.dll", StringFromGUID2, 3) {
+-  uint32_t g = Arg(c, 0), out = Arg(c, 1), cap = Arg(c, 2);
+-  char buf[64];
+-  const uint8_t* b = GPtr(g + 8);
+-  std::snprintf(buf, sizeof buf,
+-                "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", Rd32(g),
+-                Rd16(g + 4), Rd16(g + 6), b[0], b[1], b[2], b[3], b[4], b[5],
+-                b[6], b[7]);
+-  size_t n = std::strlen(buf) + 1;
+-  if (cap < n) return 0;
+-  PutWStr(out, buf);
+-  return uint32_t(n);
++// Copies `name` to buf if it fits in *size (with the NUL) and sets *size to
++// the length. False (ERROR_MORE_DATA) if it does not fit.
++bool PutEnumName(const std::string& name, uint32_t buf, uint32_t size_ptr) {
++  if (Rd32(size_ptr) < name.size() + 1) return false;
++  PutStr(buf, name);
++  Wr32(size_ptr, uint32_t(name.size()));
++  return true;
+ }
+ 
+-HLE("ole32.dll", IIDFromString, 2) {
+-  std::string s = Narrow(GWStr(Arg(c, 0)));
+-  unsigned int d1, d2, d3, b[8];
+-  if (std::sscanf(s.c_str(), "{%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x}", &d1,
+-                  &d2, &d3, &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &b[6],
+-                  &b[7]) != 11)
+-    return kEInvalidArg;
+-  uint32_t g = Arg(c, 1);
+-  Wr32(g, d1);
+-  Wr16(g + 4, uint16_t(d2));
+-  Wr16(g + 6, uint16_t(d3));
+-  for (int i = 0; i < 8; i++) Wr8(g + 8 + i, uint8_t(b[i]));
+-  return 0;
++// (hkey, index, name, pcchName, reserved, class, pcchClass, lastWrite)
++HLE("advapi32.dll", RegEnumKeyExA, 8) {
++  std::lock_guard<std::mutex> l(g_reg_mu);
++  LoadOnce();
++  std::string key = RootName(Arg(c, 0));
++  if (key.empty()) return kErrorInvalidHandle;
++  std::vector<std::string> names = SubKeys(key);
++  if (Arg(c, 1) >= names.size()) return kErrorNoMoreItems;
++  if (Arg(c, 6)) Wr32(Arg(c, 6), 0);
++  return PutEnumName(names[Arg(c, 1)], Arg(c, 2), Arg(c, 3)) ? kErrorSuccess
++                                                             : kErrorMoreData;
+ }
+ 
+-// ---- oleaut32 (imported by ordinal) -----------------------------------------
+-
+-HLE_NAMED("oleaut32.dll", "#2", SysAllocString, 1) {
+-  return Arg(c, 0) ? com::AllocBstr(GWStr(Arg(c, 0))) : 0;
++// (hkey, index, name, pcchName, reserved, pType, data, pcbData)
++HLE("advapi32.dll", RegEnumValueA, 8) {
++  std::lock_guard<std::mutex> l(g_reg_mu);
++  LoadOnce();
++  auto k = g_reg.find(RootName(Arg(c, 0)));
++  if (k == g_reg.end()) return kErrorInvalidHandle;
++  if (Arg(c, 1) >= k->second.size()) return kErrorNoMoreItems;
++  auto v = std::next(k->second.begin(), Arg(c, 1));
++  if (!PutEnumName(v->first, Arg(c, 2), Arg(c, 3))) return kErrorMoreData;
++  if (Arg(c, 5)) Wr32(Arg(c, 5), v->second.type);
++  uint32_t size_ptr = Arg(c, 7), n = uint32_t(v->second.data.size());
++  if (!size_ptr) return kErrorSuccess;
++  uint32_t cap = Rd32(size_ptr);
++  Wr32(size_ptr, n);
++  if (!Arg(c, 6)) return kErrorSuccess;
++  if (cap < n) return kErrorMoreData;
++  std::memcpy(GPtr(Arg(c, 6)), v->second.data.data(), n);
++  return kErrorSuccess;
+ }
+ 
+-HLE_NAMED("oleaut32.dll", "#6", SysFreeString, 1) {
+-  com::FreeBstr(Arg(c, 0));
+-  return 0;
++HLE("advapi32.dll", GetUserNameA, 2) {
++  std::string n = "Player";
++  uint32_t buf = Arg(c, 0), psize = Arg(c, 1);
++  if (Rd32(psize) < n.size() + 1) {
++    Wr32(psize, uint32_t(n.size() + 1));
++    SetLastError(kErrorInsufficientBuffer);
++    return 0;
++  }
++  PutStr(buf, n);
++  Wr32(psize, uint32_t(n.size() + 1));
++  return 1;
+ }
+ 
+ }  // namespace
+diff --git a/src/runtime/hle/generic_api.cpp b/src/runtime/hle/generic_api.cpp
+new file mode 100644
+index 0000000..7a16614
+--- /dev/null
++++ b/src/runtime/hle/generic_api.cpp
+@@ -0,0 +1,235 @@
++// Small, self-contained Win32 functions with exact documented behaviour:
++// private profile (INI) files, lstrlenW, CharNextA/CharLowerBuffA and
++// UnionRect. Each is covered by a record in the regression fixtures
++// (experiments/recomp_fixtures/grp_api.c, compared against Wine).
++
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++#include <vector>
++
++#include "runtime/hle/hle.h"
++#include "runtime/hle/kernel32_state.h"
++#include "runtime/hle/win32.h"
++#include "runtime/log.h"
++
++namespace recomp::hle {
++namespace {
++
++using namespace win32;
++
++// ---- private profile files -------------------------------------------------
++
++std::string Trim(const std::string& s) {
++  size_t a = s.find_first_not_of(" \t\r"), b = s.find_last_not_of(" \t\r");
++  return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
++}
++
++// The guest path of a profile file: a bare name lives in the Windows
++// directory.
++std::string IniPath(uint32_t name) {
++  std::string p = GStr(name);
++  return p.find_first_of("\\/:") == std::string::npos ? "C:\\Windows\\" + p : p;
++}
++
++std::vector<std::string> ReadLines(const std::string& host) {
++  std::vector<std::string> lines;
++  std::ifstream f(host);
++  for (std::string l; std::getline(f, l);) {
++    if (!l.empty() && l.back() == '\r') l.pop_back();
++    lines.push_back(l);
++  }
++  return lines;
++}
++
++// "[name]" -> name, "" for any other line.
++std::string SectionOf(const std::string& line) {
++  std::string t = Trim(line);
++  return t.size() > 1 && t[0] == '[' && t.find(']') != std::string::npos
++             ? t.substr(1, t.find(']') - 1) : std::string();
++}
++
++// Key of a "key=value" line ("" for comments and other lines).
++bool KeyValue(const std::string& line, std::string* key, std::string* val) {
++  std::string t = Trim(line);
++  size_t eq = t.find('=');
++  if (t.empty() || t[0] == ';' || t[0] == '[' || eq == std::string::npos)
++    return false;
++  *key = Trim(t.substr(0, eq));
++  *val = Trim(t.substr(eq + 1));
++  if (val->size() >= 2 && val->front() == val->back() &&
++      (val->front() == '"' || val->front() == '\''))
++    *val = val->substr(1, val->size() - 2);
++  return true;
++}
++
++// The lines [first, last) of section `name`; first == last == size if absent.
++bool FindSection(const std::vector<std::string>& lines, const std::string& name,
++                 size_t* first, size_t* last) {
++  size_t i = 0;
++  for (; i < lines.size(); i++)
++    if (!SectionOf(lines[i]).empty() && Lower(SectionOf(lines[i])) == Lower(name))
++      break;
++  if (i == lines.size()) return false;
++  *first = i + 1;
++  for (i = *first; i < lines.size() && SectionOf(lines[i]).empty(); i++) {}
++  *last = i;
++  return true;
++}
++
++// Copies a double-NUL list or a string into the guest buffer the way the
++// profile functions do; returns the character count (without the NUL).
++uint32_t PutProfile(uint32_t buf, uint32_t cap, const std::vector<std::string>& v,
++                    bool list) {
++  std::string out;
++  for (const auto& s : v) out += s + (list ? std::string(1, '\0') : "");
++  if (!list && !v.empty()) out = v[0];
++  if (cap < (list ? 2u : 1u)) return 0;
++  size_t room = cap - (list ? 2 : 1);
++  if (out.size() > room) out.resize(room);
++  std::memcpy(GPtr(buf), out.data(), out.size());
++  GPtr(buf)[out.size()] = 0;
++  if (list) GPtr(buf)[out.size() + 1] = 0;
++  return uint32_t(out.size());
++}
++
++// (app, key, default, buf, size, file)
++HLE("kernel32.dll", GetPrivateProfileStringA, 6) {
++  std::vector<std::string> lines = ReadLines(HostPath(IniPath(Arg(c, 5))));
++  uint32_t buf = Arg(c, 3), cap = Arg(c, 4);
++  std::string def = Arg(c, 2) ? GStr(Arg(c, 2)) : "";
++  std::vector<std::string> found;
++  if (!Arg(c, 0)) {  // all section names
++    for (const auto& l : lines)
++      if (!SectionOf(l).empty()) found.push_back(SectionOf(l));
++    return PutProfile(buf, cap, found, true);
++  }
++  size_t first, last;
++  bool have = FindSection(lines, GStr(Arg(c, 0)), &first, &last);
++  if (!Arg(c, 1)) {  // all keys of the section
++    for (size_t i = first; have && i < last; i++) {
++      std::string k, v;
++      if (KeyValue(lines[i], &k, &v)) found.push_back(k);
++    }
++    return PutProfile(buf, cap, found, true);
++  }
++  std::string want = Lower(GStr(Arg(c, 1))), value = def;
++  for (size_t i = first; have && i < last; i++) {
++    std::string k, v;
++    if (KeyValue(lines[i], &k, &v) && Lower(k) == want) {
++      value = v;
++      break;
++    }
++  }
++  return PutProfile(buf, cap, {value}, false);
++}
++
++// (app, key, default, file): the value's leading decimal digits.
++HLE("kernel32.dll", GetPrivateProfileIntA, 4) {
++  std::vector<std::string> lines = ReadLines(HostPath(IniPath(Arg(c, 3))));
++  size_t first, last;
++  std::string want = Lower(GStr(Arg(c, 1)));
++  if (FindSection(lines, GStr(Arg(c, 0)), &first, &last))
++    for (size_t i = first; i < last; i++) {
++      std::string k, v;
++      if (KeyValue(lines[i], &k, &v) && Lower(k) == want)
++        return uint32_t(std::strtol(v.c_str(), nullptr, 10));
++    }
++  return Arg(c, 2);
++}
++
++// (app, key, value, file): a NULL key deletes the section, a NULL value the
++// key; a missing section or key is appended.
++HLE("kernel32.dll", WritePrivateProfileStringA, 4) {
++  std::string host = HostPath(IniPath(Arg(c, 3)), PathAccess::kUpdate);
++  std::vector<std::string> lines = ReadLines(host);
++  std::string app = GStr(Arg(c, 0));
++  size_t first = 0, last = 0;
++  bool have = FindSection(lines, app, &first, &last);
++  if (!Arg(c, 1)) {
++    if (have) lines.erase(lines.begin() + long(first) - 1, lines.begin() + long(last));
++  } else {
++    std::string key = GStr(Arg(c, 1)), want = Lower(key);
++    if (!have) {
++      if (!Arg(c, 2)) return 1;
++      lines.push_back("[" + app + "]");
++      first = last = lines.size();
++    }
++    size_t at = last;
++    for (size_t i = first; i < last; i++) {
++      std::string k, v;
++      if (KeyValue(lines[i], &k, &v) && Lower(k) == want) {
++        at = i;
++        break;
++      }
++    }
++    if (!Arg(c, 2)) {
++      if (at < last) lines.erase(lines.begin() + long(at));
++    } else if (at < last) {
++      lines[at] = key + "=" + GStr(Arg(c, 2));
++    } else {
++      while (at > first && Trim(lines[at - 1]).empty()) at--;  // before blanks
++      lines.insert(lines.begin() + long(at), key + "=" + GStr(Arg(c, 2)));
++    }
++  }
++  std::ofstream f(host, std::ios::trunc);
++  for (const auto& l : lines) f << l << "\r\n";
++  return f.good() ? 1 : 0;
++}
++
++// ---- strings and rectangles ------------------------------------------------
++
++HLE("kernel32.dll", lstrlenW, 1) {
++  uint32_t p = Arg(c, 0), n = 0;
++  if (!p) return 0;
++  while (Rd16(p + 2 * n)) n++;
++  return n;
++}
++
++HLE("user32.dll", CharNextA, 1) {
++  uint32_t p = Arg(c, 0);
++  return Rd8(p) ? p + 1 : p;  // CP1252 has no lead bytes
++}
++
++// Windows-1252 lower case of one character.
++uint8_t LowerAnsi(uint8_t ch) {
++  if (ch >= 'A' && ch <= 'Z') return uint8_t(ch + 32);
++  if (ch >= 0xC0 && ch <= 0xDE && ch != 0xD7) return uint8_t(ch + 32);
++  if (ch == 0x8A || ch == 0x8C || ch == 0x8E) return uint8_t(ch + 0x10);
++  return ch == 0x9F ? 0xFF : ch;
++}
++
++HLE("user32.dll", CharLowerBuffA, 2) {
++  uint32_t p = Arg(c, 0), n = Arg(c, 1);
++  for (uint32_t i = 0; i < n; i++) Wr8(p + i, LowerAnsi(Rd8(p + i)));
++  return n;
++}
++
++bool EmptyRect(uint32_t r) {
++  return int32_t(Rd32(r + 8)) <= int32_t(Rd32(r)) ||
++         int32_t(Rd32(r + 12)) <= int32_t(Rd32(r + 4));
++}
++
++// (dst, a, b): the smallest rectangle containing both; an empty one is
++// ignored. Returns whether the result is non-empty.
++HLE("user32.dll", UnionRect, 3) {
++  uint32_t dst = Arg(c, 0), a = Arg(c, 1), b = Arg(c, 2);
++  bool ea = EmptyRect(a), eb = EmptyRect(b);
++  int32_t r[4] = {0, 0, 0, 0};
++  if (!ea || !eb) {
++    uint32_t only = eb ? a : b;
++    for (int i = 0; i < 4; i++) r[i] = int32_t(Rd32(only + 4 * i));
++    if (!ea && !eb)
++      for (int i = 0; i < 4; i++) {
++        int32_t x = int32_t(Rd32(a + 4 * i)), y = int32_t(Rd32(b + 4 * i));
++        r[i] = i < 2 ? std::min(x, y) : std::max(x, y);
++      }
++  }
++  for (int i = 0; i < 4; i++) Wr32(dst + 4 * i, uint32_t(r[i]));
++  return ea && eb ? 0 : 1;
++}
++
++}  // namespace
++}  // namespace recomp::hle
+diff --git a/src/runtime/hle/ole32.cpp b/src/runtime/hle/ole32.cpp
+new file mode 100644
+index 0000000..38a0a16
+--- /dev/null
++++ b/src/runtime/hle/ole32.cpp
+@@ -0,0 +1,154 @@
++// ole32 and oleaut32: the small COM surface the games use (task memory,
++// class creation, GUID strings, BSTRs). The in-process classes are the HLE
++// modules' (com.h).
++
++#include <algorithm>
++#include <cctype>
++#include <cstring>
++#include <random>
++
++#include "runtime/hle/com.h"
++#include "runtime/hle/hle.h"
++#include "runtime/hle/kernel32_state.h"
++#include "runtime/hle/win32.h"
++#include "runtime/log.h"
++
++namespace recomp::hle {
++namespace {
++
++using namespace win32;
++
++constexpr uint32_t kCoEClassString = 0x800401F3;
++
++// "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}" of the GUID at guest address g.
++std::string FormatGuid(uint32_t g) {
++  char buf[48];
++  const uint8_t* b = GPtr(g + 8);
++  std::snprintf(buf, sizeof buf,
++                "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", Rd32(g),
++                Rd16(g + 4), Rd16(g + 6), b[0], b[1], b[2], b[3], b[4], b[5],
++                b[6], b[7]);
++  return buf;
++}
++
++// Parses exactly the 38-character braced form into the GUID at g.
++bool ParseGuid(const std::string& s, uint32_t g) {
++  if (s.size() != 38 || s[0] != '{' || s[9] != '-' || s[14] != '-' ||
++      s[19] != '-' || s[24] != '-' || s[37] != '}')
++    return false;
++  for (size_t i = 1; i < 37; i++)
++    if (i != 9 && i != 14 && i != 19 && i != 24 && !std::isxdigit(uint8_t(s[i])))
++      return false;
++  auto hex = [&](size_t at, size_t n) {
++    return uint32_t(std::stoul(s.substr(at, n), nullptr, 16));
++  };
++  Wr32(g, hex(1, 8));
++  Wr16(g + 4, uint16_t(hex(10, 4)));
++  Wr16(g + 6, uint16_t(hex(15, 4)));
++  static const size_t at[8] = {20, 22, 25, 27, 29, 31, 33, 35};
++  for (int i = 0; i < 8; i++) Wr8(g + 8 + i, uint8_t(hex(at[i], 2)));
++  return true;
++}
++
++HLE("ole32.dll", CoInitialize, 1) { return 0; }  // S_OK
++HLE("ole32.dll", CoInitializeEx, 2) { return 0; }
++HLE("ole32.dll", CoUninitialize, 0) { return 0; }
++
++// The COM task allocator: the process heap (a NULL free is a no-op).
++HLE64("ole32.dll", CoTaskMemAlloc, 1) { return HeapAllocProcess(Arg(c, 0), false); }
++HLE64("ole32.dll", CoTaskMemFree, 1) {
++  if (Arg(c, 0)) HeapFreeProcess(Arg(c, 0));
++  return 0;
++}
++
++// (rclsid, pUnkOuter, dwClsContext, riid, ppv): the classes HLE modules
++// register (com.h). The others games create are optional and
++// REGDB_E_CLASSNOTREG reads as "not installed", as on a system without
++// them: DirectPlay8 (multiplayer), the Zone update object and the Game
++// Explorer (VerifyAccess: access is then not denied).
++HLE("ole32.dll", CoCreateInstance, 5) {
++  uint32_t clsid = Arg(c, 0), out = Arg(c, 4);
++  if (com::CreateFn create = com::FindCoClass(clsid)) {
++    uint32_t obj = 0;
++    uint32_t hr = create(Arg(c, 3), &obj);
++    if (out) Wr32(out, obj);
++    return hr;
++  }
++  WarnF("CoCreateInstance({%08X-...}): class not available\n", Rd32(clsid));
++  if (out) Wr32(out, 0);
++  return 0x80040154;
++}
++
++// (pProxy, dwAuthnSvc, dwAuthzSvc, pServerPrincName, dwAuthnLevel,
++// dwImpLevel, pAuthInfo, dwCapabilities): the objects are in-process, so
++// there is no proxy security to set.
++HLE("ole32.dll", CoSetProxyBlanket, 8) { return 0; }
++
++HLE("ole32.dll", CoCreateGuid, 1) {
++  static std::mt19937_64 rng{std::random_device{}()};
++  uint32_t g = Arg(c, 0);
++  for (int i = 0; i < 4; i++) Wr32(g + 4 * i, uint32_t(rng()));
++  Wr8(g + 7, uint8_t((g_proc->mem.read<uint8_t>(g + 7) & 0x0F) | 0x40));  // v4
++  return 0;
++}
++
++HLE("ole32.dll", StringFromGUID2, 3) {
++  std::string s = FormatGuid(Arg(c, 0));
++  uint32_t out = Arg(c, 1), cap = Arg(c, 2);
++  if (cap < s.size() + 1) return 0;
++  PutWStr(out, s);
++  return uint32_t(s.size() + 1);
++}
++
++HLE("ole32.dll", IIDFromString, 2) {
++  return ParseGuid(Narrow(GWStr(Arg(c, 0))), Arg(c, 1)) ? 0 : kEInvalidArg;
++}
++
++// (lpsz, pclsid): a braced CLSID string (NULL is CLSID_NULL). ProgIDs are
++// looked up in the registry on Windows; none are registered here, so
++// anything else is CO_E_CLASSSTRING.
++HLE("ole32.dll", CLSIDFromString, 2) {
++  if (!Arg(c, 0)) {
++    std::memset(GPtr(Arg(c, 1)), 0, 16);
++    return 0;
++  }
++  return ParseGuid(Narrow(GWStr(Arg(c, 0))), Arg(c, 1)) ? 0 : kCoEClassString;
++}
++
++// (rclsid, lplpsz): the string is CoTaskMemAlloc'd.
++HLE("ole32.dll", StringFromCLSID, 2) {
++  std::string s = FormatGuid(Arg(c, 0));
++  uint32_t p = HeapAllocProcess(2 * (s.size() + 1), false);
++  PutWStr(p, s);
++  Wr32(Arg(c, 1), p);
++  return 0;
++}
++
++// (pv, cb): NULL pv allocates, zero cb frees (and returns NULL).
++HLE("ole32.dll", CoTaskMemRealloc, 2) {
++  uint32_t old = Arg(c, 0), size = Arg(c, 1);
++  if (!size) {
++    if (old) HeapFreeProcess(old);
++    return 0;
++  }
++  uint32_t p = HeapAllocProcess(size, false);
++  if (p && old) {
++    std::memcpy(GPtr(p), GPtr(old), std::min<uint64_t>(size, HeapSizeProcess(old)));
++    HeapFreeProcess(old);
++  }
++  return p;
++}
++
++// ---- oleaut32 (imported by ordinal) -----------------------------------------
++
++HLE_NAMED("oleaut32.dll", "#2", SysAllocString, 1) {
++  return Arg(c, 0) ? com::AllocBstr(GWStr(Arg(c, 0))) : 0;
++}
++
++HLE_NAMED("oleaut32.dll", "#6", SysFreeString, 1) {
++  com::FreeBstr(Arg(c, 0));
++  return 0;
++}
++
++}  // namespace
++}  // namespace recomp::hle
