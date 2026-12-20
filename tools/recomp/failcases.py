@@ -7,11 +7,17 @@ fatal message carrying the expected failure class (runtime/diag.h) after
 the guest printed its "before" record, so a loader failure is never
 confused with a dispatch failure and nothing silently succeeds.
 
+The hang cases check the watchdog's diagnostics instead (runtime/watchdog.h):
+the process never ends by itself, so it is killed once the dump is written.
+
 Usage: failcases.py            exit 0 if every case classifies as expected
 """
+import json
 import os
+import re
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -38,12 +44,57 @@ def run_case(token, klass, text):
               f"class {klass} reported: {klass in r.stderr}")
 
 
+# Hang diagnostics: token: (stderr marker, texts the dump file must hold).
+HANGS = {
+    "fail_hang_wait": ("every guest thread is blocked in an infinite wait",
+                       ["blocked in WaitForSingleObject", "recent imports",
+                        "CreateThread"]),
+    "fail_hang_init": ("start-up has not left its stage",
+                       ["last stage: module.init guest idep_a.dll"]),
+}
+
+
+def run_hang(token, marker, texts):
+  """Runs a hang case with a 1 s watchdog; returns (ok, summary)."""
+  app = rc.load_registry()["interop"]
+  env = dict(os.environ, INTEROP_BACKGROUND="1", INTEROP_WATCHDOG_SECS="1")
+  p = subprocess.Popen([os.path.join(rc.HOST_BUILD, "interop"), app["exe"],
+                        os.path.dirname(app["exe"]), token], env=env,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                       text=True)
+  os.set_blocking(p.stderr.fileno(), False)
+  seen, deadline = "", time.time() + 60
+  while time.time() < deadline and "written to" not in seen:
+    try:
+      seen += p.stderr.read() or ""
+    except (BlockingIOError, TypeError):
+      pass
+    time.sleep(0.2)
+  p.kill()
+  p.wait()
+  m = re.search(r"written to (.+)$", seen, re.M)
+  dump = open(m.group(1).strip()).read() if m else ""
+  missing = [t for t in texts if t not in dump]
+  return marker in seen and not missing, (
+      f"marker {marker in seen}, dump lacks {missing}")
+
+
 def main():
   bad = 0
+  results = {}
+  for token, (marker, texts) in HANGS.items():
+    ok, line = run_hang(token, marker, texts)
+    print(f"{'PASS' if ok else 'FAIL'} hangcase {token}: {line}")
+    bad += not ok
+    results[token] = ok
   for token, (klass, text) in CASES.items():
     ok, line = run_case(token, klass, text)
     print(f"{'PASS' if ok else 'FAIL'} failcase {token}: {line}")
     bad += not ok
+    results[token] = ok
+  out = os.path.join(rc.ROOT, "local/recomp/failcases_last.json")
+  with open(out, "w") as fh:
+    json.dump(results, fh)
   return 1 if bad else 0
 
 

@@ -32,7 +32,8 @@ APPS = os.path.join(ROOT, "local/recomp/apps.json")
 SUITES = {
     "fixall": ("local/lift/out/wine_x86.txt", [], False),
     "regfix": ("local/regfix/wine.txt", [], False),
-    "interop": ("local/interop/wine.txt", ["imp", "com", "dd1"], False),
+    "interop": ("local/interop/wine.txt", ["imp", "com", "dd1", "inp", "sync"],
+                False),
     "synth": ("local/synth/wine_all.txt", [], False),
     "synth_stage0": ("local/synth_stage0/wine_gfx.txt", ["gfx"], False),
     "synth_offscreen": ("local/synth_offscreen/wine_gfx.txt", ["gfx"],
@@ -47,7 +48,8 @@ REBUILD = {
                ["--track-eip"]),
     "interop": ("experiments/recomp_interop/build.py", {}, "local/interop",
                 "interop", ["idep_a.dll", "idep_b.dll", "fwd.dll",
-                            "ifail.dll", "isrv.dll"], "recomp_d3d7",
+                            "ifail.dll", "isrv.dll"],
+                "recomp_d3d7,recomp_dinput8",
                 ["--track-eip"]),
     "synth": ("experiments/recomp_synth/build.py", {}, "local/synth",
               "synth", ["synth_geo.dll", "synth_io.dll"],
@@ -133,6 +135,21 @@ def _native_smoke_ok(patch, t):
   return ok
 
 
+def _failcases_ok(patch, t):
+  """Prints and returns whether the last failcases run passed the cases
+  matching t["kernels"]."""
+  path = os.path.join(ROOT, "local/recomp/failcases_last.json")
+  try:
+    res = json.load(open(path))
+  except (OSError, ValueError):
+    res = {}
+  got = {k: v for k, v in res.items() if re.fullmatch(t["kernels"], k)}
+  ok = len(got) >= t["min"] and all(got.values())
+  print(f"{'PASS' if ok else 'FAIL'} {patch[:48]}: {sum(got.values())}/"
+        f"{len(got)} failcases {t['kernels']}")
+  return ok
+
+
 def check_patches():
   """Checks patches/tests.json against the last diff.json of each suite.
   Returns the number of failed checks (printed)."""
@@ -147,6 +164,9 @@ def check_patches():
     for t in ts:
       if t["suite"] == "native":
         bad += not _native_smoke_ok(p, t)
+        continue
+      if t["suite"] == "failcases":
+        bad += not _failcases_ok(p, t)
         continue
       path = os.path.join(ROOT, "local/recomp", t["suite"], "diff.json")
       recs = [r for r in json.load(open(path))["records"]

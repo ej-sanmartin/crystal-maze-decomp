@@ -3,6 +3,9 @@
 // and a data symbol), ifail (DllMain refuses to attach). Original code.
 #include "../recomp_fixtures/rt.h"
 
+__declspec(dllimport) void WINAPI_ Sleep(DWORD_);
+
+
 #define EXPORT __attribute__((dllexport, noinline, used))
 #define EXPORT_DATA __attribute__((dllexport))
 #define IMPORT __declspec(dllimport)
@@ -39,6 +42,9 @@ int WINAPI_ mod_entry(void* h, uint32_t reason, void* r) {
   if (reason == 1) {
     g_saw = b_ready;  // 0x42 only if idep_b's DllMain already ran
     b_log(0xA1);
+    // Hang-diagnostics case: a DllMain that never returns.
+    if (has_arg(" fail_hang_init"))
+      for (;;) Sleep(50);
   }
   return 1;
 }

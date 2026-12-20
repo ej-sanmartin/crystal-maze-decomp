@@ -1,0 +1,407 @@
+From e8968feb06715db42b1cf2d66de6d81236e80a3d Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Sun, 20 Dec 2026 02:38:17 -0500
+Subject: [PATCH 25/25] watchdog: wait, stage and recent-import diagnostics,
+ deadlock and start-up stalls
+
+A hang dump now also says, per thread, which wait it is blocked in (handles,
+duration, timeout kind) and its last imports with results and repeat counts,
+and the start-up stage. New triggers: start-up (or a DllMain) stuck in one
+stage, and every guest thread blocked in an infinite wait. The loader
+reports a module.init stage before each DllMain. Guest-visible behaviour is
+unchanged.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ src/runtime/diag.h                |   4 +
+ src/runtime/hle/hle.cpp           |   1 +
+ src/runtime/hle/kernel32_sync.cpp |  20 +++--
+ src/runtime/log.cpp               |   1 +
+ src/runtime/modules.cpp           |   1 +
+ src/runtime/watchdog.cpp          | 137 +++++++++++++++++++++++++++++-
+ src/runtime/watchdog.h            |  29 +++++++
+ 7 files changed, 186 insertions(+), 7 deletions(-)
+
+diff --git a/src/runtime/diag.h b/src/runtime/diag.h
+index 7c05b6c..7d0924a 100644
+--- a/src/runtime/diag.h
++++ b/src/runtime/diag.h
+@@ -14,6 +14,9 @@ namespace recomp::diag {
+ // "runtime.image" (EXE mapped, imports bound), "gfx.device",
+ // "audio.device", "guest.exit"... `detail` may be empty.
+ extern void (*g_stage_hook)(const char* stage, const char* detail);
++// The runtime's own observer of the same stages (the hang watchdog): set
++// by StartWatchdog, independent of the host application's hook.
++extern void (*g_stage_note)(const char* stage, const char* detail);
+ // Every WarnF message, formatted (including its trailing newline).
+ extern void (*g_warn_hook)(const char* msg);
+ // Called after each frame handed to the display.
+@@ -24,6 +27,7 @@ extern void (*g_frame_hook)();
+ extern void (*g_crash_hook)(const char* what);
+ 
+ inline void Stage(const char* stage, const char* detail = "") {
++  if (g_stage_note) g_stage_note(stage, detail);
+   if (g_stage_hook) g_stage_hook(stage, detail);
+ }
+ inline void Frame() {
+diff --git a/src/runtime/hle/hle.cpp b/src/runtime/hle/hle.cpp
+index 3d48993..4f583be 100644
+--- a/src/runtime/hle/hle.cpp
++++ b/src/runtime/hle/hle.cpp
+@@ -250,6 +250,7 @@ void CallThunk(Ctx& c, gaddr thunk) {
+     if (s->graphics) gl = std::unique_lock<std::recursive_mutex>(graphics_mu);
+     r = d.fn(c);
+   }
++  WatchdogCall(s->name.c_str(), ret, r);
+   t_last_ok_dll = s->dll.c_str();
+   t_last_ok_name = s->name.c_str();
+   t_last_ok_ret = ret;
+diff --git a/src/runtime/hle/kernel32_sync.cpp b/src/runtime/hle/kernel32_sync.cpp
+index 6c7cfb9..f7e68f4 100644
+--- a/src/runtime/hle/kernel32_sync.cpp
++++ b/src/runtime/hle/kernel32_sync.cpp
+@@ -25,6 +25,7 @@
+ #include <vector>
+ 
+ #include "runtime/hle/hle.h"
++#include "runtime/watchdog.h"
+ #include "runtime/hle/kernel32_state.h"
+ #include "runtime/hle/win32.h"
+ #include "runtime/log.h"
+@@ -125,12 +126,18 @@ std::shared_ptr<Waitable> AsWaitable(uint32_t h) {
+ }
+ 
+ // Waits for one (wait_all=false) or all of `objs`. Returns WAIT_OBJECT_0+i
+-// or WAIT_TIMEOUT.
++// or WAIT_TIMEOUT. `handles` (the guest handle of each object, or null)
++// only labels hang dumps.
+ uint32_t WaitObjects(const std::vector<std::shared_ptr<Waitable>>& objs,
+-                     bool wait_all, uint32_t timeout_ms) {
++                     bool wait_all, uint32_t timeout_ms,
++                     const uint32_t* handles = nullptr) {
+   uint32_t tid = CurrentThread()->tid;
+   auto deadline = std::chrono::steady_clock::now() +
+                   std::chrono::milliseconds(timeout_ms);
++  static const uint32_t kNoHandle[4] = {};
++  WatchdogWait wd(objs.size() > 1 ? "WaitForMultipleObjects" : "WaitForSingleObject",
++                  handles ? handles : kNoHandle, uint32_t(objs.size()), wait_all,
++                  timeout_ms);
+   std::unique_lock<std::mutex> l(g_wait_mu);
+   // Registered as a waiter for the whole wait (PulseEvent), under the lock.
+   struct Registration {
+@@ -341,7 +348,8 @@ uint64_t WaitOne(const Ctx& c) {
+     SetLastError(kErrorInvalidHandle);
+     return kWaitFailed;
+   }
+-  return WaitObjects({w}, false, uint32_t(Arg(c, 1)));
++  const uint32_t h = uint32_t(Arg(c, 0));
++  return WaitObjects({w}, false, uint32_t(Arg(c, 1)), &h);
+ }
+ HLE64("kernel32.dll", WaitForSingleObject, 2) { return WaitOne(c); }
+ HLE64("kernel32.dll", WaitForSingleObjectEx, 3) { return WaitOne(c); }
+@@ -352,15 +360,17 @@ HLE64("kernel32.dll", WaitForMultipleObjects, 4) {
+   gaddr arr = Arg(c, 1);
+   const uint32_t ptr = g_proc->x64 ? 8 : 4;  // HANDLE[]
+   std::vector<std::shared_ptr<Waitable>> objs;
++  std::vector<uint32_t> hs;
+   for (uint32_t i = 0; i < n; i++) {
+-    auto w = AsWaitable(uint32_t(RdPtr(arr + ptr * i)));
++    hs.push_back(uint32_t(RdPtr(arr + ptr * i)));
++    auto w = AsWaitable(hs.back());
+     if (!w) {
+       SetLastError(kErrorInvalidHandle);
+       return kWaitFailed;
+     }
+     objs.push_back(w);
+   }
+-  return WaitObjects(objs, Arg(c, 2) != 0, Arg(c, 3));
++  return WaitObjects(objs, Arg(c, 2) != 0, Arg(c, 3), hs.data());
+ }
+ 
+ // ---- slim reader/writer locks and condition variables ------------------------
+diff --git a/src/runtime/log.cpp b/src/runtime/log.cpp
+index fdc65c7..e86b28d 100644
+--- a/src/runtime/log.cpp
++++ b/src/runtime/log.cpp
+@@ -17,6 +17,7 @@ void (*g_fatal_report)(const char* msg) = nullptr;
+ 
+ namespace diag {
+ void (*g_stage_hook)(const char*, const char*) = nullptr;
++void (*g_stage_note)(const char*, const char*) = nullptr;
+ void (*g_warn_hook)(const char*) = nullptr;
+ void (*g_frame_hook)() = nullptr;
+ void (*g_crash_hook)(const char*) = nullptr;
+diff --git a/src/runtime/modules.cpp b/src/runtime/modules.cpp
+index acb52a1..94d4af3 100644
+--- a/src/runtime/modules.cpp
++++ b/src/runtime/modules.cpp
+@@ -138,6 +138,7 @@ bool Acquire(Ctx& c, Module& m, uint32_t* error) {
+     m.refs = 0;
+     return false;
+   }
++  diag::Stage("module.init", ("guest " + m.name).c_str());  // until module.load
+   if (!CallDllMain(c, m, kDllProcessAttach)) {
+     WarnF("loader: DllMain of %s failed\n", m.name.c_str());
+     CallDllMain(c, m, kDllProcessDetach);  // the failed load is unloaded
+diff --git a/src/runtime/watchdog.cpp b/src/runtime/watchdog.cpp
+index cc21922..2b412dc 100644
+--- a/src/runtime/watchdog.cpp
++++ b/src/runtime/watchdog.cpp
+@@ -16,6 +16,7 @@
+ #include <thread>
+ #include <vector>
+ 
++#include "runtime/diag.h"
+ #include "runtime/runtime.h"
+ 
+ namespace recomp {
+@@ -25,6 +26,26 @@ thread_local uint64_t t_wd_hle_ret = 0;
+ 
+ namespace {
+ 
++constexpr int kRing = 12;  // recent imports kept per thread
++
++// What a guest thread reports about itself. Written by that thread; the
++// watchdog thread reads the wait fields, the thread's own dump handler the
++// ring.
++struct ThreadState {
++  std::atomic<int64_t> wait_since{0};  // steady-clock ms; 0 = not waiting
++  std::atomic<uint32_t> wait_timeout{0};
++  const char* wait_kind = nullptr;
++  uint32_t wait_handles[4] = {};
++  uint32_t wait_count = 0;
++  bool wait_all = false;
++  struct Call {
++    const char* name;
++    uint32_t ret, result, repeat;
++  } ring[kRing] = {};
++  uint32_t calls = 0;  // entries ever added
++};
++thread_local ThreadState* t_state = nullptr;
++
+ using Clock = std::chrono::steady_clock;
+ // <ID>_WATCHDOG_SECS overrides (0 disables).
+ double StallSeconds() {
+@@ -39,6 +60,7 @@ struct HostThread {
+   pthread_t th;
+   std::string name;
+   unsigned tid;
++  ThreadState* state;  // lives as long as the process
+ };
+ 
+ std::mutex g_mu;
+@@ -47,6 +69,9 @@ std::atomic<int64_t> g_beat{0};  // steady-clock ms of the last heartbeat
+ std::atomic<int64_t> g_frame{0};  // ... and of the last presented frame
+ std::atomic<bool> g_active{true};  // the game presents only while active
+ std::atomic<int> g_dump_fd{-1};
++std::string g_stage;           // last start-up stage ("name detail"), under g_mu
++std::atomic<int64_t> g_stage_at{0};
++std::atomic<bool> g_stage_busy{false};  // a stage that should end soon (start-up, DllMain)
+ std::atomic<bool> g_dump_done{false};
+ 
+ int64_t NowMs() {
+@@ -65,6 +90,31 @@ void WriteAll(int fd, const char* s) {
+   }
+ }
+ 
++// Writes the calling thread's wait and recent imports (signal handler).
++void PrintThreadState(int fd) {
++  ThreadState* st = t_state;
++  if (!st) return;
++  char buf[200];
++  if (int64_t since = st->wait_since.load()) {
++    int n = std::snprintf(buf, sizeof buf, "blocked in %s for %.1f s on handles:",
++                          st->wait_kind, double(NowMs() - since) / 1000);
++    for (uint32_t i = 0; i < st->wait_count && i < 4; i++)
++      n += std::snprintf(buf + n, sizeof buf - size_t(n), " %X", st->wait_handles[i]);
++    std::snprintf(buf + n, sizeof buf - size_t(n), "%s (%s, timeout %s)\n",
++                  st->wait_count > 4 ? " ..." : "", st->wait_all ? "all" : "any",
++                  st->wait_timeout.load() == 0xFFFFFFFFu ? "infinite" : "finite");
++    WriteAll(fd, buf);
++  }
++  uint32_t total = st->calls, first = total > kRing ? total - kRing : 0;
++  if (total) WriteAll(fd, "recent imports (oldest first):\n");
++  for (uint32_t i = first; i < total; i++) {
++    const ThreadState::Call& k = st->ring[i % kRing];
++    std::snprintf(buf, sizeof buf, "  %s from guest %08X -> %X%s (x%u)\n", k.name, k.ret,
++                  k.result, k.repeat >= 1000 ? " REPEATED" : "", k.repeat);
++    WriteAll(fd, buf);
++  }
++}
++
+ // Runs on the interrupted thread.
+ void OnDumpSignal(int) {
+   int fd = g_dump_fd.load();
+@@ -75,6 +125,7 @@ void OnDumpSignal(int) {
+                     n, (unsigned long long)t_wd_hle_ret);
+       WriteAll(fd, buf);
+     }
++    PrintThreadState(fd);
+     void* frames[512];
+     int n = backtrace(frames, 512);
+     backtrace_symbols_fd(frames, n, fd);
+@@ -94,7 +145,10 @@ void Dump(const char* what, double stalled) {
+   {
+     std::lock_guard<std::mutex> l(g_mu);
+     threads = g_threads;
++    std::snprintf(buf, sizeof buf, "last stage: %s (%.1f s ago)\n", g_stage.c_str(),
++                  double(NowMs() - g_stage_at.load()) / 1000);
+   }
++  WriteAll(fd, buf);
+   for (const HostThread& t : threads) {
+     std::snprintf(buf, sizeof buf, "\n=== thread %s (guest tid %04X) ===\n",
+                   t.name.c_str(), t.tid);
+@@ -117,12 +171,51 @@ void Dump(const char* what, double stalled) {
+                what, stalled, path.c_str());
+ }
+ 
++// Whether every "guest" thread has sat in an infinite wait for the stall
++// limit (and there are at least two threads: a lone thread waiting on a
++// handle nobody can signal is the same deadlock, but one waiting on host
++// events is not tracked here).
++bool AllBlocked(int64_t now) {
++  const double limit = StallSeconds();
++  if (limit <= 0) return false;
++  std::lock_guard<std::mutex> l(g_mu);
++  int n = 0;
++  for (const HostThread& t : g_threads) {
++    if (t.name != "guest") continue;
++    int64_t since = t.state->wait_since.load();
++    if (!since || t.state->wait_timeout.load() != 0xFFFFFFFFu ||
++        (now - since) / 1000.0 < limit)
++      return false;
++    n++;
++  }
++  return n > 0;
++}
++
+ void WatchdogMain() {
+   int dumps = 0;
+-  int64_t last_dump = 0;
++  int64_t last_dump = 0, stage_dumped = 0;
++  bool deadlock_dumped = false;
+   for (;;) {
+     std::this_thread::sleep_for(std::chrono::milliseconds(500));
+     int64_t beat = g_beat.load(), frame = g_frame.load(), now = NowMs();
++    if (!beat && g_stage_busy.load() && StallSeconds() > 0 &&
++        (now - g_stage_at.load()) / 1000.0 >= StallSeconds()) {
++      // Start-up stuck in one stage (a lifted DLL's DllMain that never
++      // returns shows up as the module's load stage).
++      if (stage_dumped != g_stage_at.load()) {
++        stage_dumped = g_stage_at.load();
++        Dump("start-up has not left its stage", (now - stage_dumped) / 1000.0);
++      }
++      continue;
++    }
++    if (AllBlocked(now)) {
++      if (!deadlock_dumped) {
++        deadlock_dumped = true;
++        Dump("every guest thread is blocked in an infinite wait", StallSeconds());
++      }
++    } else {
++      deadlock_dumped = false;
++    }
+     if (!beat || !frame) continue;  // not up yet
+     // Either the main thread stopped servicing the window system, or it
+     // still does (e.g. in MsgWaitForMultipleObjects) but no frame has
+@@ -158,12 +251,52 @@ void StartWatchdog() {
+   sa.sa_flags = SA_RESTART;
+   sigemptyset(&sa.sa_mask);
+   sigaction(SIGUSR2, &sa, nullptr);
++  diag::g_stage_note = &WatchdogStage;
+   std::thread(WatchdogMain).detach();
+ }
+ 
+ void RegisterGuestHostThread(const char* name, unsigned tid) {
++  t_state = new ThreadState;  // kept: dumps may run after the thread ends
+   std::lock_guard<std::mutex> l(g_mu);
+-  g_threads.push_back({pthread_self(), name, tid});
++  g_threads.push_back({pthread_self(), name, tid, t_state});
++}
++
++void WatchdogStage(const char* stage, const char* detail) {
++  std::lock_guard<std::mutex> l(g_mu);
++  g_stage = std::string(stage) + (*detail ? " " : "") + detail;
++  g_stage_at.store(NowMs());
++  // Start-up stages end by the next one; "runtime.entry" begins the guest's
++  // own code, which may run as long as it likes.
++  g_stage_busy.store((!std::strncmp(stage, "runtime.", 8) && std::strcmp(stage, "runtime.entry")) ||
++                     !std::strcmp(stage, "module.init"));
++}
++
++WatchdogWait::WatchdogWait(const char* kind, const uint32_t* handles, uint32_t count,
++                           bool wait_all, uint32_t timeout_ms)
++    : on_(t_state && timeout_ms) {
++  if (!on_) return;
++  ThreadState* st = t_state;
++  st->wait_kind = kind;
++  st->wait_count = count;
++  st->wait_all = wait_all;
++  for (uint32_t i = 0; i < count && i < 4; i++) st->wait_handles[i] = handles[i];
++  st->wait_timeout.store(timeout_ms);
++  st->wait_since.store(NowMs());
++}
++
++WatchdogWait::~WatchdogWait() {
++  if (on_) t_state->wait_since.store(0);
++}
++
++void WatchdogCall(const char* name, uint64_t ret, uint64_t result) {
++  ThreadState* st = t_state;
++  if (!st) return;
++  ThreadState::Call* last = st->calls ? &st->ring[(st->calls - 1) % kRing] : nullptr;
++  if (last && last->name == name && last->ret == uint32_t(ret) && last->result == uint32_t(result)) {
++    last->repeat++;
++    return;
++  }
++  st->ring[st->calls++ % kRing] = {name, uint32_t(ret), uint32_t(result), 1};
+ }
+ 
+ void WatchdogHeartbeat() { g_beat.store(NowMs()); }
+diff --git a/src/runtime/watchdog.h b/src/runtime/watchdog.h
+index c6c4de3..9bbeedc 100644
+--- a/src/runtime/watchdog.h
++++ b/src/runtime/watchdog.h
+@@ -5,6 +5,14 @@
+ // guest thread is asked (SIGUSR2) to write its host backtrace (lifted
+ // functions are named recomp::gen::f_<guest VA>) to a dump file in the
+ // per-user data directory and to stderr. The process keeps running.
++//
++// A dump also says, per thread, what it is doing: blocked in a wait (on
++// which handles, for how long), its last imports with their results and
++// repeat counts (a thread spinning on one failing call), and the start-up
++// stage the process is in. Three more conditions raise a dump: start-up
++// stuck in one stage (a DllMain that never returns), every guest thread
++// blocked in an infinite wait (a deadlock), and the ones above. None of
++// this changes what the guest sees.
+ 
+ #include <cstdint>
+ 
+@@ -21,6 +29,27 @@ void WatchdogFrame();
+ // The game was (de)activated; frames are only expected while active.
+ void WatchdogAppActive(bool active);
+ 
++// Start-up stages (diag::Stage) as the watchdog sees them.
++void WatchdogStage(const char* stage, const char* detail);
++
++// RAII: the calling thread is blocked in a wait of `kind` (a string
++// literal) on up to four handles. Zero-timeout polls are not recorded.
++class WatchdogWait {
++ public:
++  WatchdogWait(const char* kind, const uint32_t* handles, uint32_t count,
++               bool wait_all, uint32_t timeout_ms);
++  ~WatchdogWait();
++  WatchdogWait(const WatchdogWait&) = delete;
++  WatchdogWait& operator=(const WatchdogWait&) = delete;
++
++ private:
++  bool on_;
++};
++
++// Notes a finished import call of the calling thread (name outlives the
++// process), for the recent-imports list of a dump.
++void WatchdogCall(const char* name, uint64_t ret, uint64_t result);
++
+ // The import a thread is executing (innermost) and its guest return
+ // address, maintained by hle::CallThunk; null outside imports. Exception
+ // unwinds through an import leave them stale, so dumps say "last".

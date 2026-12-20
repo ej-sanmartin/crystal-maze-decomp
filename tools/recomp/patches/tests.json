@@ -104,6 +104,24 @@
       "min": 20
     },
     {
+      "match": "GetExitCodeThread",
+      "suite": "interop",
+      "kernels": "sync_thread_.*",
+      "min": 2
+    },
+    {
+      "match": "SendMessage-across-threads",
+      "suite": "interop",
+      "kernels": "sync_(send|render)_.*",
+      "min": 12
+    },
+    {
+      "match": "legacy-dinput",
+      "suite": "interop",
+      "kernels": "inp_.*",
+      "min": 90
+    },
+    {
       "match": "bind-imports-between-lifted",
       "suite": "interop",
       "kernels": "imp_.*",
@@ -126,6 +144,12 @@
       "suite": "interop",
       "kernels": "dd1_.*",
       "min": 80
+    },
+    {
+      "match": "watchdog-wait-stage",
+      "suite": "failcases",
+      "kernels": "fail_hang_.*",
+      "min": 2
     },
     {
       "match": "bind-imports-between-lifted",

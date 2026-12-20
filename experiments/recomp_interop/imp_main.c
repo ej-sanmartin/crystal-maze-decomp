@@ -7,9 +7,13 @@
 //   com          COM activation, BSTR/VARIANT and type libraries (grp_com.c,
 //                isrv.dll), diffed against Wine like "imp".
 //   dd1          DirectDraw version 1 (grp_dd1.c), diffed against Wine.
+//   inp          legacy DirectInput (grp_inp.c).
+//   sync         events, waits, SendMessage between threads (grp_sync.c).
 //   fail_unimpl  calls a provided DLL's function that has no handler.
 //   fail_dll     calls a function of a DLL the runtime does not provide.
 //   fail_data    reads an imported data symbol with no data export.
+//   fail_hang_init  idep_a's DllMain never returns (watchdog stage dump).
+//   fail_hang_wait  every thread waits forever (watchdog deadlock dump).
 // The fail_* groups end the process on purpose and are checked by
 // tools/recomp/failcases.py (they are not Wine records). Original code.
 #include "../recomp_fixtures/rt.h"
@@ -29,10 +33,22 @@ IMPORT int WINAPI_ GetSystemPowerStatus(void*);
 IMPORT void WINAPI_ InitCommonControls(void);
 IMPORT void WINAPI_ DragAcceptFiles(void*, int);
 IMPORT int32_t NlsMbCodePageTag;
+IMPORT void* WINAPI_ CreateThread(void*, DWORD_, DWORD_ (WINAPI_ *)(void*), void*, DWORD_,
+                                  DWORD_*);
+IMPORT void* WINAPI_ CreateEventA(void*, int, int, const char*);
+IMPORT DWORD_ WINAPI_ WaitForSingleObject(void*, DWORD_);
+IMPORT void WINAPI_ Sleep(DWORD_);
+IMPORT void* WINAPI_ CreateThread(void*, DWORD_, DWORD_ (WINAPI_ *)(void*), void*, DWORD_,
+                                  DWORD_*);
+IMPORT void* WINAPI_ CreateEventA(void*, int, int, const char*);
+IMPORT DWORD_ WINAPI_ WaitForSingleObject(void*, DWORD_);
+IMPORT void WINAPI_ Sleep(DWORD_);
 
 typedef int32_t (*fn1)(int32_t);
 void run_com(void);
 void run_dd1(void);
+void run_sync(void);
+void run_inp(void);
 
 // The first four DllMain tags, 16 bits each (the order they ran in).
 static uint64_t tags4(void) {
@@ -83,7 +99,22 @@ static void run_imp(void) {
   emit("imp_init_fail_tags", 0, t, 16);  // F1 then F0 (detach after refusal)
 }
 
+static DWORD_ WINAPI_ wait_forever(void* ev) {
+  WaitForSingleObject(ev, 0xFFFFFFFFu);
+  return 0;
+}
+
+// Both threads wait on events nobody will set.
+static void hang_wait(void) {
+  emit("fail_hang_wait_before", 0, 1, 1);
+  DWORD_ tid;
+  CreateThread(0, 0, wait_forever, CreateEventA(0, 1, 0, 0), 0, &tid);
+  Sleep(100);
+  WaitForSingleObject(CreateEventA(0, 1, 0, 0), 0xFFFFFFFFu);
+}
+
 void interop_start(void) {
+  if (has_arg(" fail_hang_wait")) hang_wait();
   const int fu = has_arg(" fail_unimpl"), fd = has_arg(" fail_dll"),
             fv = has_arg(" fail_data");
   if (fu) {
@@ -100,9 +131,11 @@ void interop_start(void) {
     emit("fail_data_value", 0, (uint32_t)NlsMbCodePageTag, 8);
   }
   const int com = has_arg(" com"), imp = has_arg(" imp");
-  const int dd1 = has_arg(" dd1");
+  const int dd1 = has_arg(" dd1"), sync = has_arg(" sync"), inp = has_arg(" inp");
   if (com) run_com();
   if (dd1) run_dd1();
-  if (imp || !(fu || fd || fv || com || dd1)) run_imp();
+  if (imp || !(fu || fd || fv || com || dd1 || sync || inp)) run_imp();
+  if (inp) run_inp();
+  if (sync) run_sync();  // last: leaves a waiting thread behind
   ExitProcess(0);
 }

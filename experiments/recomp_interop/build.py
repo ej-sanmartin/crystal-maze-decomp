@@ -79,11 +79,13 @@ def main():
                                "ziglang/lib/libc/include/any-windows-any"))[0]
   fx.run(fx.ZIG + fx.X86 + ["-isystem", inc, os.path.join(HERE, "imp_main.c"),
                             os.path.join(HERE, "grp_dd1.c"),
+                            os.path.join(HERE, "grp_sync.c"),
+                            os.path.join(HERE, "grp_inp.c"),
                             os.path.join(HERE, "grp_com.c"),
                             os.path.join(HERE, "grp_tlb.c"),
                             os.path.join(fx.HERE, "rt.c"), *libs, "-o", exe,
                             "-nostdlib", "-lkernel32",
-                            "-lole32", "-ladvapi32", "-luser32", "-lddraw",
+                            "-lole32", "-ladvapi32", "-luser32", "-lddraw", "-ldinput",
                             "-Wl,--entry=interop_start", "-Wl,--subsystem,console",
                             "-Wl,--no-dynamicbase", "-Wl,--image-base=0x400000"])
   fx.strip_relocs(exe)

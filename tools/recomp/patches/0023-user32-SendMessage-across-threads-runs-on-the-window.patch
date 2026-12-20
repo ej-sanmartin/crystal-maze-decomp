@@ -1,0 +1,183 @@
+From 1c9c6a38537cfdb69422d5756f1beea2dbda5351 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Sun, 20 Dec 2026 02:26:41 -0500
+Subject: [PATCH 23/25] user32: SendMessage across threads runs on the window's
+ thread
+
+A message sent to another thread's window is queued to that thread, which
+runs the window procedure when it pumps messages (PeekMessage, GetMessage,
+MsgWaitForMultipleObjects); the sender blocks until then, running messages
+sent to it meanwhile. Messages to a thread that has finished fail.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ src/runtime/hle/kernel32_state.h  |  1 +
+ src/runtime/hle/kernel32_sync.cpp |  8 +++
+ src/runtime/hle/user32_window.cpp | 86 ++++++++++++++++++++++++++++---
+ 3 files changed, 87 insertions(+), 8 deletions(-)
+
+diff --git a/src/runtime/hle/kernel32_state.h b/src/runtime/hle/kernel32_state.h
+index b0ea7dc..6067597 100644
+--- a/src/runtime/hle/kernel32_state.h
++++ b/src/runtime/hle/kernel32_state.h
+@@ -32,6 +32,7 @@ uint32_t NewThread(uint64_t stack, gaddr entry, uint64_t param, bool suspended,
+ // Waits for the thread behind handle h to finish: its exit code, or false
+ // if h is not a thread.
+ bool JoinThread(uint32_t h, uint32_t* exit_code);
++bool ThreadAlive(uint32_t tid);
+ // Raises an exception through the guest's SEH chain (RaiseException's
+ // walk). Returns true if a handler asked to continue execution.
+ bool SehDispatch(Ctx& c, uint32_t code, uint32_t flags, uint32_t nparams,
+diff --git a/src/runtime/hle/kernel32_sync.cpp b/src/runtime/hle/kernel32_sync.cpp
+index 8c62c0b..6c7cfb9 100644
+--- a/src/runtime/hle/kernel32_sync.cpp
++++ b/src/runtime/hle/kernel32_sync.cpp
+@@ -531,6 +531,14 @@ uint32_t NewThread(uint64_t stack, gaddr entry, uint64_t param, bool suspended,
+   return h;
+ }
+ 
++// False once guest thread `tid` has finished (true for threads that are not
++// created through CreateThread, such as the main thread).
++bool ThreadAlive(uint32_t tid) {
++  std::lock_guard<std::mutex> l(g_wait_mu);
++  auto it = g_thread_objs.find(tid);
++  return it == g_thread_objs.end() || !it->second->finished;
++}
++
+ bool JoinThread(uint32_t h, uint32_t* exit_code) {
+   auto to = std::dynamic_pointer_cast<ThreadObject>(GetHandle(h));
+   if (!to) return false;
+diff --git a/src/runtime/hle/user32_window.cpp b/src/runtime/hle/user32_window.cpp
+index 037f917..1c3bffc 100644
+--- a/src/runtime/hle/user32_window.cpp
++++ b/src/runtime/hle/user32_window.cpp
+@@ -108,8 +108,17 @@ struct Msg {
+   int32_t ptx, pty;
+ };
+ 
++// A message sent (SendMessage) from another thread: the owning thread runs
++// the window procedure when it next pumps messages; the sender waits.
++struct SentMsg {
++  uint32_t hwnd, msg, wparam, lparam;
++  uint32_t result = 0;
++  bool done = false;  // under g_mu
++};
++
+ struct Queue {
+   std::deque<Msg> msgs;
++  std::deque<std::shared_ptr<SentMsg>> sent;
+   bool quit = false;
+   uint32_t quit_code = 0;
+ };
+@@ -198,21 +207,79 @@ void Post(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+   PostTo(tid, Msg{hwnd, msg, wp, lp, TickCount(), g_mouse_x, g_mouse_y});
+ }
+ 
+-// Synchronous delivery to the guest WndProc (SendMessage semantics).
++// Runs the window procedures of messages other threads sent to the
++// calling thread, completing each sender's wait. Returns whether any ran.
++// Called wherever a thread pumps messages (Peek/GetMessage, MsgWait) and
++// while it waits in SendMessage itself.
++bool ProcessSent() {
++  Ctx& c = CurrentThread()->ctx;
++  bool any = false;
++  for (;;) {
++    std::shared_ptr<SentMsg> m;
++    uint32_t proc = 0;
++    {
++      std::lock_guard<std::recursive_mutex> l(g_mu);
++      Queue& q = g_queues[CurrentThread()->tid];
++      if (q.sent.empty()) return any;
++      m = q.sent.front();
++      q.sent.pop_front();
++      if (Window* w = Win(m->hwnd)) proc = w->wndproc;
++    }
++    any = true;
++    struct Finish {  // also on a guest thread exit unwinding through here
++      std::shared_ptr<SentMsg>& m;
++      ~Finish() {
++        {
++          std::lock_guard<std::recursive_mutex> l(g_mu);
++          m->done = true;
++        }
++        g_queue_cv.notify_all();
++      }
++    } finish{m};
++    if (proc) m->result = CallGuest(c, proc, {m->hwnd, m->msg, m->wparam, m->lparam});
++  }
++}
++
++// Delivery to the guest WndProc (SendMessage semantics): on the calling
++// thread for its own windows; for another thread's window the message is
++// queued to that thread, which runs it when it pumps messages, and the
++// caller blocks until then (meanwhile running messages sent to it).
++// Returns the window procedure's result, 0 for an unknown window or one
++// whose thread has finished.
+ uint32_t Send(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+-  uint32_t proc;
++  uint32_t proc, owner;
+   {
+     std::lock_guard<std::recursive_mutex> l(g_mu);
+     Window* w = Win(hwnd);
+     if (!w) return 0;
+-    if (w->tid != CurrentThread()->tid)
+-      WarnF("SendMessage %X to hwnd %X owned by thread %X from thread %X: "
+-            "delivered on the calling thread\n",
+-            msg, hwnd, w->tid, CurrentThread()->tid);
+     proc = w->wndproc;
++    owner = w->tid;
++  }
++  const uint32_t self = CurrentThread()->tid;
++  if (owner == self || !owner) {
++    Ctx& c = CurrentThread()->ctx;
++    return CallGuest(c, proc, {hwnd, msg, wp, lp});
++  }
++  if (!hle::ThreadAlive(owner)) return 0;
++  auto m = std::make_shared<SentMsg>(SentMsg{hwnd, msg, wp, lp});
++  {
++    std::lock_guard<std::recursive_mutex> l(g_mu);
++    g_queues[owner].sent.push_back(m);
++  }
++  g_queue_cv.notify_all();
++  for (;;) {
++    {
++      std::unique_lock<std::recursive_mutex> l(g_mu);
++      if (m->done) return m->result;
++      if (g_queues[self].sent.empty())
++        g_queue_cv.wait_for(l, std::chrono::milliseconds(10));
++    }
++    ProcessSent();
++    if (!hle::ThreadAlive(owner)) {  // finished without pumping
++      std::lock_guard<std::recursive_mutex> l(g_mu);
++      if (!m->done) return 0;
++    }
+   }
+-  Ctx& c = CurrentThread()->ctx;
+-  return CallGuest(c, proc, {hwnd, msg, wp, lp});
+ }
+ 
+ uint32_t MkLparam(int lo, int hi) {
+@@ -1715,6 +1782,7 @@ HLE("user32.dll", PeekMessageA, 5) {
+   uint32_t msg_va = Arg(c, 0), hwnd = Arg(c, 1), lo = Arg(c, 2), hi = Arg(c, 3),
+            flags = Arg(c, 4);
+   PumpHostEvents();
++  ProcessSent();
+   Msg m;
+   if (!TakeMessage(hwnd, lo, hi, flags & 1 /* PM_REMOVE */, &m)) return 0;
+   PutMsg(msg_va, m);
+@@ -1726,6 +1794,7 @@ HLE("user32.dll", GetMessageA, 4) {
+   Msg m;
+   for (;;) {
+     PumpHostEvents();
++    ProcessSent();
+     if (TakeMessage(hwnd, lo, hi, true, &m)) break;
+     if (OnMainThread() && g_sdl_up) {
+       SDL_WaitEventTimeout(nullptr, 10);
+@@ -2101,6 +2170,7 @@ HLE("user32.dll", MsgWaitForMultipleObjects, 5) {
+   auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
+   for (;;) {
+     PumpHostEvents();
++    ProcessSent();
+     {
+       std::lock_guard<std::recursive_mutex> l(g_mu);
+       Queue& q = g_queues[CurrentThread()->tid];

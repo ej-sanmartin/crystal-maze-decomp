@@ -1,0 +1,420 @@
+From e4a268cc2afbd75f44f10a2f9aa2b95876f80ebe Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Sun, 20 Dec 2026 02:26:41 -0500
+Subject: [PATCH 24/25] dinput: legacy dinput.dll (DirectX 3 to 7) and
+ SetEventNotification
+
+DirectInputCreateA/Ex and the IDirectInput/2/7 and IDirectInputDevice/2/7
+interfaces over the DirectInput 8 devices: DirectX 3 structure sizes,
+pre-version-8 device type codes, the Wine-compatible result codes of
+Poll and GetDeviceStatus. SetEventNotification signals the handle on
+state changes.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ CMakeLists.txt                    |   6 +-
+ src/runtime/hle/dinput.h          |  15 +++++
+ src/runtime/hle/dinput8.cpp       | 101 +++++++++++++++++++++++++-----
+ src/runtime/hle/dinput_legacy.cpp |  92 +++++++++++++++++++++++++++
+ 4 files changed, 195 insertions(+), 19 deletions(-)
+ create mode 100644 src/runtime/hle/dinput.h
+ create mode 100644 src/runtime/hle/dinput_legacy.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ad3ffbb..05f48ff 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -272,8 +272,10 @@ add_library(recomp_xinput SHARED src/runtime/hle/xinput.cpp src/runtime/hle/wbem
+ target_link_libraries(recomp_xinput PUBLIC recomp_runtime)
+ 
+ # DirectInput 8 (keyboard and mouse) on the event pump's raw input; it
+-# lists the XInput pads as game controllers.
+-add_library(recomp_dinput8 SHARED src/runtime/hle/dinput8.cpp)
++# lists the XInput pads as game controllers. The legacy dinput.dll (DirectX
++# 3 to 7) is in the same library, on the same devices.
++add_library(recomp_dinput8 SHARED src/runtime/hle/dinput8.cpp
++  src/runtime/hle/dinput_legacy.cpp)
+ target_link_libraries(recomp_dinput8 PUBLIC recomp_runtime recomp_xinput)
+ 
+ # Direct3D 9 and D3DX 9 over gfx::Device.
+diff --git a/src/runtime/hle/dinput.h b/src/runtime/hle/dinput.h
+new file mode 100644
+index 0000000..aacf87b
+--- /dev/null
++++ b/src/runtime/hle/dinput.h
+@@ -0,0 +1,15 @@
++#pragma once
++// Shared by dinput8.cpp (the implementation) and dinput_legacy.cpp.
++
++#include <memory>
++
++#include "runtime/hle/com.h"
++
++namespace recomp::hle {
++
++// A new DirectInput object; legacy ones belong to dinput.dll (device type
++// codes of DirectInput before version 8). Its devices are the ones of
++// IDirectInput8A::CreateDevice.
++std::shared_ptr<com::Object> NewDirectInput(bool legacy);
++
++}  // namespace recomp::hle
+diff --git a/src/runtime/hle/dinput8.cpp b/src/runtime/hle/dinput8.cpp
+index 1153f82..0f0842e 100644
+--- a/src/runtime/hle/dinput8.cpp
++++ b/src/runtime/hle/dinput8.cpp
+@@ -1,5 +1,8 @@
+ // dinput8: DirectInput8Create, IDirectInput8A and IDirectInputDevice8A for
+-// the system keyboard and mouse.
++// the system keyboard and mouse. The legacy dinput.dll (dinput_legacy.cpp)
++// shares the device implementation: the interfaces are prefixes of the
++// version 8 ones, and legacy objects differ in device type codes and in
++// accepting the DirectX 3 structure sizes.
+ //
+ // Input comes from the event pump's raw input (input_state.h): the
+ // keyboard by DIK code, the mouse in mickeys. Each acquired device keeps
+@@ -17,6 +20,7 @@
+ #include <set>
+ 
+ #include "runtime/hle/com.h"
++#include "runtime/hle/dinput.h"
+ #include "runtime/hle/hle.h"
+ #include "runtime/hle/input_state.h"
+ #include "runtime/hle/kernel32_state.h"
+@@ -34,10 +38,14 @@ constexpr GUID kGUID_SysKeyboard = {0x6F1D2B61, 0xD5A0, 0x11CF, {0xBF, 0xC7, 0x4
+ constexpr GUID kIID_IUnknown = {0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+ constexpr GUID kIID_IDirectInput8A = {0xBF798030, 0x483A, 0x4DA2, {0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00}};
+ constexpr GUID kIID_IDirectInputDevice8A = {0x54D41080, 0xDC15, 0x4833, {0xA4, 0x1B, 0x74, 0x8F, 0x73, 0xA3, 0x81, 0x79}};
++constexpr GUID kIID_IDirectInputDeviceA = {0x5944E680, 0xC92E, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
++constexpr GUID kIID_IDirectInputDevice2A = {0x5944E682, 0xC92E, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
++constexpr GUID kIID_IDirectInputDevice7A = {0x57D7C6BC, 0x2356, 0x11D3, {0x8E, 0x9D, 0x00, 0xC0, 0x4F, 0x68, 0x44, 0xAE}};
+ 
+ constexpr uint32_t DI_OK = 0;
+ constexpr uint32_t DI_BUFFEROVERFLOW = 1;
+ constexpr uint32_t DI_NOEFFECT = 1;
++constexpr uint32_t DI_NOTATTACHED = 1;
+ constexpr uint32_t DIERR_INVALIDPARAM = 0x80070057;
+ constexpr uint32_t DIERR_NOINTERFACE = 0x80004002;
+ constexpr uint32_t DIERR_UNSUPPORTED = 0x80004001;
+@@ -70,6 +78,7 @@ struct DIDEVCAPS {
+       dwHardwareRevision, dwFFDriverVersion;
+ };
+ static_assert(sizeof(DIDEVCAPS) == 44);
++constexpr uint32_t kCapsSizeDx3 = 24;  // DIDEVCAPS_DX3: up to dwPOVs
+ 
+ struct DIDEVICEINSTANCEA {
+   uint32_t dwSize;
+@@ -80,13 +89,16 @@ struct DIDEVICEINSTANCEA {
+   uint16_t wUsagePage, wUsage;
+ };
+ static_assert(sizeof(DIDEVICEINSTANCEA) == 580);
++constexpr uint32_t kInstanceSizeDx3 = 560;  // up to tszProductName
+ 
+ // DIDEVICEOBJECTDATA; DirectX 3 apps pass the 16-byte form without uAppData.
+ struct DIDEVICEOBJECTDATA {
+   uint32_t dwOfs, dwData, dwTimeStamp, dwSequence, uAppData;
+ };
+ 
+-struct Direct8 : com::Object {};
++struct Direct8 : com::Object {
++  bool legacy = false;  // created by dinput.dll
++};
+ 
+ struct InputDevice : com::Object {
+   bool keyboard = false;
+@@ -95,6 +107,8 @@ struct InputDevice : com::Object {
+   uint32_t hwnd = 0;
+   bool acquired = false;
+   bool grabbed = false;  // exclusive mouse: host pointer in relative mode
++  bool legacy = false;     // device type codes of DirectInput before 8
++  uint32_t event = 0;      // SetEventNotification handle, 0 = none
+   uint32_t buffer_size = 0;
+   bool overflow = false;
+   std::deque<DIDEVICEOBJECTDATA> buffer;
+@@ -121,6 +135,11 @@ void Record(InputDevice& d, uint32_t ofs, uint32_t data, uint32_t time) {
+   d.buffer.push_back({ofs, data, time, ++g_sequence, 0});
+ }
+ 
++// Signals the device's event notification handle after its state changed.
++void Notify(const InputDevice& d) {
++  if (d.event) SignalEventHandle(d.event, false);
++}
++
+ void OnRawInput(const RawInput& in) {
+   std::lock_guard<std::mutex> l(g_mu);
+   for (InputDevice* d : g_acquired) {
+@@ -130,6 +149,7 @@ void OnRawInput(const RawInput& in) {
+       if (d->keys[in.code] == v) continue;
+       d->keys[in.code] = v;
+       Record(*d, in.code, v, in.time_ms);
++      Notify(*d);
+       continue;
+     }
+     switch (in.kind) {
+@@ -141,12 +161,14 @@ void OnRawInput(const RawInput& in) {
+         // Buffered axis data is the motion (relative) or the position.
+         uint32_t data = uint32_t(d->absolute ? d->axis[a] : in.value);
+         Record(*d, a == 0 ? DIMOFS_X : a == 1 ? DIMOFS_Y : DIMOFS_Z, data, in.time_ms);
++        Notify(*d);
+         break;
+       }
+       case RawInput::MouseButton:
+         if (in.code < 8) {
+           d->buttons[in.code] = in.value ? 0x80 : 0;
+           Record(*d, DIMOFS_BUTTON0 + in.code, d->buttons[in.code], in.time_ms);
++          Notify(*d);
+         }
+         break;
+       default:
+@@ -203,11 +225,18 @@ InputDevice* Dev(Ctx& c) {
+   return d;
+ }
+ 
+-void FillInstance(DIDEVICEINSTANCEA* di, bool keyboard) {
++// The device type code: DI8DEVTYPE_* from version 8, DIDEVTYPE_* (the
++// type 0x10 lower, same subtype) before.
++uint32_t TypeCode(uint32_t type, bool legacy) {
++  return legacy && (type & 0xFF) >= 0x10 ? type - 0x10 : type;
++}
++
++// Fills a full-size instance record for a keyboard or the mouse.
++void FillInstance(DIDEVICEINSTANCEA* di, bool keyboard, bool legacy) {
+   std::memset(di, 0, sizeof *di);
+   di->dwSize = sizeof *di;
+   di->guidInstance = di->guidProduct = keyboard ? kGUID_SysKeyboard : kGUID_SysMouse;
+-  di->dwDevType = keyboard ? kKeyboardType : kMouseType;
++  di->dwDevType = TypeCode(keyboard ? kKeyboardType : kMouseType, legacy);
+   std::snprintf(di->tszInstanceName, sizeof di->tszInstanceName, keyboard ? "Keyboard" : "Mouse");
+   std::snprintf(di->tszProductName, sizeof di->tszProductName, keyboard ? "Keyboard" : "Mouse");
+   di->wUsagePage = 1;              // generic desktop
+@@ -226,6 +255,7 @@ void FillPadInstance(DIDEVICEINSTANCEA* di, const XInputPad& pad) {
+   di->wUsage = 5;      // game pad
+ }
+ 
++// QueryInterface for an object that answers to `iid` and IUnknown.
+ uint32_t QueryInterfaceFor(Ctx& c, const GUID& iid) {
+   if (com::GuidEq(Arg(c, 1), iid) || com::GuidEq(Arg(c, 1), kIID_IUnknown)) {
+     com::AddRef(Arg(c, 0));
+@@ -266,6 +296,7 @@ HLE_NAMED("dinput8.dll", "IDirectInput8A::CreateDevice", DI8_CreateDevice, 4) {
+   }
+   auto d = std::make_shared<InputDevice>();
+   d->keyboard = keyboard;
++  if (auto* parent = com::As<Direct8>(Arg(c, 0))) d->legacy = parent->legacy;
+   Wr32(out, com::Publish(d, DeviceVtable()));
+   SetRawInputSink(&OnRawInput);
+   return DI_OK;
+@@ -282,18 +313,21 @@ HLE_NAMED("dinput8.dll", "IDirectInput8A::EnumDevices", DI8_EnumDevices, 5) {
+   if (cls != DI8DEVCLASS_ALL && cls != DI8DEVCLASS_DEVICE && cls != DI8DEVCLASS_POINTER &&
+       cls != DI8DEVCLASS_KEYBOARD && cls != DI8DEVCLASS_GAMECTRL && cls < 0x11)
+     return DIERR_INVALIDPARAM;
++  const auto* parent = com::As<Direct8>(Arg(c, 0));
++  const bool legacy = parent && parent->legacy;
+   uint32_t inst = HeapAllocProcess(sizeof(DIDEVICEINSTANCEA), true);
+   auto* di = reinterpret_cast<DIDEVICEINSTANCEA*>(GPtr(inst));
+   bool more = true;
+   for (bool kb : {true, false}) {
+     if (!more || (kb ? !keyboard : !mouse)) continue;
+-    FillInstance(di, kb);
++    FillInstance(di, kb, legacy);
+     more = CallGuest(c, cb, {inst, ref});  // 0 = DIENUM_STOP
+   }
+   if (pads)
+     for (const XInputPad& pad : XInputPads()) {
+       if (!more) break;
+       FillPadInstance(di, pad);
++      di->dwDevType = TypeCode(di->dwDevType, legacy);
+       more = CallGuest(c, cb, {inst, ref});
+     }
+   HeapFreeProcess(inst);
+@@ -303,13 +337,19 @@ HLE_NAMED("dinput8.dll", "IDirectInput8A::EnumDevices", DI8_EnumDevices, 5) {
+ HLE_NAMED("dinput8.dll", "IDirectInput8A::GetDeviceStatus", DI8_GetDeviceStatus, 2) {
+   return com::GuidEq(Arg(c, 1), kGUID_SysKeyboard) || com::GuidEq(Arg(c, 1), kGUID_SysMouse)
+              ? DI_OK
+-             : DIERR_DEVICENOTREG;
++             : DI_NOTATTACHED;  // as Wine; the devices present are these two
+ }
+ 
+ // ---- IDirectInputDevice8A ----------------------------------------------------------
+ 
++// Every ANSI device interface is served by the one object: the older ones
++// are prefixes of IDirectInputDevice8A's method table.
+ HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::QueryInterface", DID8_QueryInterface, 3) {
+-  return QueryInterfaceFor(c, kIID_IDirectInputDevice8A);
++  for (const GUID* iid : {&kIID_IDirectInputDevice8A, &kIID_IDirectInputDeviceA,
++                          &kIID_IDirectInputDevice2A, &kIID_IDirectInputDevice7A})
++    if (com::GuidEq(Arg(c, 1), *iid)) return QueryInterfaceFor(c, *iid);
++  Wr32(Arg(c, 2), 0);
++  return DIERR_NOINTERFACE;
+ }
+ HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::AddRef", DID8_AddRef, 1) { return com::AddRef(Arg(c, 0)); }
+ HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::Release", DID8_Release, 1) { return com::Release(Arg(c, 0)); }
+@@ -317,20 +357,27 @@ HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::Release", DID8_Release, 1) { ret
+ HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::GetCapabilities", DID8_GetCapabilities, 2) {
+   InputDevice* d = Dev(c);
+   DIDEVCAPS* caps = reinterpret_cast<DIDEVCAPS*>(GPtr(Arg(c, 1)));
+-  if (caps->dwSize != sizeof(DIDEVCAPS)) return DIERR_INVALIDPARAM;
+-  std::memset(reinterpret_cast<uint8_t*>(caps) + 4, 0, sizeof *caps - 4);
+-  caps->dwFlags = DIDC_ATTACHED;
+-  caps->dwDevType = d->keyboard ? kKeyboardType : kMouseType;
+-  caps->dwAxes = d->keyboard ? 0 : 3;
+-  caps->dwButtons = d->keyboard ? 128 : 5;
++  if (caps->dwSize != sizeof(DIDEVCAPS) && caps->dwSize != kCapsSizeDx3)
++    return DIERR_INVALIDPARAM;
++  DIDEVCAPS full = {};  // the DirectX 3 form is its first 24 bytes
++  full.dwSize = caps->dwSize;
++  full.dwFlags = DIDC_ATTACHED;
++  full.dwDevType = TypeCode(d->keyboard ? kKeyboardType : kMouseType, d->legacy);
++  full.dwAxes = d->keyboard ? 0 : 3;
++  full.dwButtons = d->keyboard ? 114 : 5;  // 114 keys, as Wine reports [U]
++  std::memcpy(caps, &full, caps->dwSize);
+   return DI_OK;
+ }
+ 
+ HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::GetDeviceInfo", DID8_GetDeviceInfo, 2) {
+   InputDevice* d = Dev(c);
+   DIDEVICEINSTANCEA* di = reinterpret_cast<DIDEVICEINSTANCEA*>(GPtr(Arg(c, 1)));
+-  if (di->dwSize != sizeof(DIDEVICEINSTANCEA)) return DIERR_INVALIDPARAM;
+-  FillInstance(di, d->keyboard);
++  if (di->dwSize != sizeof(DIDEVICEINSTANCEA) && di->dwSize != kInstanceSizeDx3)
++    return DIERR_INVALIDPARAM;
++  DIDEVICEINSTANCEA full;  // the DirectX 3 form is its first 560 bytes
++  FillInstance(&full, d->keyboard, d->legacy);
++  full.dwSize = di->dwSize;
++  std::memcpy(di, &full, di->dwSize);
+   return DI_OK;
+ }
+ 
+@@ -425,9 +472,22 @@ HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::Unacquire", DID8_Unacquire, 1) {
+   return DI_OK;
+ }
+ 
+-// Devices with input of their own are not polled.
++// Devices with input of their own are not polled; like Wine, report OK
++// while acquired [U: real Windows may report DI_NOEFFECT].
+ HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::Poll", DID8_Poll, 1) {
+-  return Dev(c)->acquired ? DI_NOEFFECT : DIERR_NOTACQUIRED;
++  return Dev(c)->acquired ? DI_OK : DIERR_NOTACQUIRED;
++}
++
++// (hEvent): the event is set whenever the device's state changes while it
++// is acquired; null stops the notification. The handle is not validated
++// (a handle that is no event is never signalled).
++HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::SetEventNotification",
++          DID8_SetEventNotification, 2) {
++  InputDevice* d = Dev(c);
++  uint32_t h = Arg(c, 1);
++  std::lock_guard<std::mutex> l(g_mu);
++  d->event = h;
++  return DI_OK;
+ }
+ 
+ // (cbData, lpvData)
+@@ -467,4 +527,11 @@ HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::GetDeviceData", DID8_GetDeviceDa
+ }
+ 
+ }  // namespace
++
++std::shared_ptr<com::Object> NewDirectInput(bool legacy) {
++  auto d = std::make_shared<Direct8>();
++  d->legacy = legacy;
++  return d;
++}
++
+ }  // namespace recomp::hle
+diff --git a/src/runtime/hle/dinput_legacy.cpp b/src/runtime/hle/dinput_legacy.cpp
+new file mode 100644
+index 0000000..32a8d07
+--- /dev/null
++++ b/src/runtime/hle/dinput_legacy.cpp
+@@ -0,0 +1,92 @@
++// dinput.dll, the DirectInput of DirectX 3 to 7: DirectInputCreateA and
++// DirectInputCreateEx, and the IDirectInput, IDirectInput2 and
++// IDirectInput7 interfaces (ANSI). The objects and their devices are those
++// of dinput8.cpp: the methods of the older interfaces are prefixes of
++// IDirectInput8A's, so every legacy version shares one method table and
++// the handlers of IDirectInput8A. Methods the table does not implement
++// (RunControlPanel, Initialize, FindDevice, CreateDeviceEx) fail by name
++// when called. The wide variants (DirectInputCreateW) are not provided.
++
++#include "runtime/hle/com.h"
++#include "runtime/hle/dinput.h"
++#include "runtime/hle/hle.h"
++#include "runtime/log.h"
++
++namespace recomp::hle {
++namespace {
++
++using guest::GUID;
++
++constexpr GUID kIid_IUnknown = {0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
++constexpr GUID kIid_IDirectInputA = {0x89521360, 0xAA8A, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
++constexpr GUID kIid_IDirectInput2A = {0x5944E662, 0xAA8A, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
++constexpr GUID kIid_IDirectInput7A = {0x9A4CB684, 0x236D, 0x11D3, {0x8E, 0x9D, 0x00, 0xC0, 0x4F, 0x68, 0x44, 0xAE}};
++
++constexpr uint32_t DI_OK = 0;
++constexpr uint32_t DIERR_INVALIDPARAM = 0x80070057;
++constexpr uint32_t DIERR_NOINTERFACE = 0x80004002;
++constexpr uint32_t DIERR_BETADIRECTINPUTVERSION = 0x80070481;
++constexpr uint32_t DIERR_OLDDIRECTINPUTVERSION = 0x8007047E;
++constexpr uint32_t CLASS_E_NOAGGREGATION = 0x80040110;
++
++// The one method table of every legacy version: IDirectInput7A's.
++uint32_t LegacyVtable() {
++  return com::Vtable(
++      "dinput8.dll", "IDirectInput7A",
++      {"QueryInterface", "IDirectInput8A::AddRef", "IDirectInput8A::Release",
++       "IDirectInput8A::CreateDevice", "IDirectInput8A::EnumDevices",
++       "IDirectInput8A::GetDeviceStatus", "IDirectInput8A::RunControlPanel",
++       "IDirectInput8A::Initialize", "IDirectInput8A::FindDevice",
++       "CreateDeviceEx"});
++}
++
++// Whether `iid` is one of the ANSI interfaces of the object.
++bool IsLegacyIid(uint32_t iid) {
++  return com::GuidEq(iid, kIid_IDirectInputA) || com::GuidEq(iid, kIid_IDirectInput2A) ||
++         com::GuidEq(iid, kIid_IDirectInput7A);
++}
++
++// Creates the object after the checks both entry points share:
++// (hinst, version, punkOuter). Returns the interface pointer or 0, with
++// the failing HRESULT in *hr.
++uint32_t CreateLegacy(uint32_t hinst, uint32_t version, uint32_t outer, uint32_t* hr) {
++  *hr = DI_OK;
++  if (!hinst) *hr = DIERR_INVALIDPARAM;
++  else if (outer) *hr = CLASS_E_NOAGGREGATION;
++  else if (version < 0x0300) *hr = DIERR_BETADIRECTINPUTVERSION;
++  else if (version > 0x0800) *hr = DIERR_OLDDIRECTINPUTVERSION;
++  if (*hr != DI_OK) return 0;
++  RECOMP_TRACE("  DirectInputCreate version %X\n", version);
++  return com::Publish(NewDirectInput(true), LegacyVtable());
++}
++
++// (hinst, dwVersion, ppDI, punkOuter)
++HLE("dinput.dll", DirectInputCreateA, 4) {
++  uint32_t hr;
++  uint32_t p = CreateLegacy(Arg(c, 0), Arg(c, 1), Arg(c, 3), &hr);
++  Wr32(Arg(c, 2), p);
++  return hr;
++}
++
++// (hinst, dwVersion, riidltf, ppvOut, punkOuter)
++HLE("dinput.dll", DirectInputCreateEx, 5) {
++  uint32_t out = Arg(c, 3);
++  Wr32(out, 0);
++  if (!IsLegacyIid(Arg(c, 2))) return DIERR_NOINTERFACE;
++  uint32_t hr;
++  Wr32(out, CreateLegacy(Arg(c, 0), Arg(c, 1), Arg(c, 4), &hr));
++  return hr;
++}
++
++HLE_NAMED("dinput8.dll", "IDirectInput7A::QueryInterface", DI7_QueryInterface, 3) {
++  if (IsLegacyIid(Arg(c, 1)) || com::GuidEq(Arg(c, 1), kIid_IUnknown)) {
++    com::AddRef(Arg(c, 0));
++    Wr32(Arg(c, 2), Arg(c, 0));
++    return DI_OK;
++  }
++  Wr32(Arg(c, 2), 0);
++  return DIERR_NOINTERFACE;
++}
++
++}  // namespace
++}  // namespace recomp::hle
