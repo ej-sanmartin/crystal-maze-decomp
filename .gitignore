@@ -24,6 +24,8 @@ Crystal Maze/
 *.map
 
 # Build output.
+__pycache__/
+*.pyc
 /build/
 /out/
 /bin/

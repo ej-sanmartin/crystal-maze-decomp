@@ -33,9 +33,12 @@ Static reverse engineering and research on *Crystal Maze* (2003, WildTangent,
  `docs/COMPAT_CENSUS.md`, `docs/WINDOWS_VALIDATION.md`.
 - `tools/native/` - native macOS app driver: `cmr_native.py` (build, run,
  verify, test, symbolicate, lldb), bundling, smoke suite. App sources in
- `experiments/native_app/`. See `docs/NATIVE_APP.md`.
+ `experiments/native_app/`. See `docs/NATIVE_APP.md`. `cmr_game.py` lifts
+ a user-supplied install and runs it for diagnostics, with the host in
+ `experiments/game_host/`.
 - `tests/` - Python unit tests with synthetic in-memory fixtures
   (`tests/fixtures/synthetic.py`). Never put real game bytes in fixtures.
+  `tests/references/` holds Wine's recorded output for our own fixtures.
 - `experiments/` - original C++20 code (CMake + Ninja): `core/` library and
   tests, `viewer/` (SDL3, bgfx, GLM, Dear ImGui). Platform-specific code is
   confined to `viewer/src/window.cpp`. Also C probes: `lift_fixtures/`
