@@ -208,10 +208,19 @@ See `docs/NATIVE_FEASIBILITY.md` for the measured blockers.
 The first Sprint 5 question is answered: the native run now reaches the main
 menu, High Scores, level select and Level 1, and QUIT exits [C].
 
-- After Escape in Level 1 no further frame is presented, and later key
-  presses do not restore it. The main thread is in `GetMessageA` (`004025d5`).
-  Pause screen drawn another way, or a stall, is not known [U]. Not compared
-  with the Wine reference.
+- After Escape in Level 1 the game closes its full-screen window and the
+  remaining window stays black [C]. What it should show there is unknown
+  [U]; not compared with the Wine reference. The earlier "no frame presented"
+  report here was wrong: windowed frames were not counted.
+- Back-buffer dumps (`SHOT_EVERY`) do not show what a window displays. The
+  run first reported as playable showed a black window in front [C]; check
+  the windows themselves (window-scoped capture).
+- The game is silent: `sound.dll` asks for `DirectSoundEnumerateA`, which is
+  missing. Adding it leads to `msacm32.dll!acmFormatSuggest` (return address
+  `00436668`), and no audio codec layer exists [C]. The source format is
+  unknown [U].
+- Moving output between windows and restoring the desktop mode have no
+  automated test; they were checked by window capture [C].
 - A level load sometimes faults (about 3 of 58 loads): null vtable in the
   `actorobject.dll` `ReportResources` walk (`66d03d84`), on a loader thread
   [C]. Cause [U]. A store barrier before 32-bit guest stores did not stop it
@@ -221,7 +230,6 @@ menu, High Scores, level select and Level 1, and QUIT exits [C].
   are reinterpreted); real Windows may report overflow [U].
 - `GetClipBox` ignores window overlap, and `SendMessageTimeoutA` does not
   model hung-window detection [C].
-- Audio has not been checked by ear (test runs use a silent driver), and the
-  online high-score path has not been exercised [U].
+- The online high-score path has not been exercised [U].
 - `Maze.exe` asks for `DRM0302.dll`, which is not provided; the game runs on
   to Level 1 without it [C]. It is left alone.
