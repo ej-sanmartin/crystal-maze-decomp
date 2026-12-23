@@ -1,0 +1,26 @@
+From 093aede3c76ad741d89af0238274888402c811d0 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Tue, 22 Dec 2026 23:30:59 -0500
+Subject: [PATCH 35/39] lifter: keep DIV/IDIV out of x87 runs (duplicate retry
+ labels)
+
+---
+ tools/lifter/emit.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/tools/lifter/emit.cpp b/tools/lifter/emit.cpp
+index 75ab7dd..e571cc4 100644
+--- a/tools/lifter/emit.cpp
++++ b/tools/lifter/emit.cpp
+@@ -3191,7 +3191,10 @@ static bool RunNeutral(const Insn& in) {
+     case ZYDIS_CATEGORY_INTERRUPT: case ZYDIS_CATEGORY_SYSTEM:
+       return false;
+     default:
+-      return true;
++      // A run's instructions are emitted once per execution path, and a
++      // division carries a retry label (a #DE handler may resume there).
++      return in.d.mnemonic != ZYDIS_MNEMONIC_DIV &&
++             in.d.mnemonic != ZYDIS_MNEMONIC_IDIV;
+   }
+ }
+ 

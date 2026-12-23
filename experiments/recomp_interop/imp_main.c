@@ -18,6 +18,8 @@
 //   fail_hang_init  idep_a's DllMain never returns (watchdog stage dump).
 //   fail_hang_wait  every thread waits forever (watchdog deadlock dump).
 //   fail_assert  msvcrt _assert: fatal and named (no abort, no message box).
+//   fail_hang_pump, fail_hang_event, fail_hang_typelib, fail_com  start-up
+//                failures (grp_fail.c).
 //   crt_exit     registers three _onexit functions and calls exit(5); the
 //                functions must run newest first (native-only check).
 // The fail_* groups end the process on purpose and are checked by
@@ -52,6 +54,7 @@ IMPORT void WINAPI_ Sleep(DWORD_);
 
 typedef int32_t (*fn1)(int32_t);
 void run_com(void);
+void run_fail(void);
 void run_dd1(void);
 void run_sync(void);
 void run_inp(void);
@@ -69,6 +72,9 @@ static void run_imp(void) {
   volatile int never = 0;
   if (never) GetSystemPowerStatus(0);  // imported, never called
   emit("imp_never_called", 0, 1, 1);
+  void* oa = LoadLibraryA("oleaut32.dll");
+  emit("imp_load_oleaut32", 0,
+       oa && GetProcAddress(oa, "SysAllocString") != 0, 1);
 
   emit("imp_init_order", 0, tags4(), 16);  // B1 then A1
   emit("imp_data_import", 0, (uint32_t)a_saw_ready(), 8);
@@ -148,6 +154,7 @@ static void fail_assert(void) {
 }
 
 void interop_start(void) {
+  run_fail();
   if (has_arg(" fail_hang_wait")) hang_wait();
   if (has_arg(" fail_assert")) fail_assert();
   if (has_arg(" crt_exit")) crt_exit();

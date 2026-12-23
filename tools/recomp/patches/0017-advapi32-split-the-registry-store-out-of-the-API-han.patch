@@ -1,7 +1,7 @@
 From 45096bf436edb57b9e1fdef3c75bfa606623d2a5 Mon Sep 17 00:00:00 2001
 From: cmr-research <noreply@example.invalid>
 Date: Sun, 20 Dec 2026 01:21:07 -0500
-Subject: [PATCH 17/34] advapi32: split the registry store out of the API
+Subject: [PATCH 17/39] advapi32: split the registry store out of the API
  handlers
 
 registry.{h,cpp} own the tree, persistence, seeding and path helpers;

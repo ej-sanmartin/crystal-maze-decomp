@@ -23,26 +23,42 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import cmr_recomp as rc  # noqa: E402
 
-# token: (class in the fatal message, text that must also appear)
+# name: (guest token, texts that must reach stderr, extra environment)
 CASES = {
-    "fail_unimpl": ("dispatch.unimplemented_import", "GetSystemPowerStatus"),
-    "fail_dll": ("dispatch.unmodelled_dll", "comctl32.dll!InitCommonControls"),
-    "fail_data": ("data.import_access", "ntdll.dll!NlsMbCodePageTag"),
-    "fail_assert": ("guest assertion failed", "x > 0, file file.c, line 12"),
+    "fail_unimpl": ("fail_unimpl", ["dispatch.unimplemented_import",
+                                    "GetSystemPowerStatus"], {}),
+    "fail_dll": ("fail_dll", ["dispatch.unmodelled_dll",
+                              "comctl32.dll!InitCommonControls"], {}),
+    "fail_data": ("fail_data", ["data.import_access",
+                                "ntdll.dll!NlsMbCodePageTag"], {}),
+    "fail_assert": ("fail_assert", ["guest assertion failed",
+                                    "x > 0, file file.c, line 12"], {}),
+    # A failed COM activation, then an exit before anything is presented.
+    "fail_com": ("fail_com", ["no in-process server registered",
+                              "ExitProcess(3, before the first presented"], {}),
+    # The host graphics device cannot be created.
+    "fail_gfx": ("dd1", ["SDL_CreateGPUDevice", "cannot create the graphics"],
+                 {"SDL_GPU_DRIVER": "none"}),
 }
 
 
-def run_case(token, klass, text):
-  """Returns (ok, one-line summary) for one fail_* token."""
+def command(token):
+  """The command line that runs the interop host with a guest token."""
   app = rc.load_registry()["interop"]
-  env = dict(os.environ, INTEROP_BACKGROUND="1")
-  r = subprocess.run([os.path.join(rc.HOST_BUILD, "interop"), app["exe"],
-                      os.path.dirname(app["exe"]), token], env=env,
-                     capture_output=True, text=True, timeout=120)
-  before = f"{token}_before" in r.stdout
-  ok = r.returncode != 0 and before and klass in r.stderr and text in r.stderr
-  return ok, (f"exit {r.returncode}, record before failure: {before}, "
-              f"class {klass} reported: {klass in r.stderr}")
+  return [os.path.join(rc.HOST_BUILD, "interop"), app["exe"],
+          os.path.dirname(app["exe"]), token]
+
+
+def run_case(token, texts, extra):
+  """Returns (ok, one-line summary) for one failing run."""
+  env = dict(os.environ, INTEROP_BACKGROUND="1", **extra)
+  r = subprocess.run(command(token), env=env, capture_output=True, text=True,
+                     timeout=120)
+  before = not token.startswith("fail_") or f"{token}_before" in r.stdout
+  missing = [t for t in texts if t not in r.stderr]
+  return r.returncode != 0 and before and not missing, (
+      f"exit {r.returncode}, record before failure: {before}, "
+      f"report lacks {missing}")
 
 
 # Hang diagnostics: token: (stderr marker, texts the dump file must hold).
@@ -51,7 +67,14 @@ HANGS = {
                        ["blocked in WaitForSingleObject", "recent imports",
                         "CreateThread"]),
     "fail_hang_init": ("start-up has not left its stage",
-                       ["last stage: module.init guest idep_a.dll"]),
+                       ["last stage: module.init guest idep_a.dll",
+                        "guest modules:", "reproduce: "]),
+    "fail_hang_pump": ("window messages stopped before the first frame",
+                       ["window.created", "(interop.exe)"]),
+    "fail_hang_event": ("no frame and no window message pumped since start-up",
+                        ["blocked in WaitForSingleObject", "guest.entry"]),
+    "fail_hang_typelib": ("no frame and no window message pumped",
+                          ["#162 from guest", "-> 8002801D"]),
 }
 
 
@@ -70,13 +93,12 @@ def run_exit():
 
 
 def run_hang(token, marker, texts):
-  """Runs a hang case with a 1 s watchdog; returns (ok, summary)."""
-  app = rc.load_registry()["interop"]
-  env = dict(os.environ, INTEROP_BACKGROUND="1", INTEROP_WATCHDOG_SECS="1")
-  p = subprocess.Popen([os.path.join(rc.HOST_BUILD, "interop"), app["exe"],
-                        os.path.dirname(app["exe"]), token], env=env,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                       text=True)
+  """Runs a hang case with 1 s and 3 s watchdog limits; returns (ok,
+  summary)."""
+  env = dict(os.environ, INTEROP_BACKGROUND="1", INTEROP_WATCHDOG_SECS="1",
+             INTEROP_STARTUP_SECS="3")
+  p = subprocess.Popen(command(token), env=env, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.PIPE, text=True)
   os.set_blocking(p.stderr.fileno(), False)
   seen, deadline = "", time.time() + 60
   while time.time() < deadline and "written to" not in seen:
@@ -106,8 +128,8 @@ def main():
   print(f"{'PASS' if ok else 'FAIL'} exitcase crt_exit: {line}")
   bad += not ok
   results["crt_exit"] = ok
-  for token, (klass, text) in CASES.items():
-    ok, line = run_case(token, klass, text)
+  for token, (guest, texts, extra) in CASES.items():
+    ok, line = run_case(guest, texts, extra)
     print(f"{'PASS' if ok else 'FAIL'} failcase {token}: {line}")
     bad += not ok
     results[token] = ok

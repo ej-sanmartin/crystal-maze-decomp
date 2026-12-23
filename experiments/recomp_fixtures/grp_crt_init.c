@@ -7,6 +7,8 @@ __declspec(dllimport) DWORD_ WINAPI_ WaitForSingleObject(void*, DWORD_);
 __declspec(dllimport) int WINAPI_ GetExitCodeThread(void*, DWORD_*);
 __declspec(dllimport) int WINAPI_ CloseHandle(void*);
 
+__declspec(dllimport) extern char* _acmdln;
+
 static void* sym(void* mod, const char* name) { return GetProcAddress(mod, name); }
 
 static int same(const char* a, const char* b) {
@@ -29,6 +31,8 @@ static void crt_args(void* m) {
   emit("crt_getmainargs_envp", 0, envp && envp[0] && envp[0][0] != 0, 2);
   char** acmdln = (char**)sym(m, "_acmdln");
   emit("crt_acmdln", 0, acmdln && same(*acmdln, GetCommandLineA()), 2);
+  // A static data import is bound at load, as VC6 start-up code uses it.
+  emit("crt_acmdln_static", 0, _acmdln && same(_acmdln, GetCommandLineA()), 2);
   int* fdiv = (int*)sym(m, "_adjust_fdiv");
   emit("crt_adjust_fdiv", 0, fdiv ? (uint32_t)*fdiv : 0xDEADu, 8);
 }

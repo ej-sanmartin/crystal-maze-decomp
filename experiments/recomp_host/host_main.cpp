@@ -14,6 +14,7 @@
 
 #include "runtime/log.h"
 #include "runtime/runtime.h"
+#include "runtime/watchdog.h"
 
 #ifndef CMR_APP_ID
 #error "CMR_APP_ID must be defined by the build"
@@ -61,5 +62,8 @@ int main(int argc, char** argv) {
   cfg.exe_name = exe.filename().string();
   cfg.fullscreen = recomp::GameConfig::Fullscreen::Window;
   for (const auto& dll : SplitDlls(CMR_APP_DLLS)) cfg.lifted_dlls.push_back({dll, 0});
+  std::string command;
+  for (int i = 0; i < argc; ++i) command += (i ? " " : "") + std::string(argv[i]);
+  recomp::WatchdogSetRepro(command.c_str());
   return recomp::RunProcess(cfg, exe.string(), dir, args);
 }

@@ -97,6 +97,15 @@ static NOINLINE uint64_t x_fild64(int64_t v) {  // exact int64 -> 80-bit -> doub
   return c.u;
 }
 
+// An integer division between two x87 instructions (the shape MSVC emits
+// for mixed code): fild num; q = num / den; fistp; returns num + q.
+static NOINLINE int32_t x_idiv_mixed(int32_t num, int32_t den) {
+  int32_t out, q;
+  __asm__ volatile("fildl %2; movl %2, %%eax; cdq; idivl %3; fistpl %0"
+                   : "=m"(out), "=&a"(q) : "m"(num), "r"(den) : "edx", "cc");
+  return out + q;
+}
+
 static void out80(const char* name, uint64_t in, const R80* r) {
   char buf[32];
   fmt80(buf, r->b, r->sw);
@@ -164,4 +173,7 @@ void run_x87(void) {
   emit("x87_fxam", 99, x_fxam(0x0000000000000001ull), 4);  // denormal
   emit("x87_fild64_exact", 0, x_fild64(0x7FFFFFFFFFFFFFFFll), 16);
   emit("x87_fild64_round", 0, x_fild64(0x0020000000000001ll), 16);
+  for (int i = 0; i < 4; i++)
+    emit("x87_idiv_mixed", (uint32_t)i,
+         (uint32_t)x_idiv_mixed(1000 * i - 1500, 7 - 4 * i), 8);
 }

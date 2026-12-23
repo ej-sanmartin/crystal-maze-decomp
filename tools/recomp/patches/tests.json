@@ -222,6 +222,36 @@
       "suite": "regfix",
       "kernels": "(isbadstr|csex|crt_iob_func)_.*",
       "min": 12
+    },
+    {
+      "match": "keep-DIV-IDIV-out",
+      "suite": "regfix",
+      "kernels": "x87_idiv_mixed",
+      "min": 4
+    },
+    {
+      "match": "initialise-data-exports",
+      "suite": "regfix",
+      "kernels": "crt_acmdln.*",
+      "min": 2
+    },
+    {
+      "match": "report-stalls-before",
+      "suite": "failcases",
+      "kernels": "fail_hang_(pump|event)",
+      "min": 2
+    },
+    {
+      "match": "LoadLibrary-finds-the-oleaut32",
+      "suite": "interop",
+      "kernels": "imp_load_oleaut32",
+      "min": 1
+    },
+    {
+      "match": "name-the-type-library",
+      "suite": "failcases",
+      "kernels": "fail_hang_typelib",
+      "min": 1
     }
   ]
 }

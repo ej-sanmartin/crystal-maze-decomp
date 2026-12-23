@@ -2,3 +2,4 @@ LIBRARY msvcrt.dll
 EXPORTS
 _CxxThrowException@8 == _CxxThrowException
 __CxxFrameHandler
+_acmdln DATA

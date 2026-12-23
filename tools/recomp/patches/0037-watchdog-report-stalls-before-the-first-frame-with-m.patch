@@ -1,0 +1,294 @@
+From e496eae18be081aca6e84926a86d300f9633c2ad Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Tue, 22 Dec 2026 23:41:42 -0500
+Subject: [PATCH 37/39] watchdog: report stalls before the first frame, with
+ modules and repro
+
+---
+ src/runtime/hle/kernel32.cpp |   7 ++-
+ src/runtime/process.cpp      |   5 +-
+ src/runtime/watchdog.cpp     | 105 ++++++++++++++++++++++++++++++++---
+ src/runtime/watchdog.h       |  11 ++++
+ 4 files changed, 118 insertions(+), 10 deletions(-)
+
+diff --git a/src/runtime/hle/kernel32.cpp b/src/runtime/hle/kernel32.cpp
+index 5a2919f..cf3dbc5 100644
+--- a/src/runtime/hle/kernel32.cpp
++++ b/src/runtime/hle/kernel32.cpp
+@@ -20,6 +20,7 @@
+ #include "runtime/hle/kernel32_state.h"
+ #include "runtime/hle/win32.h"
+ #include "runtime/log.h"
++#include "runtime/watchdog.h"
+ 
+ namespace recomp {
+ 
+@@ -49,9 +50,11 @@ uint64_t PerfCounter() {
+ 
+ void ExitGuestProcess(uint32_t code) {
+   std::fflush(stdout);
+-  std::fprintf(stderr, "ExitProcess(%u)\n", code);
++  const std::string how = std::to_string(code) +
++      (WatchdogSawFrame() ? "" : ", before the first presented frame");
++  std::fprintf(stderr, "ExitProcess(%s)\n", how.c_str());
+   std::fflush(stderr);
+-  diag::Stage("guest.exit", std::to_string(code).c_str());
++  diag::Stage("guest.exit", how.c_str());
+   std::_Exit(int(code));
+ }
+ 
+diff --git a/src/runtime/process.cpp b/src/runtime/process.cpp
+index 170c628..3f78903 100644
+--- a/src/runtime/process.cpp
++++ b/src/runtime/process.cpp
+@@ -274,7 +274,10 @@ static uint32_t RunGuestThread(Thread* t, gaddr entry,
+   try {
+     // The loader initialises the DLLs the EXE imports before its entry
+     // point runs, on the main thread.
+-    if (main_thread) loader::InitStatic(t->ctx);
++    if (main_thread) {
++      loader::InitStatic(t->ctx);
++      diag::Stage("guest.entry", "");
++    }
+     r = uint32_t(param ? CallGuest(t->ctx, entry, {*param}) : CallGuest(t->ctx, entry, {}));
+   } catch (const GuestThreadExit& e) {
+     r = e.code;
+diff --git a/src/runtime/watchdog.cpp b/src/runtime/watchdog.cpp
+index 2b412dc..cda1134 100644
+--- a/src/runtime/watchdog.cpp
++++ b/src/runtime/watchdog.cpp
+@@ -6,17 +6,20 @@
+ #include <signal.h>
+ #include <unistd.h>
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <chrono>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <mutex>
++#include <set>
+ #include <string>
+ #include <thread>
+ #include <vector>
+ 
+ #include "runtime/diag.h"
++#include "runtime/modules.h"
+ #include "runtime/runtime.h"
+ 
+ namespace recomp {
+@@ -56,6 +59,16 @@ double StallSeconds() {
+   return s;
+ }
+ 
++// <ID>_STARTUP_SECS: how long guest start-up may go without a new stage
++// before its first frame (default 30, 0 disables).
++double StartupSeconds() {
++  static const double s = [] {
++    const char* e = Env("STARTUP_SECS");
++    return e ? std::atof(e) : 30.0;
++  }();
++  return s;
++}
++
+ struct HostThread {
+   pthread_t th;
+   std::string name;
+@@ -73,6 +86,11 @@ std::string g_stage;           // last start-up stage ("name detail"), under g_m
+ std::atomic<int64_t> g_stage_at{0};
+ std::atomic<bool> g_stage_busy{false};  // a stage that should end soon (start-up, DllMain)
+ std::atomic<bool> g_dump_done{false};
++std::atomic<int64_t> g_entry_at{0};     // when guest code started to run
++std::atomic<int64_t> g_progress_at{0};  // first time of the newest new stage
++std::set<std::string> g_seen;           // stages reached ("name detail")
++std::string g_history;                  // stage names in order, under g_mu
++std::string g_repro;                    // under g_mu
+ 
+ int64_t NowMs() {
+   return std::chrono::duration_cast<std::chrono::milliseconds>(
+@@ -90,6 +108,33 @@ void WriteAll(int fd, const char* s) {
+   }
+ }
+ 
++// Writes one line per mapped guest image, so guest addresses in a dump can
++// be placed (the thread dumps print raw addresses).
++void PrintModules(int fd) {
++  char buf[200];
++  WriteAll(fd, "guest modules:\n");
++  auto line = [&](const std::string& name, const PeImage& img) {
++    std::snprintf(buf, sizeof buf, "  %08llX-%08llX %s\n",
++                  (unsigned long long)img.image_base,
++                  (unsigned long long)(img.image_base + img.image_size), name.c_str());
++    WriteAll(fd, buf);
++  };
++  line(Game().exe_name, g_proc->img);
++  for (const Module& m : g_proc->modules) line(m.name, m.img);
++}
++
++// The guest module holding `va` ("?" outside them). No allocation: it runs
++// in the dump's signal handler.
++const char* ModuleOf(uint64_t va) {
++  auto holds = [va](const PeImage& img) {
++    return va >= img.image_base && va - img.image_base < img.image_size;
++  };
++  if (holds(g_proc->img)) return Game().exe_name.c_str();
++  for (const Module& m : g_proc->modules)
++    if (holds(m.img)) return m.name.c_str();
++  return "?";
++}
++
+ // Writes the calling thread's wait and recent imports (signal handler).
+ void PrintThreadState(int fd) {
+   ThreadState* st = t_state;
+@@ -109,8 +154,9 @@ void PrintThreadState(int fd) {
+   if (total) WriteAll(fd, "recent imports (oldest first):\n");
+   for (uint32_t i = first; i < total; i++) {
+     const ThreadState::Call& k = st->ring[i % kRing];
+-    std::snprintf(buf, sizeof buf, "  %s from guest %08X -> %X%s (x%u)\n", k.name, k.ret,
+-                  k.result, k.repeat >= 1000 ? " REPEATED" : "", k.repeat);
++    std::snprintf(buf, sizeof buf, "  %s from guest %08X (%s) -> %X%s (x%u)\n",
++                  k.name, k.ret, ModuleOf(k.ret), k.result,
++                  k.repeat >= 1000 ? " REPEATED" : "", k.repeat);
+     WriteAll(fd, buf);
+   }
+ }
+@@ -121,8 +167,9 @@ void OnDumpSignal(int) {
+   if (fd >= 0) {
+     if (const char* n = t_wd_hle_name) {
+       char buf[160];
+-      std::snprintf(buf, sizeof buf, "in import (last entered): %s, called from guest %08llX\n",
+-                    n, (unsigned long long)t_wd_hle_ret);
++      std::snprintf(buf, sizeof buf,
++                    "in import (last entered): %s, called from guest %08llX (%s)\n", n,
++                    (unsigned long long)t_wd_hle_ret, ModuleOf(t_wd_hle_ret));
+       WriteAll(fd, buf);
+     }
+     PrintThreadState(fd);
+@@ -142,13 +189,19 @@ void Dump(const char* what, double stalled) {
+                 Game().id.c_str(), what, stalled);
+   WriteAll(fd, buf);
+   std::vector<HostThread> threads;
++  std::string history, repro;
+   {
+     std::lock_guard<std::mutex> l(g_mu);
+     threads = g_threads;
++    history = g_history;
++    repro = g_repro;
+     std::snprintf(buf, sizeof buf, "last stage: %s (%.1f s ago)\n", g_stage.c_str(),
+                   double(NowMs() - g_stage_at.load()) / 1000);
+   }
+   WriteAll(fd, buf);
++  WriteAll(fd, ("stages reached: " + history + "\n").c_str());
++  if (!repro.empty()) WriteAll(fd, ("reproduce: " + repro + "\n").c_str());
++  PrintModules(fd);
+   for (const HostThread& t : threads) {
+     std::snprintf(buf, sizeof buf, "\n=== thread %s (guest tid %04X) ===\n",
+                   t.name.c_str(), t.tid);
+@@ -216,11 +269,34 @@ void WatchdogMain() {
+     } else {
+       deadlock_dumped = false;
+     }
+-    if (!beat || !frame) continue;  // not up yet
++    if (!frame) {
++      // Nothing presented yet. Guest start-up that reaches no new stage
++      // for too long is dumped, then again every 15 s (up to 4 times),
++      // whether or not it pumps window messages.
++      int64_t entry = g_entry_at.load();
++      if (!entry || StartupSeconds() <= 0) continue;
++      double quiet = (now - std::max(entry, g_progress_at.load())) / 1000.0;
++      if (quiet < StartupSeconds()) {
++        dumps = 0;
++        continue;
++      }
++      if (dumps >= 4 || (dumps && now - last_dump < 15000)) continue;
++      dumps++;
++      last_dump = now;
++      if (!beat)
++        Dump("no frame and no window message pumped since start-up", quiet);
++      else if ((now - beat) / 1000.0 >= StallSeconds())
++        Dump("window messages stopped before the first frame", quiet);
++      else
++        Dump("window messages pumped but no frame presented", quiet);
++      continue;
++    }
+     // Either the main thread stopped servicing the window system, or it
+     // still does (e.g. in MsgWaitForMultipleObjects) but no frame has
+     // been presented: a game-level deadlock behind a responsive window.
+-    double no_pump = (now - beat) / 1000.0, no_frame = (now - frame) / 1000.0;
++    // A guest that presents without ever pumping is judged by frames only.
++    double no_pump = beat ? (now - beat) / 1000.0 : 0;
++    double no_frame = (now - frame) / 1000.0;
+     if (!g_active.load()) no_frame = 0;
+     double limit = StallSeconds();
+     if (limit <= 0 || (no_pump < limit && no_frame < limit)) {
+@@ -265,6 +341,13 @@ void WatchdogStage(const char* stage, const char* detail) {
+   std::lock_guard<std::mutex> l(g_mu);
+   g_stage = std::string(stage) + (*detail ? " " : "") + detail;
+   g_stage_at.store(NowMs());
++  // Only a stage not seen before is progress: a retry loop that re-reaches
++  // one must not push the start-up deadline back.
++  if (g_seen.size() < 1000 && g_seen.insert(g_stage).second) {
++    g_progress_at.store(g_stage_at.load());
++    if (g_history.size() < 2000) g_history += (g_history.empty() ? "" : ", ") + g_stage;
++  }
++  if (!std::strcmp(stage, "runtime.entry")) g_entry_at.store(g_stage_at.load());
+   // Start-up stages end by the next one; "runtime.entry" begins the guest's
+   // own code, which may run as long as it likes.
+   g_stage_busy.store((!std::strncmp(stage, "runtime.", 8) && std::strcmp(stage, "runtime.entry")) ||
+@@ -299,11 +382,19 @@ void WatchdogCall(const char* name, uint64_t ret, uint64_t result) {
+   st->ring[st->calls++ % kRing] = {name, uint32_t(ret), uint32_t(result), 1};
+ }
+ 
++void WatchdogSetRepro(const char* command) {
++  std::lock_guard<std::mutex> l(g_mu);
++  g_repro = command;
++}
++
+ void WatchdogHeartbeat() { g_beat.store(NowMs()); }
++bool WatchdogSawFrame() { return g_frame.load() != 0; }
+ void WatchdogFrame() { g_frame.store(NowMs()); }
+ void WatchdogAppActive(bool active) {
+   g_active.store(active);
+-  g_frame.store(NowMs());
++  // Restart the frame deadline, but never invent a first frame: activation
++  // happens before a windowed game presents anything.
++  if (g_frame.load()) g_frame.store(NowMs());
+ }
+ 
+ }  // namespace recomp
+diff --git a/src/runtime/watchdog.h b/src/runtime/watchdog.h
+index 9bbeedc..07c6fd3 100644
+--- a/src/runtime/watchdog.h
++++ b/src/runtime/watchdog.h
+@@ -6,6 +6,12 @@
+ // functions are named recomp::gen::f_<guest VA>) to a dump file in the
+ // per-user data directory and to stderr. The process keeps running.
+ //
++// Before the first frame a stall is also reported when no new start-up
++// stage is reached for <ID>_STARTUP_SECS (30 s), whether or not the guest
++// pumps messages: guest initialisation that never ends is otherwise
++// invisible. Dumps list the guest modules (to place guest addresses) and the
++// host's reproduction command.
++//
+ // A dump also says, per thread, what it is doing: blocked in a wait (on
+ // which handles, for how long), its last imports with their results and
+ // repeat counts (a thread spinning on one failing call), and the start-up
+@@ -23,12 +29,17 @@ void StartWatchdog();
+ void RegisterGuestHostThread(const char* name, unsigned tid);
+ // Called by the main thread whenever it services the window system.
+ void WatchdogHeartbeat();
++// Whether any frame has been presented.
++bool WatchdogSawFrame();
+ // Called on every presented frame. A minimized/inactive game presents
+ // nothing, so this only counts while the game is active.
+ void WatchdogFrame();
+ // The game was (de)activated; frames are only expected while active.
+ void WatchdogAppActive(bool active);
+ 
++// The command that reproduces this run, printed in dumps (copied).
++void WatchdogSetRepro(const char* command);
++
+ // Start-up stages (diag::Stage) as the watchdog sees them.
+ void WatchdogStage(const char* stage, const char* detail);
+ 

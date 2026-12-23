@@ -1,7 +1,7 @@
 From 8f2af8a22482da7a51506f15a24f3c38b34c2f4c Mon Sep 17 00:00:00 2001
 From: cmr-research <noreply@example.invalid>
 Date: Sat, 19 Dec 2026 00:51:21 -0500
-Subject: [PATCH 01/34] lifter: lift MMX instructions, aliased onto the x87
+Subject: [PATCH 01/39] lifter: lift MMX instructions, aliased onto the x87
  stack
 
 Adds src/runtime/mmx.h (tag word, EMMS, 64-bit lane ops).

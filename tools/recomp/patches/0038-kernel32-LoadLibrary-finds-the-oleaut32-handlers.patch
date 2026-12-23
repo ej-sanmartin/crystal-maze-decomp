@@ -1,0 +1,22 @@
+From 1dbd70d9d28797b3e2af9ef5a460bf0d9900f6fa Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Tue, 22 Dec 2026 23:41:42 -0500
+Subject: [PATCH 38/39] kernel32: LoadLibrary finds the oleaut32 handlers
+
+---
+ src/runtime/hle/hle.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/runtime/hle/hle.cpp b/src/runtime/hle/hle.cpp
+index f6ef431..bf3046e 100644
+--- a/src/runtime/hle/hle.cpp
++++ b/src/runtime/hle/hle.cpp
+@@ -107,7 +107,7 @@ const std::vector<std::string>& KnownDlls() {
+       "ole32.dll",    "version.dll", "winmm.dll",    "wsock32.dll",
+       "ddraw.dll",    "mss32.dll",   "binkw32.dll",  "dbghelp.dll",
+       "imm32.dll",    "shfolder.dll", "ntdll.dll",   "opengl32.dll", "dsound.dll",
+-      "msvcrt.dll"};
++      "msvcrt.dll",   "oleaut32.dll"};  // append only: index = handle
+   return dlls;
+ }
+ 

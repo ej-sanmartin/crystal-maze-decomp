@@ -35,7 +35,7 @@ def run(cmd):
 
 
 def msvcrt_eh_lib(out):
-  """Import library for the two msvcrt exports the C++ EH fixtures call."""
+  """Import library for the msvcrt exports the fixtures import statically."""
   lib = os.path.join(out, "libmsvcrt_eh.a")
   run(ZIG[:3] + ["dlltool", "-m", "i386", "-d",
                  os.path.join(HERE, "msvcrt_eh.def"), "-l", lib])

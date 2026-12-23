@@ -99,7 +99,7 @@ def run_smoke(exe, config):
     check("unimplemented API is fatal and named",
           r.returncode == 3 and st["state"] == "fatal" and "GetSystemPowerStatus" in st["why"],
           f"rc={r.returncode} {st['state']} {st['why']}")
-    check("last completed stage is recorded", st["last_stage"] == "runtime.entry", st["last_stage"])
+    check("last completed stage is recorded", st["last_stage"] == "guest.entry", st["last_stage"])
     check("crash report written", len(glob.glob(os.path.join(logs, "crashes", "crash-*.txt"))) >= 1)
     fr = st.get("failure") or {}
     check("failure record is classified with its context",

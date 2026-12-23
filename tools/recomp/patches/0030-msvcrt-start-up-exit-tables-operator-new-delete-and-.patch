@@ -1,7 +1,7 @@
 From 21abb74346b2f40282e5ca5621169043cb2a5645 Mon Sep 17 00:00:00 2001
 From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
 Date: Sun, 20 Dec 2026 03:02:57 -0500
-Subject: [PATCH 30/34] msvcrt: start-up, exit tables, operator new/delete and
+Subject: [PATCH 30/39] msvcrt: start-up, exit tables, operator new/delete and
  data exports
 
 __getmainargs, _acmdln, _adjust_fdiv, _onexit, __dllonexit, exit, _exit,

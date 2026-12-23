@@ -1,7 +1,7 @@
 From 39871c42ce7979705c81ac617e9b3012c11de7cc Mon Sep 17 00:00:00 2001
 From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
 Date: Sun, 20 Dec 2026 03:12:06 -0500
-Subject: [PATCH 32/34] msvcrt: printf and scanf families, getc, ungetc, _iob
+Subject: [PATCH 32/39] msvcrt: printf and scanf families, getc, ungetc, _iob
 
 The stream table, printf and the new scanf engine move to crt_stdio.cpp /
 crt_scanf.cpp in the runtime library (the UCRT handlers stay in recomp_ucrt).

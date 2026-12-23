@@ -1,0 +1,53 @@
+From f8a4c098d4bf25ebd3afd8310f641cae49f3d311 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Tue, 22 Dec 2026 23:41:42 -0500
+Subject: [PATCH 39/39] oleaut32: name the type library LoadRegTypeLib cannot
+ find
+
+---
+ src/runtime/hle/typelib_registry.cpp | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/src/runtime/hle/typelib_registry.cpp b/src/runtime/hle/typelib_registry.cpp
+index 7181f93..b09bd5d 100644
+--- a/src/runtime/hle/typelib_registry.cpp
++++ b/src/runtime/hle/typelib_registry.cpp
+@@ -2,6 +2,8 @@
+ // LoadRegTypeLib. Registered paths are the guest's own.
+ 
+ #include <cstdio>
++#include <mutex>
++#include <set>
+ 
+ #include "runtime/hle/com.h"
+ #include "runtime/hle/hle.h"
+@@ -129,13 +131,28 @@ HLE_NAMED("oleaut32.dll", "#183", LoadTypeLibEx, 3) {
+ }
+ static OrdinalName n183{"oleaut32.dll", "LoadTypeLibEx", 183};
+ 
++// Names a type library LoadRegTypeLib could not find, once per GUID, so a
++// retry loop is explained without flooding the log.
++void WarnMissingLib(gaddr guid, uint16_t major, uint16_t minor, uint32_t hr) {
++  static std::mutex mu;
++  static std::set<std::string> seen;
++  const std::string id = com::GuidString(guid);
++  std::lock_guard<std::mutex> l(mu);
++  if (!seen.insert(id).second) return;
++  WarnF("LoadRegTypeLib(%s %u.%u): %08X\n", id.c_str(), unsigned(major),
++        unsigned(minor), hr);
++}
++
+ // (rguid, wVerMajor, wVerMinor, lcid, pptlib)
+ HLE_NAMED("oleaut32.dll", "#162", LoadRegTypeLib, 5) {
+   uint32_t hr = 0;
+   Wr32(Arg(c, 4), 0);
+   const std::string path = tlb::RegisteredPath(Arg(c, 0), uint16_t(Arg(c, 1)),
+                                                uint16_t(Arg(c, 2)), uint32_t(Arg(c, 3)), &hr);
+-  if (hr) return hr;
++  if (hr) {
++    WarnMissingLib(Arg(c, 0), uint16_t(Arg(c, 1)), uint16_t(Arg(c, 2)), hr);
++    return hr;
++  }
+   std::shared_ptr<typelib::Lib> lib;
+   if (uint32_t err = tlb::LoadFile(PlainPath(path), &lib)) return err;
+   Wr32(Arg(c, 4), tlb::WrapLib(lib));

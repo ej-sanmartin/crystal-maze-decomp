@@ -43,6 +43,7 @@ const StageDoc kStages[] = {
     {"runtime.module", "lifted DLLs mapped", true},
     {"runtime.dispatch", "dispatch and kernel32 state ready", false},
     {"runtime.entry", "guest main thread created", false},
+    {"guest.entry", "DLLs initialised, guest entry point called", false},
     {"window.created", "host window created for a guest window", true},
     {"gfx.device", "graphics device (SDL_GPU) created", true},
     {"gfx.backbuffer", "back buffer and presentation ready", true},

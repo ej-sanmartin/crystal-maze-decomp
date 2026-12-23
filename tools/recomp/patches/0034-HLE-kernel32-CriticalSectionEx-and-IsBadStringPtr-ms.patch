@@ -1,7 +1,7 @@
 From 24838751dd610e1316491368b558b4f8be59a7bd Mon Sep 17 00:00:00 2001
 From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
 Date: Sun, 20 Dec 2026 03:33:11 -0500
-Subject: [PATCH 34/34] HLE: kernel32 CriticalSectionEx and IsBadStringPtr,
+Subject: [PATCH 34/39] HLE: kernel32 CriticalSectionEx and IsBadStringPtr,
  msvcrt __iob_func (msvcp60 prerequisites)
 
 Three small handlers the lifted Wine msvcp60.dll needs in its DllMain
