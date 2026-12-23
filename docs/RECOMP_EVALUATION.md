@@ -56,7 +56,7 @@ python3 tools/recomp/cmr_recomp.py lift \
   --libs recomp_d3d7,recomp_dsound --manifest local/synth/synth.manifest \
   synth local/synth/synth.exe
 python3 tools/recomp/cmr_recomp.py build synth
-python3 tools/recomp/cmr_recomp.py diff synth --reference local/synth/wine_all.txt
+python3 tools/recomp/cmr_recomp.py diff synth --reference tests/references/synth.txt
 ```
 
 The Wine reference runs and the GPU/audio host need to run outside the

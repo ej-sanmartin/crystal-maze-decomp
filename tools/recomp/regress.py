@@ -2,7 +2,7 @@
 """Runs the native-recompilation regression suites end to end.
 
 Each suite is a lifted app diffed against its Wine/x86 reference record
-(local/**/wine*.txt). Suites flagged `expect_fail` are minimal repros of
+(tests/references/). Suites flagged `expect_fail` are minimal repros of
 known, classified failures (docs/RECOMP_EVALUATION.md): they must still
 diverge, so a fix shows up as a change here.
 
@@ -28,16 +28,19 @@ ROOT = os.path.abspath(os.path.join(HERE, "../.."))
 DRIVER = os.path.join(HERE, "cmr_recomp.py")
 APPS = os.path.join(ROOT, "local/recomp/apps.json")
 
+# Wine/x86 records of this repo's own fixtures, committed so a clean checkout
+# can run the suites without Wine; --refresh rewrites them (see git diff).
+REFS = "tests/references"
+
 # name: (reference file, guest args, expect_fail)
 SUITES = {
-    "fixall": ("local/lift/out/wine_x86.txt", [], False),
-    "regfix": ("local/regfix/wine.txt", [], False),
-    "interop": ("local/interop/wine.txt",
+    "fixall": (f"{REFS}/fixall.txt", [], False),
+    "regfix": (f"{REFS}/regfix.txt", [], False),
+    "interop": (f"{REFS}/interop.txt",
                 ["imp", "com", "dd1", "inp", "integ", "sync"], False),
-    "synth": ("local/synth/wine_all.txt", [], False),
-    "synth_stage0": ("local/synth_stage0/wine_gfx.txt", ["gfx"], False),
-    "synth_offscreen": ("local/synth_offscreen/wine_gfx.txt", ["gfx"],
-                        False),
+    "synth": (f"{REFS}/synth.txt", [], False),
+    "synth_stage0": (f"{REFS}/synth_stage0.txt", ["gfx"], False),
+    "synth_offscreen": (f"{REFS}/synth_offscreen.txt", ["gfx"], False),
 }
 
 

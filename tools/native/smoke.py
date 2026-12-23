@@ -15,10 +15,10 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "../.."))
-REFERENCE = os.path.join(ROOT, "local/synth/wine_all.txt")
+REFERENCE = os.path.join(ROOT, "tests/references/synth.txt")
 # Wine's records of the interop guest (regress.py); the integrated app runs
 # the com_* and integ_* subset of them.
-INTEG_REFERENCE = os.path.join(ROOT, "local/interop/wine.txt")
+INTEG_REFERENCE = os.path.join(ROOT, "tests/references/interop.txt")
 
 
 def run(exe, args, logs, env=None, timeout=120):
@@ -59,7 +59,7 @@ def run_smoke(exe, config):
       check("records match the Wine reference", d.returncode == 0, line)
       print("     ", line)
     else:
-      check("records match the Wine reference", False, "no local/synth/wine_all.txt")
+      check("records match the Wine reference", False, "no tests/references/synth.txt")
 
     # The integrated app (a second guest in the bundle): DLL chain, COM
     # activation, type library, DirectDraw 1, DirectInput, DirectSound,
@@ -86,7 +86,7 @@ def run_smoke(exe, config):
       print("     ", line)
     else:
       check("integrated app records match the Wine reference", False,
-            "no local/interop/wine.txt")
+            "no tests/references/interop.txt")
 
     # Preflight: imports bound, report written, nothing executed.
     r = run(exe, ["--raw", "--preflight"], logs)
