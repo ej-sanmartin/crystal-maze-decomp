@@ -202,3 +202,26 @@ See `docs/NATIVE_FEASIBILITY.md` for the measured blockers.
 - `regress.py regfix` once reported 13 mismatches (ini-file, MMX and x87
   records) right after a rebuild; 3 rebuilds and 25 reruns did not
   reproduce it [U].
+
+## Sprint 6
+
+The first Sprint 5 question is answered: the native run now reaches the main
+menu, High Scores, level select and Level 1, and QUIT exits [C].
+
+- After Escape in Level 1 no further frame is presented, and later key
+  presses do not restore it. The main thread is in `GetMessageA` (`004025d5`).
+  Pause screen drawn another way, or a stall, is not known [U]. Not compared
+  with the Wine reference.
+- A level load sometimes faults (about 3 of 58 loads): null vtable in the
+  `actorobject.dll` `ReportResources` walk (`66d03d84`), on a loader thread
+  [C]. Cause [U]. A store barrier before 32-bit guest stores did not stop it
+  (1 of 20), so unordered stores alone do not explain it; load ordering was
+  not tested. A child-object probe did not fire in 24 loads.
+- `VariantChangeType` follows Wine for `UI4`/`UINT` to `I4`/`INT` (the bits
+  are reinterpreted); real Windows may report overflow [U].
+- `GetClipBox` ignores window overlap, and `SendMessageTimeoutA` does not
+  model hung-window detection [C].
+- Audio has not been checked by ear (test runs use a silent driver), and the
+  online high-score path has not been exercised [U].
+- `Maze.exe` asks for `DRM0302.dll`, which is not provided; the game runs on
+  to Level 1 without it [C]. It is left alone.
