@@ -190,14 +190,15 @@ See `docs/NATIVE_FEASIBILITY.md` for the measured blockers.
 
 ## Sprint 5
 
-- ATL window hosting with Wine's lifted `atl.dll`: `AtlAxWinInit` returns;
-  `AtlAxCreateControl` and `AtlAxGetControl` are untried [U].
-- Unicode windows: `atl.dll` registers its classes with `RegisterClassExW`,
-  and creating a window of one is fatal and named (only ANSI window
-  procedures are modelled). The game's first ATL window may need this [U].
-- The current stop is `user32!GetClassInfoExA` at `00403bd0`. What follows
-  (the WebDriver ActiveX object, DirectDraw, audio, `wtap.dll`, `WLD3`
-  loading) is unobserved in the lifted runtime [U].
+- The current stop is inside the construction of the WebDriver ActiveX
+  control (`shell32!SHGetSpecialFolderPathA`). What the rest of the control
+  needs (ActiveX site interfaces, `wininet`, GDI), and DirectDraw, audio and
+  `WLD3` loading, are unobserved in the lifted runtime [U].
+- Whether the control or a later stage needs `wtap.dll` or the online unlock
+  server to proceed is unknown [U]. Neither is to be bypassed.
+- Unicode window procedures get UTF-16 only for `CREATESTRUCT` strings,
+  `WM_SETTEXT`, `WM_GETTEXT` and `WM_CHAR`; other text messages pass
+  unconverted [C].
 - `regress.py regfix` once reported 13 mismatches (ini-file, MMX and x87
   records) right after a rebuild; 3 rebuilds and 25 reruns did not
   reproduce it [U].

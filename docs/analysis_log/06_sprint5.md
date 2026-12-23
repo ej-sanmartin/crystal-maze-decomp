@@ -38,3 +38,15 @@ Seen on the way: about one fatal report in thirty faulted while walking the
 host stack and reported that fault instead. The stack walk read past the top
 of the main guest stack.
 
+## Window start-up and the ActiveX boundary
+
+- `atl.dll`'s classes are Unicode and the game superclasses one with an ANSI
+  class, so class lookup alone was not enough: messages need converting
+  (patch 0044).
+- `CreateWindowExA` by class atom failed. The game ignores the failure and
+  waits in `GetMessageA`, so it showed as a hang (patch 0045).
+- The window procedure is ATL's `_WndProcThunk`, two instructions written
+  into the object at `0040395c`. A static lifter has no code for it; only
+  that exact form is now run (patch 0046).
+- Native runs stopped here, in the control's construction, as agreed: the
+  ActiveX control is a major obstacle, not another small gap.

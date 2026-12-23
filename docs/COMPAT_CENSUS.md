@@ -18,19 +18,32 @@ natively.
 | Statically imported | PE tables of the ten images |
 | Resolved during loading | all ten mapped; no unresolved lifted-to-lifted import was reported |
 | Dynamically requested | the Wine DLLs ask `GetProcAddress` for `ntdll` debug helpers and `_set_new_handler` |
-| Actually invoked | 31 handlers in `kernel32`, `msvcrt`, `ucrtbase`, `ole32`, `user32`, `ntdll` |
+| Actually invoked | handlers in `kernel32`, `msvcrt`, `ucrtbase`, `ole32`, `user32`, `ntdll` |
 | Implemented | the invoked handlers, except the next row |
 | Partial or constant | `__getmainargs` (partial); `__set_app_type`, `__iob_func`, `DisableThreadLibraryCalls` |
 | Unsupported, optional | the `GetProcAddress` names: NULL, tolerated |
-| Demonstrated blocker | `user32!GetClassInfoExA`, called from `00403bd0` (under `WinMain`), returns to `00403c39` |
+| Demonstrated blocker | `shell32!SHGetSpecialFolderPathA`, called by `webdriver.dll` (returns to `6702cfed`) |
 | Unknown | every import not reached before the blocker |
 
-`atl.dll!AtlAxWinInit`, the previous blocker, now returns. No window,
-graphics or audio device was created. A missing function import is not
-itself a failure: it is fatal only when called, between lifted modules too
-(patch 0018, fixture `fail_ghost`). A missing data import is reported as
-`data.import_access`. The static tables below say nothing about which names
-the game calls.
+The stop is inside the construction of the game's ActiveX control:
+`WinMain` `00402370` → `CreateWindowExA` → window procedure `004039a0` →
+`00401e60` → `atl.dll!AtlAxCreateControl` → `CoCreateInstance` →
+`webdriver.dll`. One window exists and was never shown; no graphics or audio
+device was created. `wtap.dll` was not loaded on the way.
+
+Gaps passed, in order: `user32!GetClassInfoExA` and Unicode window
+procedures (patch 0044), a class named by atom (0045), ATL's run-time
+window-procedure thunk (0046).
+
+Static survey of the control (PE imports without a handler, lifted engine
+DLLs excluded; how many are actually called is unknown [U]): `gdi32` 23,
+`user32` 19, `kernel32` 15, `wininet` 9, `ole32` 9, `msvcrt` 6, `ws2_32` 5,
+`oleaut32` 4, `shell32` 2, `advapi32` 1.
+
+A missing function import is not itself a failure: it is fatal only when
+called, between lifted modules too (patch 0018, fixture `fail_ghost`). A
+missing data import is reported as `data.import_access`. The static tables
+below say nothing about which names the game calls.
 
 ## Method
 

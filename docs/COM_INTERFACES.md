@@ -133,4 +133,6 @@ Wine-exact `com_*` records). `LoadTypeLib`, `RegisterTypeLib` and
 `ITypeInfo` walking work on real `.tlb` files (patch 0020, 57 records), so a
 registered `webdriver` type library resolves as under Wine. Hidden `VARIANT`
 return pointers and float-in-`ST0` returns remain inferred [P]; the game's
-control itself was not instantiated (it sits behind `wtap.dll`, out of scope).
+control itself was not instantiated in that work. The later native run of the
+game reaches its construction without loading `wtap.dll` and stops there (see
+`docs/COMPAT_CENSUS.md`) [C]; whether later stages need `wtap.dll` is [U].

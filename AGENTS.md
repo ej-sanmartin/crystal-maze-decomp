@@ -58,7 +58,9 @@ Static reverse engineering and research on *Crystal Maze* (2003, WildTangent,
  allowed, on a copy, via `upx -d`.
  Exception (user-approved, 2026-12-22): the recompiled `Maze.exe` and engine
  DLLs may run natively for diagnostics from a copy under `local/game`
- (`tools/native/cmr_game.py`), stopping at the first failure. No patching.
+ (`tools/native/cmr_game.py`). Ordinary runtime gaps may be fixed and the
+ run repeated; stop at a major obstacle (protection, the game's ActiveX
+ control, graphics). No patching.
 - Do not decode or extract proprietary `WLD3.*` payloads.
 - No destructive repository operations.
 - Never overwrite `.env` without asking.
