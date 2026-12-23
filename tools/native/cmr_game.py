@@ -117,7 +117,8 @@ def cmd_run(args):
   # Saves, the registry and the file overlay stay under local/ too.
   env = dict(os.environ, XDG_DATA_HOME=os.path.join(GAME, "userdata"))
   try:
-    return subprocess.run(cmd, env=env, timeout=args.timeout).returncode
+    return subprocess.run(cmd, env=env,
+                          timeout=args.timeout or None).returncode
   except subprocess.TimeoutExpired:
     print(f"still running after {args.timeout} s: stopped. See "
           f"{GAME}/logs and {env['XDG_DATA_HOME']}")
@@ -133,7 +134,8 @@ def main():
   p = sub.add_parser("run")
   p.add_argument("--preflight", action="store_true",
                  help="load and check imports; run no game code")
-  p.add_argument("--timeout", type=int, default=120)
+  p.add_argument("--timeout", type=int, default=120,
+                 help="seconds before the run is stopped; 0 for no limit")
   args = ap.parse_args()
   return globals()["cmd_" + args.cmd](args) or 0
 

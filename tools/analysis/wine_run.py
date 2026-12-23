@@ -20,6 +20,11 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 sys.path.insert(0, os.path.join(ROOT, "tools/launch"))
 import macos  # noqa: E402
 
+# Wine's own message when its desktop process did not come up in time: every
+# window creation in that run then fails, whatever the program does.
+NO_DESKTOP = b"The explorer process failed to start."
+ATTEMPTS = 3
+
 
 def run_exe(argv: List[str], debug: str = "-all",
             timeout: int = 300) -> Tuple[int, bytes, bytes]:
@@ -31,19 +36,25 @@ def run_exe(argv: List[str], debug: str = "-all",
     timeout: Seconds before the process is abandoned.
 
   Returns:
-    (exit code, stdout, stderr); exit code is -1 on timeout.
+    (exit code, stdout, stderr); exit code is -1 on timeout. A run whose
+    desktop never started is repeated, up to ATTEMPTS times in all.
   """
   local = os.path.join(ROOT, "local")
   p = macos.paths(local)
-  env = macos.wine_env(local, debug=debug)
-  try:
-    r = subprocess.run([macos.wine_bin(p["runtime"]), *argv], env=env,
-                       capture_output=True, timeout=timeout)
-    code, out, err = r.returncode, r.stdout, r.stderr
-  except subprocess.TimeoutExpired as exc:
-    code, out, err = -1, exc.stdout or b"", exc.stderr or b""
-  subprocess.run([macos.wine_bin(p["runtime"], "wineserver"), "-k"],
-                 env=env, check=False)
+  env = macos.wine_env(local, debug=debug + ",err+winediag")
+  for _ in range(ATTEMPTS):
+    try:
+      r = subprocess.run([macos.wine_bin(p["runtime"]), *argv], env=env,
+                         capture_output=True, timeout=timeout)
+      code, out, err = r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired as exc:
+      code, out, err = -1, exc.stdout or b"", exc.stderr or b""
+    subprocess.run([macos.wine_bin(p["runtime"], "wineserver"), "-k"],
+                   env=env, check=False)
+    if NO_DESKTOP not in err:
+      break
+    print("wine_run: the Wine desktop did not start; retrying",
+          file=sys.stderr)
   return code, out, err
 
 
