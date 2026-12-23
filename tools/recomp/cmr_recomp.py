@@ -27,9 +27,11 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "../.."))
 LOCAL = os.path.join(ROOT, "local")
+sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(ROOT, "tools/binary_inspection"))
 sys.path.insert(0, os.path.join(ROOT, "tools/launch"))
 import helpers  # noqa: E402
+import symbols  # noqa: E402
 from pe import parse_pe  # noqa: E402
 from pe_tables import read_exports  # noqa: E402
 
@@ -68,8 +70,13 @@ def save_registry(reg):
   json.dump(reg, open(REGISTRY, "w"), indent=2, sort_keys=True)
   lines = []
   for name, a in sorted(reg.items()):
-    lines.append("cmr_add_app(NAME %s GEN_DIR \"%s\" DLLS \"%s\" LIBS \"%s\")" %
-                 (name, a["gen"], ";".join(a["dlls"]), ";".join(a["libs"])))
+    host = ""
+    if a.get("main"):
+      host = ' MAIN "%s" SOURCES %s' % (
+          a["main"], " ".join('"%s"' % f for f in a["sources"]))
+    lines.append('cmr_add_app(NAME %s GEN_DIR "%s" DLLS "%s" LIBS "%s"%s)' %
+                 (name, a["gen"], ";".join(a["dlls"]), ";".join(a["libs"]),
+                  host))
   open(APPS_CMAKE, "w").write("\n".join(lines) + "\n")
 
 
@@ -142,49 +149,82 @@ def cmd_setup(args):
     sh(["ctest", "--output-on-failure", "-j4"], cwd=FW_BUILD)
 
 
-def stub_symbols(d, image):
-  """Symbols for one module: no Ghidra export, but every PE export is a
-  function entry (the lifter reads exports.tsv, not the export table)."""
-  os.makedirs(d, exist_ok=True)
-  for t in ("functions", "jumptables"):
-    open(os.path.join(d, t + ".tsv"), "w").write("header\n")
-  pe = parse_pe(open(image, "rb").read())
-  with open(os.path.join(d, "exports.tsv"), "w") as f:
-    f.write("va\tkind\tordinal\tname\n")
-    for ordinal, name, rva in read_exports(pe):
-      f.write("%08X\tfunc\t%d\t%s\n" % (pe.image_base + rva, ordinal, name))
+def lift_images(work, images, out, manifest=None, track_eip=False,
+                functions=None, bases=()):
+  """Writes the symbols of an EXE and its DLLs, then runs the lifter.
+
+  Args:
+    work: Directory for the symbol files and the empty manifest.
+    images: The EXE, then its DLLs.
+    out: Directory of the generated C++.
+    manifest: Lifter manifest of the EXE (none if missing).
+    track_eip: Report the faulting EIP of access violations.
+    functions: {image path: (address, size, name, thunk) rows}; images
+      without an entry rely on the lifter's own discovery.
+    bases: Load address (or None) of each DLL, in images[1:] order.
+  """
+  os.makedirs(work, exist_ok=True)
+  empty = os.path.join(work, "empty.manifest")
+  open(empty, "w").close()
+  dirs = []
+  for img in images:
+    d = os.path.join(work, "symbols", os.path.basename(img))
+    pe = parse_pe(open(img, "rb").read())
+    symbols.write(d, (functions or {}).get(img, ()),
+                  [(pe.image_base + rva, ordinal, export)
+                   for ordinal, export, rva in read_exports(pe)])
+    dirs.append(d)
+  if not manifest or not os.path.exists(manifest):
+    manifest = empty
+  cmd = [lifter(), "--exe", images[0], "--symbols", dirs[0], "--manifest",
+         manifest]
+  for i, (dll, d) in enumerate(zip(images[1:], dirs[1:])):
+    cmd += ["--module", dll, "--symbols", d, "--manifest", empty]
+    if bases and bases[i]:
+      cmd += ["--base", f"{bases[i]:08x}"]
+  if track_eip:
+    cmd.append("--track-eip")
+  sh(cmd + ["--out", out])
+
+
+def lift_app(name, exe, modules, libs, functions=None, manifest=None,
+             track_eip=False, main=None, sources=(), dll_names=None,
+             bases=None):
+  """Lifts an EXE and its DLLs and registers the app for `build`.
+
+  Args:
+    name: App (and executable) name.
+    exe: PE32 image of the program.
+    modules: DLL images lifted with it.
+    libs: recomp_* libraries to link besides the runtime.
+    main: Host main source (default: experiments/recomp_host).
+    sources: More host sources.
+    dll_names: Paths the guest loads the modules by (default: base names).
+    bases: {dll name: load address} for modules whose preferred ranges
+      collide. The host sees "name@hexaddress" (game_main.cpp parses it).
+    Others: see lift_images().
+  """
+  app = os.path.join(APP_DIR, name)
+  gen = os.path.join(app, "gen")
+  shutil.rmtree(gen, ignore_errors=True)
+  names = list(dll_names or [os.path.basename(d) for d in modules])
+  at = [(bases or {}).get(n) for n in names]
+  lift_images(app, [exe] + list(modules), gen, manifest, track_eip,
+              functions, at)
+  reg = load_registry()
+  reg[name] = {"exe": os.path.abspath(exe), "gen": gen,
+               "dlls": [n + (f"@{b:08x}" if b else "")
+                        for n, b in zip(names, at)],
+               "libs": libs}
+  if main:
+    reg[name].update(main=main, sources=list(sources))
+  save_registry(reg)
 
 
 def cmd_lift(args):
-  app = os.path.join(APP_DIR, args.app)
-  gen = os.path.join(app, "gen")
-  shutil.rmtree(gen, ignore_errors=True)
-  empty = os.path.join(app, "empty.manifest")
-  os.makedirs(app, exist_ok=True)
-  open(empty, "w").write("")
-  images = [args.exe] + args.module
-  syms = []
-  for img in images:
-    d = os.path.join(app, "symbols", os.path.basename(img))
-    stub_symbols(d, img)
-    syms.append(d)
-  manifest = args.manifest
-  if not manifest or not os.path.exists(manifest):
-    manifest = empty
-  cmd = [lifter(), "--exe", args.exe, "--symbols", syms[0], "--manifest",
-         manifest]
-  for dll, d in zip(args.module, syms[1:]):
-    cmd += ["--module", dll, "--symbols", d, "--manifest", empty]
-  if args.track_eip:
-    cmd.append("--track-eip")
-  cmd += ["--out", gen]
-  sh(cmd)
-  reg = load_registry()
-  reg[args.app] = {
-      "exe": os.path.abspath(args.exe), "gen": gen,
-      "dlls": [os.path.basename(d) for d in args.module],
-      "libs": [x for x in args.libs.split(",") if x]}
-  save_registry(reg)
+  lift_app(args.app, args.exe, args.module,
+           [x for x in args.libs.split(",") if x], manifest=args.manifest,
+           track_eip=args.track_eip)
 
 
 def cmd_build(args):

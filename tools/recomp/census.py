@@ -25,6 +25,7 @@ import census_classify as cl
 import census_observed as co
 import census_pe as cpe
 import hle_registry
+import symbols
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "../.."))
@@ -45,17 +46,10 @@ def lift_module(name, path, pe, meta, ghidra, out):
   """Runs the lifter on one image into scratch; keeps only its report."""
   sym = os.path.join(out, "sym", name)
   gen = os.path.join(out, "lift", name)
-  os.makedirs(sym, exist_ok=True)
   os.makedirs(gen, exist_ok=True)
-  funcs = ghidra or []
-  open(os.path.join(sym, "functions.tsv"), "w").write("h\n" + "".join(
-      f"{a:08x}\t{a:08x}\t{a + max(s, 1) - 1:08x}\t1\t{int(t)}\t0\t__cdecl\t{n}\n"
-      for a, s, n, t in funcs))
-  open(os.path.join(sym, "jumptables.tsv"), "w").write("h\n")
-  open(os.path.join(sym, "exports.tsv"), "w").write(
-      "va\tkind\tordinal\tname\n" + "".join(
-          f"{pe.image_base + e['rva']:08X}\tfunc\t{e['ordinal']}\t{e['name'] or ''}\n"
-          for e in meta["exports"] if not e["forward"]))
+  symbols.write(sym, ghidra or [],
+                [(pe.image_base + e["rva"], e["ordinal"], e["name"] or "")
+                 for e in meta["exports"] if not e["forward"]])
   empty = os.path.join(out, "empty.manifest")
   open(empty, "w").close()
   r = subprocess.run([LIFTER, "--exe", path, "--symbols", sym, "--manifest",

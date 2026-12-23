@@ -48,11 +48,14 @@ Static reverse engineering and research on *Crystal Maze* (2003, WildTangent,
 - Never remove, alter or bypass DRM/protection. Document it only.
 - Never commit original binaries, assets, or bulk decompiler output.
 - Never execute installers/uninstallers (`WTWebDriverInstall.exe`,
-  `unins000.exe`, `Uninstall.exe`) or other unknown binaries from the
-  archive. Exception (user-requested): the unmodified `Maze.exe` may be
-  launched from the staged copy under `local/run/game` through the
-  compatibility layer (`tools/launch`). Unpacking UPX (compression) is
-  allowed, on a copy, via `upx -d`.
+ `unins000.exe`, `Uninstall.exe`) or other unknown binaries from the
+ archive. Exception (user-requested): the unmodified `Maze.exe` may be
+ launched from the staged copy under `local/run/game` through the
+ compatibility layer (`tools/launch`). Unpacking UPX (compression) is
+ allowed, on a copy, via `upx -d`.
+ Exception (user-approved, 2026-12-22): the recompiled `Maze.exe` and engine
+ DLLs may run natively for diagnostics from a copy under `local/game`
+ (`tools/native/cmr_game.py`), stopping at the first failure. No patching.
 - Do not decode or extract proprietary `WLD3.*` payloads.
 - No destructive repository operations.
 - Never overwrite `.env` without asking.

@@ -76,20 +76,8 @@ def lift(track_eip, guest=GUEST, exe="synth.exe", dlls=DLLS, gen=GEN,
           "lifter": os.path.getmtime(R.lifter())}
   if os.path.exists(stamp) and json.load(open(stamp)) == want:
     return
-  empty = os.path.join(NATIVE, "empty.manifest")
-  open(empty, "w").write("")
-  syms = []
-  for img in images:
-    d = os.path.join(NATIVE, "symbols", os.path.basename(img))
-    R.stub_symbols(d, img)
-    syms.append(d)
-  cmd = [R.lifter(), "--exe", images[0], "--symbols", syms[0], "--manifest",
-         os.path.join(guest, manifest)]
-  for dll, d in zip(images[1:], syms[1:]):
-    cmd += ["--module", dll, "--symbols", d, "--manifest", empty]
-  if track_eip:
-    cmd.append("--track-eip")
-  R.sh(cmd + ["--out", gen])
+  R.lift_images(NATIVE, images, gen, os.path.join(guest, manifest),
+                track_eip)
   os.makedirs(gen, exist_ok=True)
   json.dump(want, open(stamp, "w"))
 
