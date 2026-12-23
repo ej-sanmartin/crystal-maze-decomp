@@ -12,7 +12,7 @@ Usage:
   cmr_game.py run [--preflight] [--timeout S]
 
 Prerequisites: `cmr_native.py setup`, `cmr_launch.py setup-runtime` (for
-msvcp60.dll), `brew install upx`, and Ghidra exports of the game's modules
+msvcp60.dll and atl.dll), `brew install upx`, and Ghidra exports of the game's modules
 (tools/analysis/ghidra.sh import) for complete function coverage.
 """
 import argparse
@@ -34,17 +34,20 @@ GAME = os.path.join(R.LOCAL, "game")
 COPY = os.path.join(GAME, "root")
 INSTALL = os.path.join(R.LOCAL, "original/Crystal Maze")
 EXPORTS = os.path.join(R.LOCAL, "analysis/ghidra_export")
-# Wine's msvcp60 from the reference runtime (pinned by SHA-256 in
-# tools/launch/macos.py); the game imports it and the runtime has no HLE.
-MSVCP60 = os.path.join(
-    R.LOCAL, "tools/cx-runtime/wswine.bundle/lib/wine/i386-windows/msvcp60.dll")
+# Windows DLLs the game imports and the runtime has no HLE for, lifted from
+# the reference runtime's Wine (its archive is pinned by SHA-256 in
+# tools/launch/macos.py).
+WINE_DIR = os.path.join(
+    R.LOCAL, "tools/cx-runtime/wswine.bundle/lib/wine/i386-windows")
+WINE_DLLS = ["msvcp60.dll", "atl.dll"]
 # The DLLs the reference run loads from the game directory. SaveFileDLL is
 # never loaded there and shares msvcp60's base; wtap.dll is protection.
 MODULES = ["WebDriver/" + n + ".dll" for n in (
     "webdriver", "wdengine", "actorobject", "ObjectBundle", "Sound", "dx7drv",
-    "dx5drv")] + ["msvcp60.dll"]
-# dx5drv's preferred range overlaps dx7drv's; Windows rebases one of them.
-BASES = {"WebDriver/dx5drv.dll": 0x68000000}
+    "dx5drv")] + WINE_DLLS
+# Preferred ranges that overlap another module's (dx7drv, msvcp60) are moved,
+# as the Windows loader would.
+BASES = {"WebDriver/dx5drv.dll": 0x68000000, "atl.dll": 0x69000000}
 LIBS = ["recomp_d3d7", "recomp_dsound", "recomp_dinput8", "recomp_ucrt"]
 HOST = ["experiments/game_host/game_main.cpp"]
 SOURCES = ["experiments/native_app/" + n + ".cpp"
@@ -52,12 +55,13 @@ SOURCES = ["experiments/native_app/" + n + ".cpp"
 
 
 def cmd_stage(args):
-  """Copies the validated install, unpacks the copy and adds msvcp60."""
+  """Copies the validated install, unpacks the copy and adds Wine's DLLs."""
   report = validate.validate_install(args.install)
   if not report.ok:
     sys.exit(f"not a supported install: {args.install}\n{report}")
-  if not os.path.exists(MSVCP60):
-    sys.exit("msvcp60.dll missing: run "
+  wine = [os.path.join(WINE_DIR, n) for n in WINE_DLLS]
+  if not all(os.path.exists(p) for p in wine):
+    sys.exit("Wine DLLs missing: run "
              "`python3 tools/launch/cmr_launch.py setup-runtime`")
   if not shutil.which("upx"):
     sys.exit("upx missing: brew install upx")
@@ -65,7 +69,8 @@ def cmd_stage(args):
     sys.exit(f"{COPY} exists; remove it to stage again")
   shutil.copytree(args.install, COPY)
   R.sh(["upx", "-q", "-d", os.path.join(COPY, "Maze.exe")])
-  shutil.copy(MSVCP60, os.path.join(COPY, "msvcp60.dll"))
+  for path in wine:
+    shutil.copy(path, COPY)
   print("staged:", COPY)
 
 

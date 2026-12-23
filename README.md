@@ -17,7 +17,7 @@ Wine-based launcher, and a static recompilation of the 32-bit x86 code.
 | --- | --- |
 | Game under the Wine launcher, macOS Apple Silicon | playable |
 | Game under the Wine launcher, Windows | untested |
-| Game recompiled to native arm64 | **not playable**: stops during start-up, before any window (`atl.dll`) |
+| Game recompiled to native arm64 | **not playable**: stops during start-up, before any window (`user32`) |
 | `CMRNative.app` | native, runs our own synthetic Win32 program, not the game |
 
 ## Requirements
@@ -62,8 +62,8 @@ runtime cannot do and writes a report:
 
 ```sh
 brew install upx
-tools/analysis/ghidra.sh import <file>   # once per exe and DLL
 python3 tools/native/cmr_game.py stage     # --install DIR for elsewhere
+tools/analysis/ghidra.sh import <file>   # once per exe and DLL in the copy
 python3 tools/native/cmr_game.py build
 python3 tools/native/cmr_game.py run
 ```

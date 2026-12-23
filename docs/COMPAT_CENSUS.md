@@ -9,26 +9,28 @@ probable, **[U]** unknown. Re-run with `compat_report.py --refresh`.
 ## Native run of the real application (Sprint 5) [C]
 
 `tools/native/cmr_game.py` lifts `Maze.exe`, seven engine DLLs and Wine's
-`msvcp60.dll`, links them into one arm64 binary and runs it until the first
-failure. Only this run shows what the application actually does natively.
+`msvcp60.dll` and `atl.dll`, links them into one arm64 binary and runs it
+until the first failure. Only this run shows what the application does
+natively.
 
 | State | Evidence from the run |
 | --- | --- |
-| Statically imported | PE tables of the nine images |
-| Resolved during loading | all nine mapped; no unresolved lifted-to-lifted import was reported |
-| Dynamically requested | `msvcp60` asks `GetProcAddress` for three `ntdll` debug helpers and `_set_new_handler` |
-| Actually invoked | 8 `kernel32` and 12 `msvcrt` handlers |
-| Implemented | the invoked handlers, except the next two rows |
-| Partial or constant | `__getmainargs` (partial); `__set_app_type`, `__iob_func` |
-| Unsupported, optional | the four `GetProcAddress` names: NULL, tolerated |
-| Demonstrated blocker | `atl.dll!#42` (`AtlAxWinInit`), called from `00402370`, returns to `0040247f` |
+| Statically imported | PE tables of the ten images |
+| Resolved during loading | all ten mapped; no unresolved lifted-to-lifted import was reported |
+| Dynamically requested | the Wine DLLs ask `GetProcAddress` for `ntdll` debug helpers and `_set_new_handler` |
+| Actually invoked | 31 handlers in `kernel32`, `msvcrt`, `ucrtbase`, `ole32`, `user32`, `ntdll` |
+| Implemented | the invoked handlers, except the next row |
+| Partial or constant | `__getmainargs` (partial); `__set_app_type`, `__iob_func`, `DisableThreadLibraryCalls` |
+| Unsupported, optional | the `GetProcAddress` names: NULL, tolerated |
+| Demonstrated blocker | `user32!GetClassInfoExA`, called from `00403bd0` (under `WinMain`), returns to `00403c39` |
 | Unknown | every import not reached before the blocker |
 
-No window, graphics or audio device was created. A missing function import
-is not itself a failure: it is fatal only when called, between lifted
-modules too (patch 0018, fixture `fail_ghost`). A missing data import is
-reported as `data.import_access`. The static tables below say nothing about
-which names the game calls.
+`atl.dll!AtlAxWinInit`, the previous blocker, now returns. No window,
+graphics or audio device was created. A missing function import is not
+itself a failure: it is fatal only when called, between lifted modules too
+(patch 0018, fixture `fail_ghost`). A missing data import is reported as
+`data.import_access`. The static tables below say nothing about which names
+the game calls.
 
 ## Method
 

@@ -190,9 +190,14 @@ See `docs/NATIVE_FEASIBILITY.md` for the measured blockers.
 
 ## Sprint 5
 
-- ATL window hosting: `Maze.exe` stops at `atl.dll!#42` (`AtlAxWinInit`),
-  and also imports `#47` and `#39`. Lifting Wine's `atl.dll` (about 60 names
-  with no handler, only the called ones matter) or a host implementation of
-  ActiveX hosting: neither is tried [U].
-- What follows that stop (the WebDriver ActiveX object, DirectDraw, audio,
-  `wtap.dll`, `WLD3` loading) is unobserved in the lifted runtime [U].
+- ATL window hosting with Wine's lifted `atl.dll`: `AtlAxWinInit` returns;
+  `AtlAxCreateControl` and `AtlAxGetControl` are untried [U].
+- Unicode windows: `atl.dll` registers its classes with `RegisterClassExW`,
+  and creating a window of one is fatal and named (only ANSI window
+  procedures are modelled). The game's first ATL window may need this [U].
+- The current stop is `user32!GetClassInfoExA` at `00403bd0`. What follows
+  (the WebDriver ActiveX object, DirectDraw, audio, `wtap.dll`, `WLD3`
+  loading) is unobserved in the lifted runtime [U].
+- `regress.py regfix` once reported 13 mismatches (ini-file, MMX and x87
+  records) right after a rebuild; 3 rebuilds and 25 reruns did not
+  reproduce it [U].

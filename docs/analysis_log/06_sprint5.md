@@ -25,3 +25,16 @@ The first run of the new suite matched 28 of 30 records. The stream test
 needed five msvcrt names one after another (patch 0040): `setlocale`,
 `___lc_codepage_func`, `___lc_handle_func`, `_vsnprintf`,
 `__uncaught_exception`.
+
+## atl.dll
+
+Lifting Wine's `atl.dll` (rebased to `69000000`, its preferred base is
+`msvcp60`'s; function list from a Ghidra export) gets past `AtlAxWinInit`.
+Stops met inside it, in order: `ntdll!_vsnprintf`, `ucrtbase!strlen`, then a
+fault on guest address `0x400` in `__stdio_common_vsprintf`, whose handlers
+read the 64-bit `options` argument as one 32-bit slot.
+
+Seen on the way: about one fatal report in thirty faulted while walking the
+host stack and reported that fault instead. The stack walk read past the top
+of the main guest stack.
+
