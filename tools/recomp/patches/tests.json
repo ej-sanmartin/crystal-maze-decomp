@@ -288,6 +288,24 @@
       "suite": "regfix",
       "kernels": "crt_ucrt_v.*",
       "min": 10
+    },
+    {
+      "match": "Unicode-window-procedures",
+      "suite": "interop",
+      "kernels": "win_(info|class|w_|super|unregister).*",
+      "min": 15
+    },
+    {
+      "match": "accept-a-class-atom",
+      "suite": "interop",
+      "kernels": "win_(info_atom|super_created|find_atom)",
+      "min": 3
+    },
+    {
+      "match": "window-procedure-thunk",
+      "suite": "interop",
+      "kernels": "win_thunk_.*",
+      "min": 2
     }
   ]
 }

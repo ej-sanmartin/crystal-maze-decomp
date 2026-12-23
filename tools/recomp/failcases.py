@@ -41,9 +41,6 @@ CASES = {
     "fail_ghost": ("fail_ghost", [
         "loader: ighost.dll imports idep_b.dll!b_ghost", "fail_ghost_loaded",
         "loader.entry_point_not_found"], {}),
-    # A window of a Unicode class: registration works, creation is named.
-    "fail_wclass": ("fail_wclass",
-                    ["Unicode window procedures are not modelled"], {}),
     # The host graphics device cannot be created.
     "fail_gfx": ("dd1", ["SDL_CreateGPUDevice", "cannot create the graphics"],
                  {"SDL_GPU_DRIVER": "none"}),

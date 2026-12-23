@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 00:39:00 -0500
+Subject: [PATCH] user32: accept a class atom wherever a class name is taken
+
+CreateWindowExA with the atom RegisterClassExA returned failed with
+"unknown class"; FindWindowA read the atom as a string pointer.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ src/runtime/hle/user32_window.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/runtime/hle/user32_window.cpp b/src/runtime/hle/user32_window.cpp
+index 4d9d9e7..a03e171 100644
+--- a/src/runtime/hle/user32_window.cpp
++++ b/src/runtime/hle/user32_window.cpp
+@@ -1223,7 +1223,11 @@ using namespace win32;
+ 
+ // g_classes key of a class name argument: an atom (MAKEINTATOM) or a name.
+ std::string ClassKey(uint32_t name) {
+-  return name < 0x10000 ? "#" + std::to_string(name) : Lower(GStr(name));
++  if (name >= 0x10000) return Lower(GStr(name));
++  std::lock_guard<std::recursive_mutex> l(g_mu);
++  for (const auto& [key, k] : g_classes)
++    if (k.atom == name) return key;
++  return "#" + std::to_string(name);
+ }
+ 
+ // ClassKey of a UTF-16 class name argument.
+@@ -1712,7 +1716,7 @@ HLE("user32.dll", GetWindow, 2) {
+ HLE("user32.dll", GetLastActivePopup, 1) { return Arg(c, 0); }
+ 
+ HLE("user32.dll", FindWindowA, 2) {
+-  std::string cls = Arg(c, 0) ? Lower(GStr(Arg(c, 0))) : "";
++  std::string cls = Arg(c, 0) ? ClassKey(Arg(c, 0)) : "";
+   std::string title = Arg(c, 1) ? GStr(Arg(c, 1)) : "";
+   std::lock_guard<std::recursive_mutex> l(g_mu);
+   for (auto& [h, w] : g_windows) {

@@ -1,0 +1,309 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 00:34:06 -0500
+Subject: [PATCH] user32: Unicode window procedures and GetClassInfoExA
+
+A procedure registered by RegisterClassExW now gets CREATESTRUCT strings,
+WM_SETTEXT, WM_GETTEXT and WM_CHAR as UTF-16, so its windows can be
+created, superclassed by an ANSI class and called through CallWindowProcA.
+Adds DefWindowProcW and GetClassInfoExA.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ CMakeLists.txt                    |   1 +
+ src/runtime/hle/user32_wide.cpp   | 113 ++++++++++++++++++++++++++++++
+ src/runtime/hle/user32_window.cpp |  61 ++++++++++++----
+ src/runtime/hle/user32_window.h   |   9 +++
+ 4 files changed, 170 insertions(+), 14 deletions(-)
+ create mode 100644 src/runtime/hle/user32_wide.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 37dbcae..956bca8 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -120,6 +120,7 @@ add_library(recomp_runtime SHARED
+   src/runtime/hle/typelib_registry.cpp
+   src/runtime/hle/generic_api.cpp
+   src/runtime/hle/user32_input.cpp
++  src/runtime/hle/user32_wide.cpp
+   src/runtime/hle/user32_window.cpp
+   src/runtime/hle/gdi32.cpp
+   src/runtime/hle/shell_net.cpp
+diff --git a/src/runtime/hle/user32_wide.cpp b/src/runtime/hle/user32_wide.cpp
+new file mode 100644
+index 0000000..aac35ab
+--- /dev/null
++++ b/src/runtime/hle/user32_wide.cpp
+@@ -0,0 +1,113 @@
++// Unicode window procedures. The window system keeps ANSI message data; a
++// procedure registered by RegisterClassExW is remembered here and gets the
++// text of a message as UTF-16, as Windows converts between the two forms.
++// Converted: CREATESTRUCT strings, WM_SETTEXT, WM_GETTEXT and WM_CHAR.
++// Other messages that carry text pass through unchanged (not modelled).
++// Records: experiments/recomp_interop/grp_win.c, compared with Wine.
++
++#include <mutex>
++#include <set>
++#include <string>
++
++#include "runtime/hle/hle.h"
++#include "runtime/hle/kernel32_state.h"
++#include "runtime/hle/user32_window.h"
++#include "runtime/hle/win32.h"
++
++namespace recomp {
++namespace {
++
++using namespace hle;
++using namespace win32;
++
++constexpr uint32_t kWmCreate = 0x0001, kWmSetText = 0x000C,
++                   kWmGetText = 0x000D, kWmNcCreate = 0x0081,
++                   kWmChar = 0x0102;
++constexpr uint32_t kCreateStructSize = 48, kNameAt = 36, kClassAt = 40;
++
++std::mutex g_wide_mu;
++std::set<uint32_t> g_wide_procs;
++
++// A heap copy of the ANSI string at va as UTF-16, freed with the block.
++struct WideString {
++  gaddr p = 0;
++  explicit WideString(const std::string& s) {
++    const std::u16string w = Widen(s);
++    p = HeapAllocProcess(2 * (w.size() + 1), true);
++    for (size_t i = 0; i < w.size(); i++) Wr16(p + 2 * i, w[i]);
++  }
++  WideString(const WideString&) = delete;
++  WideString& operator=(const WideString&) = delete;
++  ~WideString() { HeapFreeProcess(p); }
++};
++
++// WM_NCCREATE and WM_CREATE: a copy of the CREATESTRUCT with wide strings.
++uint64_t CreateWide(Ctx& c, uint32_t proc, uint32_t hwnd, uint32_t msg,
++                    uint32_t wp, uint32_t cs) {
++  const uint32_t name = Rd32(cs + kNameAt), cls = Rd32(cs + kClassAt);
++  const WideString wide_name(name ? GStr(name) : "");
++  const bool named_class = cls >= 0x10000;  // else an atom
++  const WideString wide_class(named_class ? GStr(cls) : "");
++  const gaddr copy = HeapAllocProcess(kCreateStructSize, true);
++  for (uint32_t i = 0; i < kCreateStructSize; i += 4)
++    Wr32(copy + i, Rd32(cs + i));
++  if (name) Wr32(copy + kNameAt, uint32_t(wide_name.p));
++  if (named_class) Wr32(copy + kClassAt, uint32_t(wide_class.p));
++  const uint64_t r = CallGuest(c, proc, {hwnd, msg, wp, uint32_t(copy)});
++  HeapFreeProcess(copy);
++  return r;
++}
++
++// WM_GETTEXT: the procedure fills a wide buffer; the caller gets ANSI.
++uint64_t GetTextWide(Ctx& c, uint32_t proc, uint32_t hwnd, uint32_t cap,
++                     uint32_t out) {
++  if (!cap) return CallGuest(c, proc, {hwnd, kWmGetText, 0, 0});
++  const gaddr wide = HeapAllocProcess(2 * uint64_t(cap), true);
++  CallGuest(c, proc, {hwnd, kWmGetText, cap, uint32_t(wide)});
++  std::u16string text;
++  for (uint32_t i = 0; i + 1 < cap && Rd16(wide + 2 * i); i++)
++    text.push_back(Rd16(wide + 2 * i));
++  HeapFreeProcess(wide);
++  const std::string narrow = Narrow(text);
++  PutStr(out, narrow);
++  return narrow.size();
++}
++
++}  // namespace
++
++void AddWideWndProc(uint32_t proc) {
++  std::lock_guard<std::mutex> l(g_wide_mu);
++  g_wide_procs.insert(proc);
++}
++
++uint64_t CallWndProc(Ctx& c, uint32_t proc, uint32_t hwnd, uint32_t msg,
++                     uint32_t wp, uint32_t lp) {
++  bool wide;
++  {
++    std::lock_guard<std::mutex> l(g_wide_mu);
++    wide = g_wide_procs.count(proc) != 0;
++  }
++  if (wide) {
++    if ((msg == kWmNcCreate || msg == kWmCreate) && lp)
++      return CreateWide(c, proc, hwnd, msg, wp, lp);
++    if (msg == kWmSetText && lp) {
++      const WideString text(GStr(lp));
++      return CallGuest(c, proc, {hwnd, msg, wp, uint32_t(text.p)});
++    }
++    if (msg == kWmGetText) return GetTextWide(c, proc, hwnd, wp, lp);
++    if (msg == kWmChar && wp < 0x100) wp = Cp1252ToUnicode(uint8_t(wp));
++  }
++  return CallGuest(c, proc, {hwnd, msg, wp, lp});
++}
++
++namespace hle {
++
++// The messages the runtime handles by default carry no text.
++HLE("user32.dll", DefWindowProcW, 4) {
++  const uint32_t def =
++      ProcAddress(ModuleHandle("user32.dll"), "DefWindowProcA");
++  return CallGuest(c, def, {Arg(c, 0), Arg(c, 1), Arg(c, 2), Arg(c, 3)});
++}
++
++}  // namespace hle
++}  // namespace recomp
+diff --git a/src/runtime/hle/user32_window.cpp b/src/runtime/hle/user32_window.cpp
+index a2f4a0e..4d9d9e7 100644
+--- a/src/runtime/hle/user32_window.cpp
++++ b/src/runtime/hle/user32_window.cpp
+@@ -79,7 +79,9 @@ struct WndClass {
+   std::string name;  // lower case
+   uint32_t style = 0, wndproc = 0, wnd_extra = 0;
+   uint16_t atom = 0;
+-  bool unicode = false;  // registered by RegisterClassExW
++  // The other WNDCLASSEX fields, only returned by GetClassInfoExA.
++  uint32_t cls_extra = 0, hinst = 0, icon = 0, cursor = 0, background = 0,
++           menu = 0, small_icon = 0;
+ };
+ 
+ struct Window {
+@@ -237,7 +239,9 @@ bool ProcessSent() {
+         g_queue_cv.notify_all();
+       }
+     } finish{m};
+-    if (proc) m->result = CallGuest(c, proc, {m->hwnd, m->msg, m->wparam, m->lparam});
++    if (proc)
++      m->result =
++          CallWndProc(c, proc, m->hwnd, m->msg, m->wparam, m->lparam);
+   }
+ }
+ 
+@@ -259,7 +263,7 @@ uint32_t Send(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+   const uint32_t self = CurrentThread()->tid;
+   if (owner == self || !owner) {
+     Ctx& c = CurrentThread()->ctx;
+-    return CallGuest(c, proc, {hwnd, msg, wp, lp});
++    return CallWndProc(c, proc, hwnd, msg, wp, lp);
+   }
+   if (!hle::ThreadAlive(owner)) return 0;
+   auto m = std::make_shared<SentMsg>(SentMsg{hwnd, msg, wp, lp});
+@@ -1247,13 +1251,20 @@ void EnsureSystemClasses() {
+ 
+ // WNDCLASSA at wc, or the same fields 4 bytes on in WNDCLASSEXA (after
+ // cbSize). The class name has been read by the caller.
+-uint32_t RegisterWndClass(uint32_t wc, const std::string& name, bool unicode) {
++uint32_t RegisterWndClass(uint32_t wc, const std::string& name,
++                          uint32_t small_icon) {
+   WndClass k;
+   k.style = Rd32(wc + 0);
+   k.wndproc = Rd32(wc + 4);
+   k.wnd_extra = Rd32(wc + 12);
+   k.name = name;
+-  k.unicode = unicode;
++  k.cls_extra = Rd32(wc + 8);
++  k.hinst = Rd32(wc + 16);
++  k.icon = Rd32(wc + 20);
++  k.cursor = Rd32(wc + 24);
++  k.background = Rd32(wc + 28);
++  k.menu = Rd32(wc + 32);
++  k.small_icon = small_icon;
+   std::lock_guard<std::recursive_mutex> l(g_mu);
+   if (g_classes.count(k.name)) {
+     SetLastError(kErrorClassAlreadyExists);
+@@ -1266,7 +1277,7 @@ uint32_t RegisterWndClass(uint32_t wc, const std::string& name, bool unicode) {
+ 
+ HLE("user32.dll", RegisterClassA, 1) {
+   const uint32_t wc = Arg(c, 0);
+-  return RegisterWndClass(wc, ClassKey(Rd32(wc + 36)), false);
++  return RegisterWndClass(wc, ClassKey(Rd32(wc + 36)), 0);
+ }
+ 
+ HLE("user32.dll", RegisterClassExA, 1) {
+@@ -1275,18 +1286,41 @@ HLE("user32.dll", RegisterClassExA, 1) {
+     SetLastError(87);    // ERROR_INVALID_PARAMETER
+     return 0;
+   }
+-  return RegisterWndClass(wc + 4, ClassKey(Rd32(wc + 40)), false);
++  return RegisterWndClass(wc + 4, ClassKey(Rd32(wc + 40)), Rd32(wc + 44));
+ }
+ 
+-// Registers the class; creating a window of it is not modelled yet (its
+-// procedure expects UTF-16 message data).
++// The class's procedure expects UTF-16 message text (user32_wide.cpp).
+ HLE("user32.dll", RegisterClassExW, 1) {
+   const uint32_t wc = Arg(c, 0);
+   if (Rd32(wc) != 48) {  // cbSize: sizeof(WNDCLASSEXW)
+     SetLastError(87);    // ERROR_INVALID_PARAMETER
+     return 0;
+   }
+-  return RegisterWndClass(wc + 4, WideClassKey(Rd32(wc + 40)), true);
++  const uint32_t atom =
++      RegisterWndClass(wc + 4, WideClassKey(Rd32(wc + 40)), Rd32(wc + 44));
++  if (atom) AddWideWndProc(Rd32(wc + 8));
++  return atom;
++}
++
++// GetClassInfoExA(instance, name, out): fills a WNDCLASSEXA; classes are
++// found by name alone. For a Unicode class the procedure returned is meant
++// for CallWindowProcA, which converts.
++HLE("user32.dll", GetClassInfoExA, 3) {
++  const uint32_t name = Arg(c, 1), out = Arg(c, 2);
++  EnsureSystemClasses();
++  std::lock_guard<std::recursive_mutex> l(g_mu);
++  auto it = g_classes.find(ClassKey(name));
++  if (it == g_classes.end() || !out) {
++    SetLastError(1411);  // ERROR_CLASS_DOES_NOT_EXIST
++    return 0;
++  }
++  const WndClass& k = it->second;
++  const uint32_t fields[11] = {k.style,  k.wndproc,    k.cls_extra,
++                               k.wnd_extra, k.hinst,   k.icon,
++                               k.cursor, k.background, k.menu,
++                               name,     k.small_icon};
++  for (uint32_t i = 0; i < 11; i++) Wr32(out + 4 + 4 * i, fields[i]);
++  return k.atom;
+ }
+ 
+ HLE("user32.dll", UnregisterClassA, 2) {
+@@ -1319,9 +1353,6 @@ HLE("user32.dll", CreateWindowExA, 12) {
+       SetLastError(kErrorCannotFindWndClass);
+       return 0;
+     }
+-    if (it->second.unicode)
+-      FatalF("CreateWindowExA: class %s was registered with RegisterClassExW; "
+-             "Unicode window procedures are not modelled", cls.c_str());
+     win.hwnd = g_next_hwnd;
+     g_next_hwnd += 0x10;
+     win.cls = cls;
+@@ -1979,7 +2010,9 @@ HLE("user32.dll", TranslateAcceleratorA, 3) { return 0; }
+ HLE("user32.dll", IsDialogMessageA, 2) { return 0; }
+ 
+ HLE("user32.dll", CallWindowProcA, 5) {
+-  return CallGuest(c, Arg(c, 0), {Arg(c, 1), Arg(c, 2), Arg(c, 3), Arg(c, 4)});
++  return CallWndProc(c, uint32_t(Arg(c, 0)), uint32_t(Arg(c, 1)),
++                     uint32_t(Arg(c, 2)), uint32_t(Arg(c, 3)),
++                     uint32_t(Arg(c, 4)));
+ }
+ 
+ HLE("user32.dll", DefWindowProcA, 4) {
+diff --git a/src/runtime/hle/user32_window.h b/src/runtime/hle/user32_window.h
+index 9d5542b..31ea62c 100644
+--- a/src/runtime/hle/user32_window.h
++++ b/src/runtime/hle/user32_window.h
+@@ -8,6 +8,8 @@
+ #include <string>
+ #include <vector>
+ 
++#include "runtime/ctx.h"
++
+ namespace recomp {
+ 
+ // <ID>_BACKGROUND=1 (used for automated test runs): never move or hide the
+@@ -78,4 +80,11 @@ struct ModeSize {
+ };
+ std::vector<ModeSize> DisplayModeSizes();
+ 
++// Unicode window procedures (user32_wide.cpp). AddWideWndProc marks a
++// guest procedure as one that takes UTF-16 message text; CallWndProc calls
++// any guest window procedure, converting the text for a marked one.
++void AddWideWndProc(uint32_t proc);
++uint64_t CallWndProc(Ctx& c, uint32_t proc, uint32_t hwnd, uint32_t msg,
++                     uint32_t wp, uint32_t lp);
++
+ }  // namespace recomp

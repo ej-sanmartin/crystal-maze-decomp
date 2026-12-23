@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 00:43:06 -0500
+Subject: [PATCH] dispatch: run ATL's window procedure thunk
+
+ATL 3.0 writes "mov dword [esp+4], this; jmp procedure" into a window
+object and installs it as the window procedure, which stopped as "not
+code". Recognise exactly that 13-byte form; all other targets outside
+code remain fatal.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ src/runtime/dispatch.cpp | 23 ++++++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/src/runtime/dispatch.cpp b/src/runtime/dispatch.cpp
+index eee6470..83925a0 100644
+--- a/src/runtime/dispatch.cpp
++++ b/src/runtime/dispatch.cpp
+@@ -326,6 +326,24 @@ void InitDispatch() {
+   }
+ }
+ 
++// ATL 3.0 window procedure thunk (_WndProcThunk): a program writes "mov
++// dword [esp+4], this; jmp procedure" into its own data and calls it. The
++// only code written at run time that is modelled. Runs target and returns
++// true if it is such a thunk, else returns false and changes nothing.
++namespace {
++bool RunAtlThunk(Ctx& c, uint32_t target, uint32_t va) {
++  constexpr uint32_t kMovArg = 0x042444C7, kLength = 13;
++  constexpr uint8_t kJmpRel32 = 0xE9;
++  const GuestMemory& mem = g_proc->mem;
++  if (!mem.IsCommitted(target) || !mem.IsCommitted(target + kLength - 1))
++    return false;
++  if (Rd32(target) != kMovArg || Rd8(target + 8) != kJmpRel32) return false;
++  Wr32(c.esp + 4, Rd32(target + 4));
++  Dispatch(c, uint32_t(target + kLength + Rd32(target + 9)), va);
++  return true;
++}
++}  // namespace
++
+ void Dispatch(Ctx& c, uint64_t target, uint64_t va) {
+   const CodeRange* r = &g_exe;
+   if (target - r->lo >= r->size) {
+@@ -359,7 +377,10 @@ void Dispatch(Ctx& c, uint32_t target, uint32_t va) {
+     r = nullptr;
+     for (const CodeRange& d : g_dlls)
+       if (target - d.lo < d.size) r = &d;
+-    if (!r) FatalF("indirect branch to %08X from %08X: not code", target, va);
++    if (!r) {
++      if (RunAtlThunk(c, target, va)) return;
++      FatalF("indirect branch to %08X from %08X: not code", target, va);
++    }
+   }
+   if (GuestFn fn = r->table[target - r->lo]) {
+     fn(c);
