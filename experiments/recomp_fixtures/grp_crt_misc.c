@@ -91,6 +91,35 @@ static void crt_locale(void) {
   emit("crt_lc_handles", 0, h[0] | h[1] | h[2] | h[3] | h[4] | h[5], 8);
 }
 
+// The same string and memory functions under ucrtbase's name.
+static void crt_ucrtbase(void) {
+  void* u = LoadLibraryA("ucrtbase.dll");
+  uint32_t (*len)(const char*) =
+      (uint32_t (*)(const char*))GetProcAddress(u, "strlen");
+  void* (*set)(void*, int, uint32_t) =
+      (void* (*)(void*, int, uint32_t))GetProcAddress(u, "memset");
+  void* (*copy)(void*, const void*, uint32_t) =
+      (void* (*)(void*, const void*, uint32_t))GetProcAddress(u, "memcpy");
+  void* (*move)(void*, const void*, uint32_t) =
+      (void* (*)(void*, const void*, uint32_t))GetProcAddress(u, "memmove");
+  int (*cmp)(const void*, const void*, uint32_t) =
+      (int (*)(const void*, const void*, uint32_t))GetProcAddress(u, "memcmp");
+  char* (*chr)(const char*, int) =
+      (char* (*)(const char*, int))GetProcAddress(u, "strchr");
+  char* (*dup)(const char*) =
+      (char* (*)(const char*))GetProcAddress(u, "_strdup");
+  char b[16];
+  set(b, 'x', 6);
+  b[6] = 0;
+  copy(b, "abc", 3);
+  move(b + 1, b, 4);
+  emit_str("crt_ucrt_memory", 0, b);
+  emit("crt_ucrt_strlen", 0, len(b), 8);
+  emit("crt_ucrt_memcmp", 0, cmp(b, b, 6) == 0, 2);
+  emit("crt_ucrt_strchr", 0, (uint32_t)(chr(b, 'b') - b), 8);
+  emit_str("crt_ucrt_strdup", 0, dup("copy"));
+}
+
 static void split(const char* path, int use_all) {
   int (*sp)(const char*, char*, char*, char*, char*) = (int (*)(const char*, char*, char*, char*, char*))sym("_splitpath");
   char dr[16], di[260], fn[260], ex[260];
@@ -217,6 +246,7 @@ void run_crt_misc(void) {
   crt_strings();
   crt_time_env();
   crt_locale();
+  crt_ucrtbase();
   crt_paths();
   crt_files();
   crt_iob();

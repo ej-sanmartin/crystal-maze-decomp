@@ -15,6 +15,7 @@ __declspec(dllimport) void* WINAPI_ CreateWindowExA(
 __declspec(dllimport) int WINAPI_ PeekMessageA(void*, void*, DWORD_, DWORD_,
                                                DWORD_);
 __declspec(dllimport) int WINAPI_ CoInitialize(void*);
+__declspec(dllimport) uint16_t WINAPI_ RegisterClassExW(const void*);
 __declspec(dllimport) int WINAPI_ CoCreateInstance(const void*, void*, DWORD_,
                                                    const void*, void**);
 
@@ -68,6 +69,15 @@ static void fail_ghost(void) {
   ((void (*)(void))GetProcAddress(m, "g_call"))();
 }
 
+// A window of a class registered by RegisterClassExW: not modelled.
+static void fail_wclass(void) {
+  static const uint16_t name[] = {'W', 'i', 'd', 'e', 0};
+  uint32_t wc[12] = {48};
+  wc[10] = (uint32_t)name;
+  RegisterClassExW(wc);
+  CreateWindowExA(0, "Wide", "w", 0, 0, 0, 8, 8, 0, 0, 0, 0);
+}
+
 // Runs the failure named on the command line, if any.
 void run_fail(void) {
   static const struct {
@@ -80,6 +90,7 @@ void run_fail(void) {
       {" fail_hang_typelib", "fail_hang_typelib_before", hang_typelib},
       {" fail_com", "fail_com_before", fail_com},
       {" fail_ghost", "fail_ghost_before", fail_ghost},
+      {" fail_wclass", "fail_wclass_before", fail_wclass},
   };
   for (unsigned i = 0; i < sizeof kCases / sizeof kCases[0]; i++) {
     if (!has_arg(kCases[i].token)) continue;

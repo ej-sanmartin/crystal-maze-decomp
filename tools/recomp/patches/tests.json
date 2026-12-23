@@ -264,6 +264,30 @@
       "suite": "regfix",
       "kernels": "(crt_setlocale|crt_lc_|crt_vsnprintf|cxx_uncaught_flag).*",
       "min": 10
+    },
+    {
+      "match": "keep-the-host-stack-trace",
+      "suite": "failcases",
+      "kernels": "fail_assert",
+      "min": 1
+    },
+    {
+      "match": "AtlAxWinInit-needs",
+      "suite": "interop",
+      "kernels": "win_.*",
+      "min": 6
+    },
+    {
+      "match": "AtlAxWinInit-needs",
+      "suite": "regfix",
+      "kernels": "crt_(ucrt|ntdll)_.*",
+      "min": 6
+    },
+    {
+      "match": "printf-entry-points-for-32",
+      "suite": "regfix",
+      "kernels": "crt_ucrt_v.*",
+      "min": 10
     }
   ]
 }

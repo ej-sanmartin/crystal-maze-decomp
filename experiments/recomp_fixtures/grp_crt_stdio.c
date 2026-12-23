@@ -84,6 +84,10 @@ static void crt_vsnprintf(void* m) {
     emit("crt_vsnprintf_ret", (uint32_t)kCount[i], (uint32_t)r, 8);
   }
   emit("crt_vsnprintf_length", 0, (uint32_t)vsn(f, 0, 0, "%d!", 1234), 8);
+  char nt[16];
+  vsn((vsnprintf_fn)GetProcAddress(LoadLibraryA("ntdll.dll"), "_vsnprintf"),
+      nt, sizeof nt, "%s=%x", "nt", 255);
+  emit_str("crt_ntdll_vsnprintf", 0, nt);
 }
 
 static void crt_vsprintf(void* m) {
@@ -208,6 +212,63 @@ static void crt_streams(void* m) {
   DeleteFileA(path);
 }
 
+// ucrtbase's printf entry points as a 32-bit caller passes them: a 64-bit
+// options argument first, then pointers and sizes of 4 bytes.
+static void crt_ucrt_printf(void) {
+  void* u = LoadLibraryA("ucrtbase.dll");
+  typedef int (*vsprintf_t)(uint64_t, char*, unsigned, const char*, void*,
+                            __builtin_va_list);
+  typedef int (*vsnprintf_s_t)(uint64_t, char*, unsigned, unsigned,
+                               const char*, void*, __builtin_va_list);
+  typedef int (*vfprintf_t)(uint64_t, void*, const char*, void*,
+                            __builtin_va_list);
+  vsprintf_t sp =
+      (vsprintf_t)GetProcAddress(u, "__stdio_common_vsprintf");
+  vsprintf_t sp_s =
+      (vsprintf_t)GetProcAddress(u, "__stdio_common_vsprintf_s");
+  vsnprintf_s_t snp_s =
+      (vsnprintf_s_t)GetProcAddress(u, "__stdio_common_vsnprintf_s");
+  vfprintf_t fp = (vfprintf_t)GetProcAddress(u, "__stdio_common_vfprintf");
+  fopen_fn fopen_ = (fopen_fn)GetProcAddress(u, "fopen");
+  fclose_fn fclose_ = (fclose_fn)GetProcAddress(u, "fclose");
+  unsigned (*fread_)(void*, unsigned, unsigned, void*) =
+      (unsigned (*)(void*, unsigned, unsigned, void*))GetProcAddress(u,
+                                                                     "fread");
+  // One va_list shared by the calls: an int, a string and a double.
+  struct {
+    int i;
+    const char* s;
+    double d;
+  } args = {42, "ok", 2.5};
+  __builtin_va_list ap = (__builtin_va_list)&args;
+  const char* fmt = "%d %s %.2f";
+  char b[64];
+  emit("crt_ucrt_vsprintf_ret", 0,
+       (uint32_t)sp(2, b, sizeof b, fmt, 0, ap), 8);
+  emit_str("crt_ucrt_vsprintf", 0, b);
+  emit("crt_ucrt_vsprintf_cut_ret", 0, (uint32_t)sp(2, b, 5, fmt, 0, ap), 8);
+  emit_str("crt_ucrt_vsprintf_cut", 0, b);
+  emit("crt_ucrt_vsprintf_s_ret", 0,
+       (uint32_t)sp_s(0, b, sizeof b, fmt, 0, ap), 8);
+  emit_str("crt_ucrt_vsprintf_s", 0, b);
+  emit("crt_ucrt_vsnprintf_s_ret", 0,
+       (uint32_t)snp_s(0, b, 6, 0xFFFFFFFFu, fmt, 0, ap), 8);
+  emit_str("crt_ucrt_vsnprintf_s", 0, b);
+
+  char path[300];
+  uint32_t n = (uint32_t)GetTempPathA(260, path);
+  scopy2(path + n, "cmr_ucrt_stdio.txt");
+  void* f = fopen_(path, "w");
+  emit("crt_ucrt_vfprintf_ret", 0, (uint32_t)fp(0, f, fmt, 0, ap), 8);
+  fclose_(f);
+  f = fopen_(path, "r");
+  const unsigned got = fread_(b, 1, sizeof b - 1, f);
+  b[got] = 0;
+  emit_str("crt_ucrt_vfprintf", 0, b);
+  fclose_(f);
+  DeleteFileA(path);
+}
+
 void run_crt_stdio(void) {
   void* m = LoadLibraryA("msvcrt.dll");
   crt_sprintf(m);
@@ -215,4 +276,5 @@ void run_crt_stdio(void) {
   crt_vsnprintf(m);
   crt_sscanf(m);
   crt_streams(m);
+  crt_ucrt_printf();
 }

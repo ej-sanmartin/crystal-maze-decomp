@@ -89,6 +89,7 @@ def main():
                             os.path.join(HERE, "grp_com.c"),
                             os.path.join(HERE, "grp_tlb.c"),
                             os.path.join(HERE, "grp_fail.c"),
+                            os.path.join(HERE, "grp_win.c"),
                             os.path.join(fx.HERE, "rt.c"), *libs, "-o", exe,
                             "-nostdlib", "-lkernel32",
                             "-lole32", "-ladvapi32", "-luser32", "-lddraw", "-ldinput",

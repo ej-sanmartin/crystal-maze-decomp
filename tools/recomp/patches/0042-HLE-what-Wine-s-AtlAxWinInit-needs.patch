@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 00:19:12 -0500
+Subject: [PATCH] HLE: what Wine's AtlAxWinInit needs
+
+ntdll _vsnprintf, the ucrtbase string and memory names, OleInitialize and
+RegisterClassExW. Creating a window of a Unicode class is fatal and
+named.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ src/runtime/hle/com_activation.cpp |  3 +++
+ src/runtime/hle/hle.cpp            |  2 +-
+ src/runtime/hle/msvcrt.cpp         |  9 ++++++++
+ src/runtime/hle/msvcrt_stdio.cpp   |  3 +++
+ src/runtime/hle/user32_window.cpp  | 37 ++++++++++++++++++++++++++----
+ 5 files changed, 48 insertions(+), 6 deletions(-)
+
+diff --git a/src/runtime/hle/com_activation.cpp b/src/runtime/hle/com_activation.cpp
+index 1e3b0c1..0133840 100644
+--- a/src/runtime/hle/com_activation.cpp
++++ b/src/runtime/hle/com_activation.cpp
+@@ -140,6 +140,9 @@ HLE("ole32.dll", CoInitialize, 1) { return CoInit(true); }
+ HLE("ole32.dll", CoInitializeEx, 2) {
+   return CoInit(uint32_t(Arg(c, 1)) & kCoinitApartmentThreaded);
+ }
++// OLE adds drag-and-drop and the clipboard on top of a single-threaded
++// apartment; neither is modelled.
++HLE("ole32.dll", OleInitialize, 1) { return CoInit(true); }
+ HLE("ole32.dll", CoUninitialize, 0) {
+   if (t_com_inits > 0) t_com_inits--;
+   return 0;
+diff --git a/src/runtime/hle/hle.cpp b/src/runtime/hle/hle.cpp
+index bf3046e..77a5783 100644
+--- a/src/runtime/hle/hle.cpp
++++ b/src/runtime/hle/hle.cpp
+@@ -107,7 +107,7 @@ const std::vector<std::string>& KnownDlls() {
+       "ole32.dll",    "version.dll", "winmm.dll",    "wsock32.dll",
+       "ddraw.dll",    "mss32.dll",   "binkw32.dll",  "dbghelp.dll",
+       "imm32.dll",    "shfolder.dll", "ntdll.dll",   "opengl32.dll", "dsound.dll",
+-      "msvcrt.dll",   "oleaut32.dll"};  // append only: index = handle
++      "msvcrt.dll",   "oleaut32.dll", "ucrtbase.dll"};  // append only: index = handle
+   return dlls;
+ }
+ 
+diff --git a/src/runtime/hle/msvcrt.cpp b/src/runtime/hle/msvcrt.cpp
+index 2f2515c..47147c2 100644
+--- a/src/runtime/hle/msvcrt.cpp
++++ b/src/runtime/hle/msvcrt.cpp
+@@ -246,6 +246,15 @@ HLE("msvcrt.dll", _controlfp, kCdecl) {
+ 
+ }  // namespace
+ 
++// ucrtbase's names for the same functions (Wine's DLLs import them).
++HLE_ALIAS("ucrtbase.dll", memcmp, "msvcrt.dll")
++HLE_ALIAS("ucrtbase.dll", memcpy, "msvcrt.dll")
++HLE_ALIAS("ucrtbase.dll", memmove, "msvcrt.dll")
++HLE_ALIAS("ucrtbase.dll", memset, "msvcrt.dll")
++HLE_ALIAS("ucrtbase.dll", strchr, "msvcrt.dll")
++HLE_ALIAS("ucrtbase.dll", strlen, "msvcrt.dll")
++HLE_ALIAS("ucrtbase.dll", _strdup, "msvcrt.dll")
++
+ // ---- aliases ----------------------------------------------------------------
+ // The UCRT's handlers for functions with identical cdecl integer/pointer
+ // signatures. Each has records in grp_crt.c.
+diff --git a/src/runtime/hle/msvcrt_stdio.cpp b/src/runtime/hle/msvcrt_stdio.cpp
+index 8693d14..cab1464 100644
+--- a/src/runtime/hle/msvcrt_stdio.cpp
++++ b/src/runtime/hle/msvcrt_stdio.cpp
+@@ -95,6 +95,9 @@ HLE("msvcrt.dll", _vsnprintf, kCdecl) {
+   return uint32_t(s.size() == count ? count : uint32_t(-1));
+ }
+ 
++// ntdll exports the same function (Wine's DLLs format messages with it).
++HLE_ALIAS("ntdll.dll", _vsnprintf, "msvcrt.dll")
++
+ // fprintf(stream, format, ...)
+ HLE("msvcrt.dll", fprintf, kCdecl) {
+   Stream& st = Must(Arg(c, 0), "fprintf");
+diff --git a/src/runtime/hle/user32_window.cpp b/src/runtime/hle/user32_window.cpp
+index 1c3bffc..a2f4a0e 100644
+--- a/src/runtime/hle/user32_window.cpp
++++ b/src/runtime/hle/user32_window.cpp
+@@ -79,6 +79,7 @@ struct WndClass {
+   std::string name;  // lower case
+   uint32_t style = 0, wndproc = 0, wnd_extra = 0;
+   uint16_t atom = 0;
++  bool unicode = false;  // registered by RegisterClassExW
+ };
+ 
+ struct Window {
+@@ -1221,6 +1222,14 @@ std::string ClassKey(uint32_t name) {
+   return name < 0x10000 ? "#" + std::to_string(name) : Lower(GStr(name));
+ }
+ 
++// ClassKey of a UTF-16 class name argument.
++std::string WideClassKey(uint32_t name) {
++  if (name < 0x10000) return ClassKey(name);
++  std::u16string wide;
++  for (uint32_t p = name; Rd16(p); p += 2) wide.push_back(Rd16(p));
++  return Lower(Narrow(wide));
++}
++
+ // The system control classes every process has (see "built-in control
+ // classes" below). Their window procedures are host handlers behind
+ // thunks, so games can subclass them and chain with CallWindowProc.
+@@ -1237,13 +1246,14 @@ void EnsureSystemClasses() {
+ }
+ 
+ // WNDCLASSA at wc, or the same fields 4 bytes on in WNDCLASSEXA (after
+-// cbSize).
+-uint32_t RegisterWndClass(uint32_t wc) {
++// cbSize). The class name has been read by the caller.
++uint32_t RegisterWndClass(uint32_t wc, const std::string& name, bool unicode) {
+   WndClass k;
+   k.style = Rd32(wc + 0);
+   k.wndproc = Rd32(wc + 4);
+   k.wnd_extra = Rd32(wc + 12);
+-  k.name = ClassKey(Rd32(wc + 36));
++  k.name = name;
++  k.unicode = unicode;
+   std::lock_guard<std::recursive_mutex> l(g_mu);
+   if (g_classes.count(k.name)) {
+     SetLastError(kErrorClassAlreadyExists);
+@@ -1254,7 +1264,10 @@ uint32_t RegisterWndClass(uint32_t wc) {
+   return k.atom;
+ }
+ 
+-HLE("user32.dll", RegisterClassA, 1) { return RegisterWndClass(Arg(c, 0)); }
++HLE("user32.dll", RegisterClassA, 1) {
++  const uint32_t wc = Arg(c, 0);
++  return RegisterWndClass(wc, ClassKey(Rd32(wc + 36)), false);
++}
+ 
+ HLE("user32.dll", RegisterClassExA, 1) {
+   uint32_t wc = Arg(c, 0);
+@@ -1262,7 +1275,18 @@ HLE("user32.dll", RegisterClassExA, 1) {
+     SetLastError(87);    // ERROR_INVALID_PARAMETER
+     return 0;
+   }
+-  return RegisterWndClass(wc + 4);
++  return RegisterWndClass(wc + 4, ClassKey(Rd32(wc + 40)), false);
++}
++
++// Registers the class; creating a window of it is not modelled yet (its
++// procedure expects UTF-16 message data).
++HLE("user32.dll", RegisterClassExW, 1) {
++  const uint32_t wc = Arg(c, 0);
++  if (Rd32(wc) != 48) {  // cbSize: sizeof(WNDCLASSEXW)
++    SetLastError(87);    // ERROR_INVALID_PARAMETER
++    return 0;
++  }
++  return RegisterWndClass(wc + 4, WideClassKey(Rd32(wc + 40)), true);
+ }
+ 
+ HLE("user32.dll", UnregisterClassA, 2) {
+@@ -1295,6 +1319,9 @@ HLE("user32.dll", CreateWindowExA, 12) {
+       SetLastError(kErrorCannotFindWndClass);
+       return 0;
+     }
++    if (it->second.unicode)
++      FatalF("CreateWindowExA: class %s was registered with RegisterClassExW; "
++             "Unicode window procedures are not modelled", cls.c_str());
+     win.hwnd = g_next_hwnd;
+     g_next_hwnd += 0x10;
+     win.cls = cls;

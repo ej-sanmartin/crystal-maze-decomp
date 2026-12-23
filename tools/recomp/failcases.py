@@ -41,6 +41,9 @@ CASES = {
     "fail_ghost": ("fail_ghost", [
         "loader: ighost.dll imports idep_b.dll!b_ghost", "fail_ghost_loaded",
         "loader.entry_point_not_found"], {}),
+    # A window of a Unicode class: registration works, creation is named.
+    "fail_wclass": ("fail_wclass",
+                    ["Unicode window procedures are not modelled"], {}),
     # The host graphics device cannot be created.
     "fail_gfx": ("dd1", ["SDL_CreateGPUDevice", "cannot create the graphics"],
                  {"SDL_GPU_DRIVER": "none"}),
@@ -62,9 +65,11 @@ def run_case(token, texts, extra):
   before = not token.startswith("fail_") or f"{token}_before" in r.stdout
   both = r.stderr + r.stdout
   missing = [t for t in texts if t not in both]
-  return r.returncode != 0 and before and not missing, (
+  # A second fault while reporting would replace the failure being reported.
+  clean = "(runtime bug)" not in both
+  return r.returncode != 0 and before and clean and not missing, (
       f"exit {r.returncode}, record before failure: {before}, "
-      f"report lacks {missing}")
+      f"report itself faulted: {not clean}, report lacks {missing}")
 
 
 # Hang diagnostics: token: (stderr marker, texts the dump file must hold).
