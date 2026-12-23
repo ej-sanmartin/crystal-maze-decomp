@@ -1,8 +1,8 @@
-From 34bd44996a4388830a9f9ec05d4c2a4c2b10f9e5 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
 Date: Tue, 22 Dec 2026 23:35:58 -0500
-Subject: [PATCH 36/39] runtime: initialise data exports after the process
- state they read
+Subject: [PATCH] runtime: initialise data exports after the process state they
+ read
 
 ---
  src/runtime/hle/hle.cpp | 26 +++++++++++++++++++++-----

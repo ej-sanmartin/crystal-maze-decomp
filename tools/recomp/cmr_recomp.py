@@ -113,8 +113,9 @@ def cmd_export_patches(_args):
   pin = PINS["frameworks"]["x86recomp"]["rev"]
   for p in patches():
     os.remove(p)
-  sh(["git", "format-patch", "--quiet", "--no-signature", "-o",
-      os.path.join(HERE, "patches"), f"{pin}..cmr"], cwd=FW)
+  sh(["git", "format-patch", "--quiet", "--no-signature", "--no-numbered",
+      "--zero-commit", "-o", os.path.join(HERE, "patches"), f"{pin}..cmr"],
+     cwd=FW)
 
 
 BREW = "cmake ninja llvm@22 sdl3 ffmpeg pkg-config glslang spirv-cross"

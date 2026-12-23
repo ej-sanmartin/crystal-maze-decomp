@@ -1,8 +1,8 @@
-From 5950b5dca1b60464077d3aeb99417b24afe8cf26 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
 Date: Sun, 20 Dec 2026 03:06:50 -0500
-Subject: [PATCH 31/39] msvcrt: math on the 32-bit ABI, _ftol, _CI* register
- forms, atof
+Subject: [PATCH] msvcrt: math on the 32-bit ABI, _ftol, _CI* register forms,
+ atof
 
 tan, atan, atan2, asin and acos run the x87 sequences on the guest FPU
 model; the rest use the host libm. Domain errors return the x87 default

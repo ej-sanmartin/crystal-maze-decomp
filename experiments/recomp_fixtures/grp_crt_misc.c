@@ -75,6 +75,22 @@ static void crt_time_env(void) {
   emit("crt_getenv_missing", 0, getenv_("CMR_SURELY_NOT_SET_VAR") == 0, 2);
 }
 
+// The "C" locale, as VC6 stream code saves, sets and restores it.
+static void crt_locale(void) {
+  char* (*setlocale_)(int, const char*) =
+      (char* (*)(int, const char*))sym("setlocale");
+  emit_str("crt_setlocale_query", 0, setlocale_(0, 0));
+  emit_str("crt_setlocale_c", 0, setlocale_(0, "C"));
+  emit_str("crt_setlocale_ctype", 2, setlocale_(2, "C"));
+  emit("crt_setlocale_badcat", 0, setlocale_(99, "C") == 0, 2);
+  uint32_t (*codepage)(void) = (uint32_t (*)(void))sym("___lc_codepage_func");
+  emit("crt_lc_codepage", 0, codepage(), 8);
+  uint32_t* (*handles)(void) =
+      (uint32_t* (*)(void))sym("___lc_handle_func");
+  uint32_t* h = handles();
+  emit("crt_lc_handles", 0, h[0] | h[1] | h[2] | h[3] | h[4] | h[5], 8);
+}
+
 static void split(const char* path, int use_all) {
   int (*sp)(const char*, char*, char*, char*, char*) = (int (*)(const char*, char*, char*, char*, char*))sym("_splitpath");
   char dr[16], di[260], fn[260], ex[260];
@@ -200,6 +216,7 @@ void run_crt_misc(void) {
   g_m = LoadLibraryA("msvcrt.dll");
   crt_strings();
   crt_time_env();
+  crt_locale();
   crt_paths();
   crt_files();
   crt_iob();

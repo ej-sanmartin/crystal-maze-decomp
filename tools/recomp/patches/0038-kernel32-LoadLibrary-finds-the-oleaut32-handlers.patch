@@ -1,7 +1,7 @@
-From 1dbd70d9d28797b3e2af9ef5a460bf0d9900f6fa Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
 Date: Tue, 22 Dec 2026 23:41:42 -0500
-Subject: [PATCH 38/39] kernel32: LoadLibrary finds the oleaut32 handlers
+Subject: [PATCH] kernel32: LoadLibrary finds the oleaut32 handlers
 
 ---
  src/runtime/hle/hle.cpp | 2 +-

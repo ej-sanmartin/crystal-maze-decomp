@@ -1,72 +1,66 @@
-# msvcp60 (MSVC 6 C++ library): architecture and cost
+# msvcp60 (MSVC 6 C++ library)
 
-Question (Sprint 4, phase 6): how should the lifted runtime answer
-`Maze.exe`'s `msvcp60.dll` imports? Measured, not assumed.
+How the lifted runtime answers `Maze.exe`'s `msvcp60.dll` imports: by lifting
+Wine's `msvcp60.dll` locally, as an opt-in research workflow. The game
+diagnostic (`cmr_game.py`) uses the same DLL.
 
 ## Demand [C]
 
-`Maze.exe` imports 52 `msvcp60.dll` names at 934 call sites, about 900 of
-them `std::basic_string<char>` (dtor 311, ctor 163, `_Tidy` 149, `_Grow` 60,
-`assign` 79, copy ctor 34, `_Eos` 32, `erase`, `c_str`, `substr`, `find`,
-`compare`, `operator+`). The rest: `_Xlen`/`_Xran`, one stringstream use
-(`basic_stringbuf`, `basic_ostream`, `basic_istream`, `basic_ios`,
-`basic_iostream`, `locale` dtors, `operator<<(int)`, `str()`), and data
-(`npos`, vtables). Source: `local/census/priority.json`.
+`Maze.exe` imports 52 names at 934 call sites, about 900 of them
+`std::basic_string<char>`. The rest are `_Xlen`/`_Xran`, one stringstream
+use, and data (`npos`, vtables). Source: `local/census/priority.json`.
 
-## Options
+An own HLE would mean reproducing the MSVC 6 layouts in about 50 handlers.
+Aliasing the names to host `std::` types is not possible (different ABI).
+Lifting Wine's `msvcrt.dll` as well was tried and rejected (unsupported
+instructions, calling-convention conflicts), so msvcrt stays an HLE.
 
-1. **Own HLE of the ABI.** Each mangled name is an MSVC 6 layout (the
-   string is `{pad[4], ptr, len, res}`, thiscall, a ref-counted COW
-   scheme, `_Freeze`/`_Split`). About 50 handlers, each differential-tested.
-   Cost: high; risk: layout drift. Aliasing these names to host `std::`
-   functions is **forbidden** (incompatible ABI) and was not done.
-2. **Lift Wine's `msvcp60.dll`** as a second module (`--module`), like the
-   game's own DLLs. Wine's source is LGPL, so the binary stays under gitignored
-   `local/` and is not committed; our patches only add generic HLE.
+## Run it
 
-## Experiment (option 2) [C]
+```sh
+python3 tools/launch/cmr_launch.py setup-runtime   # pinned Wine, once
+python3 tools/recomp/regress.py --rebuild msvcp60  # build, lift, compare
+python3 tools/recomp/regress.py --refresh msvcp60  # retake Wine reference
+```
 
-Scratch probe `local/p60/p60.c` (not committed, depends on the Wine
-binary), original code: loads `msvcp60.dll`, calls string members through
-thiscall, prints records. Reference: the same exe under Wine.
+The suite runs only when named. Sources: `experiments/recomp_msvcp60/`
+(our code); reference: `tests/references/msvcp60.txt` (Wine's output for
+our program).
 
-- Wine i386 `msvcp60.dll`: 2255 exports; imports 66 msvcrt + 36 kernel32
-  names, of which 34 + 19 had no HLE before this sprint.
-- Lift: 2247 functions, 85,977 to 95,466 instructions (the count depends on
-  the probe's roots), about 1 s. Unimplemented sites: 5 to 6, all `tzcnt`.
-- Native run needed only three new handlers (patch 0034):
-  `kernel32!InitializeCriticalSectionEx`, `IsBadStringPtrA/W`,
-  `msvcrt!__iob_func`. `ntdll!__wine_dbg_*` and `msvcrt!_set_new_handler`
-  resolve to NULL via `GetProcAddress` and the DLL tolerates that.
-- Result: 20 of 20 records exact against Wine: ctor, `append`, `find`
-  (hit, miss), `substr`, `compare`, `erase`, `assign`, copy ctor, `c_str`,
-  a 42-char (heap) string, `operator+`, dtor.
+## Demonstrated ABI [C]
 
-## Not covered [U]
+30 of 30 records match Wine. `{pad[4], ptr, len, res}` strings with
+thiscall members:
 
-- Exceptions thrown inside msvcp60 (`_Xlen`, `_Xran` via
-  `_CxxThrowException`) and caught by guest code.
-- stringstream/iostream/locale paths (only 1 call site each); the DLL's
-  static initialisers ran in DllMain without error, little else is known.
-- Behaviour with the *game's* copy of `msvcp60.dll`: it is the system DLL
-  of the original install, not shipped in the archive [U]; Wine's has a
-  different build, so matching ABI is evidence, not proof.
-- Threads and the locale lock under concurrent use.
+| Behaviour | Exercised |
+| --- | --- |
+| Lifetime | constructor, copy, destructor, `assign` |
+| Content | `append` (both forms), `operator+`, `substr`, `c_str` |
+| Search | `find` (hit, miss), `compare` |
+| Copy on write | a copy shares storage; `erase` on it keeps the source |
+| Growth | 300 appends, reallocation, content hash |
+| Cross-module | DLL constructs, exe shares and grows, DLL destroys |
+| Exceptions | `at(100)` throws through `_Xran`; caught by base reference, `what()` read, execution continues |
+| Streams | `ostringstream`, `operator<<(int)`, `str()`, destructor |
 
-## Wine msvcrt reuse was rejected [C]
+The msvcrt calls this needed are generic HLE (patch 0040).
 
-Lifting Wine's `msvcrt.dll` (341k instructions) hits `movddup` (7 sites),
-`pshufb` (6) and `fisttp` (2) with no lifter support, `DebugInfo` NULL
-critical sections, and `__wine_dbg_*` calling-convention conflicts. So
-msvcrt stays an HLE (patches 0027-0033) and only msvcp60 is a reuse
-candidate.
+## Not demonstrated [U]
 
-## Recommendation (needs a user decision)
+- Behaviour with the DLL the game shipped against. It is a system DLL that
+  the archive does not contain, so Wine's matching is evidence, not proof.
+- The exact stream classes the game uses (`basic_stringstream`, input),
+  `_Xlen`, and non-"C" locales.
+- Threads sharing strings, and the locale lock.
 
-Reuse Wine's `msvcp60.dll`, lifted locally (option 2). It covers the whole
-import list for three small generic handlers. Open points before using it:
-(a) licensing: ship only a build/lift script, never the DLL; (b) the native
-`.app` would need the lifted module bundled, so a user-supplied or
-user-built copy is required; (c) EH across the boundary is untested.
-If bundling is unacceptable, implement the ~15 hot string names first
-(covers about 900 call sites) with Wine-diffed records.
+## Provenance and distribution
+
+- Binary: `lib/wine/i386-windows/msvcp60.dll` from the Sikarugir CrossOver
+  24.0.7 engine (wine-9.0). The archive hash is pinned in
+  `tools/launch/macos.py`, the DLL hash in
+  `experiments/recomp_msvcp60/build.py`.
+- License: Wine is LGPL-2.1-or-later. The repository holds no Wine code: the
+  DLL and the C++ lifted from it stay under gitignored `local/`.
+- Open: whether an application bundle may include the lifted module, and on
+  what LGPL terms (source offer, relinking). Nothing distributable includes
+  it today, and `CMRNative.app` does not use it.

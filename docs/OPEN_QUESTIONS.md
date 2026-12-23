@@ -164,9 +164,9 @@ See `docs/NATIVE_FEASIBILITY.md` for the measured blockers.
 
 ## Sprint 4
 
-- Can Wine's lifted `msvcp60.dll` stand in for the game's? Strings pass 20/20
-  records; exceptions across the boundary, iostream/locale and the
-  licensing/bundling question are open (`docs/MSVCP60.md`) [U].
+- Can Wine's lifted `msvcp60.dll` stand in for the game's? Strings,
+  exceptions and one output stream match Wine; the game's own DLL, its
+  stream classes and the licensing question are open (`docs/MSVCP60.md`) [U].
 - Windows semantics of msvcrt behaviours matched to Wine only: scanf EOF
   rules, `_wcsicmp` difference value, `_stat` layout, `%p` width, decimal
   tie rounding [U for real Windows].
@@ -187,3 +187,12 @@ See `docs/NATIVE_FEASIBILITY.md` for the measured blockers.
   pixel format, a named fatal). It did not reproduce on the current build
   (`--group all` completes; smoke 18/18); the cause was not identified [U].
 - Windows hardware validation of everything above: not run.
+
+## Sprint 5
+
+- ATL window hosting: `Maze.exe` stops at `atl.dll!#42` (`AtlAxWinInit`),
+  and also imports `#47` and `#39`. Lifting Wine's `atl.dll` (about 60 names
+  with no handler, only the called ones matter) or a host implementation of
+  ActiveX hosting: neither is tried [U].
+- What follows that stop (the WebDriver ActiveX object, DirectDraw, audio,
+  `wtap.dll`, `WLD3` loading) is unobserved in the lifted runtime [U].

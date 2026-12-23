@@ -1,7 +1,7 @@
-From 70d1fd1d7be3059ef90c5808d30b063eca89edd8 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: cmr-research <noreply@example.invalid>
 Date: Sat, 19 Dec 2026 00:51:21 -0500
-Subject: [PATCH 04/39] ddraw: read a render-to-texture surface back on Lock
+Subject: [PATCH] ddraw: read a render-to-texture surface back on Lock
 
 Lock on a 3DDEVICE texture returned the guest-memory mirror, which a GPU
 render never touches. Read the bound target back when it is the locked

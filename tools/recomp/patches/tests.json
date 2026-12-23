@@ -258,6 +258,12 @@
       "suite": "failcases",
       "kernels": "fail_ghost",
       "min": 1
+    },
+    {
+      "match": "streams-need",
+      "suite": "regfix",
+      "kernels": "(crt_setlocale|crt_lc_|crt_vsnprintf|cxx_uncaught_flag).*",
+      "min": 10
     }
   ]
 }

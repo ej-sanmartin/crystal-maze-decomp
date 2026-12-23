@@ -1,8 +1,8 @@
-From e8968feb06715db42b1cf2d66de6d81236e80a3d Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
 Date: Sun, 20 Dec 2026 02:38:17 -0500
-Subject: [PATCH 25/39] watchdog: wait, stage and recent-import diagnostics,
- deadlock and start-up stalls
+Subject: [PATCH] watchdog: wait, stage and recent-import diagnostics, deadlock
+ and start-up stalls
 
 A hang dump now also says, per thread, which wait it is blocked in (handles,
 duration, timeout kind) and its last imports with results and repeat counts,

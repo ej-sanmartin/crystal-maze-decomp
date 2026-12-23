@@ -60,6 +60,32 @@ static int vsp(vsprintf_fn f, char* buf, const char* fmt, ...) {
   return n;
 }
 
+// Room for the NUL, exactly full, truncated, and the length-only call.
+typedef int (*vsnprintf_fn)(char*, unsigned, const char*, __builtin_va_list);
+static int vsn(vsnprintf_fn f, char* buf, unsigned n, const char* fmt, ...) {
+  __builtin_va_list ap;
+  __builtin_va_start(ap, fmt);
+  const int r = f(buf, n, fmt, ap);
+  __builtin_va_end(ap);
+  return r;
+}
+
+static void crt_vsnprintf(void* m) {
+  vsnprintf_fn f = (vsnprintf_fn)GetProcAddress(m, "_vsnprintf");
+  static const unsigned kCount[3] = {8, 5, 3};
+  static const char* const kName[3] = {
+      "crt_vsnprintf_room", "crt_vsnprintf_full", "crt_vsnprintf_cut"};
+  for (int i = 0; i < 3; i++) {
+    char buf[16];
+    for (int j = 0; j < 15; j++) buf[j] = '#';
+    buf[15] = 0;
+    const int r = vsn(f, buf, kCount[i], "%d!", 1234);
+    emit_str(kName[i], (uint32_t)kCount[i], buf);
+    emit("crt_vsnprintf_ret", (uint32_t)kCount[i], (uint32_t)r, 8);
+  }
+  emit("crt_vsnprintf_length", 0, (uint32_t)vsn(f, 0, 0, "%d!", 1234), 8);
+}
+
 static void crt_vsprintf(void* m) {
   vsprintf_fn vs = (vsprintf_fn)GetProcAddress(m, "vsprintf");
   char buf[128];
@@ -186,6 +212,7 @@ void run_crt_stdio(void) {
   void* m = LoadLibraryA("msvcrt.dll");
   crt_sprintf(m);
   crt_vsprintf(m);
+  crt_vsnprintf(m);
   crt_sscanf(m);
   crt_streams(m);
 }

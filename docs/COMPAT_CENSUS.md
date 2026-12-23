@@ -6,6 +6,30 @@ Aggregate results of `tools/recomp/census.py` and `census_priority.py`
 (gitignored: derived from the game). Tags: **[C]** measured, **[P]**
 probable, **[U]** unknown. Re-run with `compat_report.py --refresh`.
 
+## Native run of the real application (Sprint 5) [C]
+
+`tools/native/cmr_game.py` lifts `Maze.exe`, seven engine DLLs and Wine's
+`msvcp60.dll`, links them into one arm64 binary and runs it until the first
+failure. Only this run shows what the application actually does natively.
+
+| State | Evidence from the run |
+| --- | --- |
+| Statically imported | PE tables of the nine images |
+| Resolved during loading | all nine mapped; no unresolved lifted-to-lifted import was reported |
+| Dynamically requested | `msvcp60` asks `GetProcAddress` for three `ntdll` debug helpers and `_set_new_handler` |
+| Actually invoked | 8 `kernel32` and 12 `msvcrt` handlers |
+| Implemented | the invoked handlers, except the next two rows |
+| Partial or constant | `__getmainargs` (partial); `__set_app_type`, `__iob_func` |
+| Unsupported, optional | the four `GetProcAddress` names: NULL, tolerated |
+| Demonstrated blocker | `atl.dll!#42` (`AtlAxWinInit`), called from `00402370`, returns to `0040247f` |
+| Unknown | every import not reached before the blocker |
+
+No window, graphics or audio device was created. A missing function import
+is not itself a failure: it is fatal only when called, between lifted
+modules too (patch 0018, fixture `fail_ghost`). A missing data import is
+reported as `data.import_access`. The static tables below say nothing about
+which names the game calls.
+
 ## Method
 
 - Inputs: Ghidra exports (function ranges), PE tables (named, ordinal,
@@ -66,8 +90,8 @@ Priority table (unique names): P0 398 (151 missing, 163 in unmodelled DLLs,
    Sprint 3** (patch 0013; gaps in `docs/OPEN_QUESTIONS.md`). Five images use
    `__CxxFrameHandler`/`_CxxThrowException`; not yet run on a real image.
 2. **msvcp60 ABI.** 52 names, 934 call sites, no HLE; MSVC6 STL mangled
-   names. A lifted Wine `msvcp60.dll` passes 20/20 string records
-   (`docs/MSVCP60.md`). msvcrt is now mostly covered (15 names left).
+   names. A lifted Wine `msvcp60.dll` answers them in the game diagnostic
+   (`docs/MSVCP60.md`). msvcrt is now mostly covered.
 3. **Win32 breadth** (kernel32, user32, advapi32, gdi32, winmm, oleaut32,
    ole32): many small P0 names; unknown how many are on the live path.
 4. **Legacy DirectDraw v1 interfaces and `IDirectDrawClipper`** [C]: seen

@@ -41,7 +41,10 @@ SUITES = {
     "synth": (f"{REFS}/synth.txt", [], False),
     "synth_stage0": (f"{REFS}/synth_stage0.txt", ["gfx"], False),
     "synth_offscreen": (f"{REFS}/synth_offscreen.txt", ["gfx"], False),
+    # Opt-in: lifts Wine's msvcp60.dll (experiments/recomp_msvcp60).
+    "msvcp60": (f"{REFS}/msvcp60.txt", [], False),
 }
+OPT_IN = ("msvcp60",)  # run only when named
 
 
 # suite: (build script, build env, image dir, exe, DLLs, libs, lift flags)
@@ -71,6 +74,9 @@ REBUILD = {
          "SYNTH_CFLAGS": "-DSYNTH_RT_OFFSCREEN"},
         "local/synth_offscreen", "synth", ["synth_geo.dll", "synth_io.dll"],
         "recomp_d3d7,recomp_dsound", []),
+    "msvcp60": ("experiments/recomp_msvcp60/build.py", {}, "local/msvcp60",
+                "p60", ["p60mod.dll", "msvcp60.dll"], "recomp_ucrt",
+                ["--track-eip"]),
 }
 
 
@@ -190,7 +196,8 @@ def main():
   ap.add_argument("--rebuild", action="store_true",
                   help="rebuild images, lift and build each suite first")
   ap.add_argument("--patches", action="store_true")
-  ap.add_argument("suites", nargs="*", default=list(SUITES))
+  ap.add_argument("suites", nargs="*",
+                  default=[s for s in SUITES if s not in OPT_IN])
   args = ap.parse_args()
   bad = 0
   for name in args.suites:

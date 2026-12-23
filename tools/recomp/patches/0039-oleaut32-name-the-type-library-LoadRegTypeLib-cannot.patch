@@ -1,8 +1,7 @@
-From f8a4c098d4bf25ebd3afd8310f641cae49f3d311 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
 Date: Tue, 22 Dec 2026 23:41:42 -0500
-Subject: [PATCH 39/39] oleaut32: name the type library LoadRegTypeLib cannot
- find
+Subject: [PATCH] oleaut32: name the type library LoadRegTypeLib cannot find
 
 ---
  src/runtime/hle/typelib_registry.cpp | 19 ++++++++++++++++++-

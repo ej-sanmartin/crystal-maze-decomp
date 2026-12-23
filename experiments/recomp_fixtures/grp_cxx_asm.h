@@ -87,6 +87,15 @@ __asm__(CXX_ASM_MACROS
 " push $5\n call _throw_int\n add $4,%esp\n CXX_RET\n"
 " CXX_DTOR _cx_callee2_dA, -0x14\n CXX_DTOR _cx_callee2_dB, -0x18\n"
 " CXX_EH _cx_callee2_eh, _FI_callee2\n"
+// __uncaught_exception: before the throw, in an unwinding destructor, in
+// the handler and after it.
+" CXX_FN _cx_unc, _cx_unc_eh\n"
+" movl $0,-4(%ebp)\n call _ev_uncaught\n movl $1,-4(%ebp)\n"
+" push $7\n call _throw_int\n add $4,%esp\n CXX_RET\n"
+"_cx_unc_dtor:\n call _ev_uncaught\n ret\n"
+"_cx_unc_catch:\n call _ev_uncaught\n mov $_cx_unc_cont,%eax\n ret\n"
+"_cx_unc_cont:\n call _ev_uncaught\n movl $-1,-4(%ebp)\n CXX_RET\n"
+" CXX_EH _cx_unc_eh, _FI_unc\n"
 // An object before the try, one inside it; the catch is in this frame.
 " CXX_FN _cx_outer2, _cx_outer2_eh\n"
 " movl $0,-0x1C(%ebp)\n"

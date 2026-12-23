@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Tue, 22 Dec 2026 23:53:14 -0500
+Subject: [PATCH] msvcrt: the calls Wine's msvcp60 streams need
+
+setlocale (the C locale only), ___lc_codepage_func, ___lc_handle_func,
+_vsnprintf and __uncaught_exception, with a count of exceptions thrown
+and not yet caught.
+---
+ src/runtime/hle/msvcrt_eh.cpp    |  8 ++++++++
+ src/runtime/hle/msvcrt_misc.cpp  | 27 +++++++++++++++++++++++++++
+ src/runtime/hle/msvcrt_stdio.cpp | 13 +++++++++++++
+ 3 files changed, 48 insertions(+)
+
+diff --git a/src/runtime/hle/msvcrt_eh.cpp b/src/runtime/hle/msvcrt_eh.cpp
+index a32bd92..9059db0 100644
+--- a/src/runtime/hle/msvcrt_eh.cpp
++++ b/src/runtime/hle/msvcrt_eh.cpp
+@@ -50,6 +50,8 @@ struct Caught {
+   bool rethrown;  // a `throw;` is in flight; the catcher takes it over
+ };
+ thread_local std::vector<Caught> t_caught;
++// Exceptions thrown and not yet taken by a catch block.
++thread_local uint32_t t_uncaught = 0;
+ 
+ // FuncInfo field offsets (the tables of VC6 to VC2008 share them; EHFlags
+ // and the ESTypeList only exist from magic 0x19930521 and 0x19930522 on).
+@@ -186,6 +188,7 @@ HLE("msvcrt.dll", _CxxThrowException, 2) {
+     obj = t_caught.back().obj;
+     ti = t_caught.back().ti;
+   }
++  t_uncaught++;
+   const uint32_t params[3] = {kCxxMagic, obj, ti};
+   const uint32_t eip = ThunkFor("msvcrt.dll", "_CxxThrowException");
+   if (!SehDispatch(c, kCxxCode, 1, 3, params, eip)) {
+@@ -197,6 +200,10 @@ HLE("msvcrt.dll", _CxxThrowException, 2) {
+   return 0;
+ }
+ 
++// __uncaught_exception(): whether a thrown C++ exception has not yet
++// reached its catch block (true inside the destructors it unwinds).
++HLE("msvcrt.dll", __uncaught_exception, kCdecl) { return t_uncaught ? 1 : 0; }
++
+ // EXCEPTION_DISPOSITION __cdecl __CxxFrameHandler(rec, frame, ctx, dc);
+ // EAX = the function's FuncInfo.
+ HLE("msvcrt.dll", __CxxFrameHandler, kCdecl) {
+@@ -227,6 +234,7 @@ HLE("msvcrt.dll", __CxxFrameHandler, kCdecl) {
+       if (Rd32(h + 4) && Rd32(h + 8))
+         InitCatchObject(c, ebp + Rd32(h + 8), h, ct, obj);
+       Wr32(frame + 8, Rd32(tb + 8));  // the catch block's state
++      if (t_uncaught) t_uncaught--;
+       const uint32_t cont = RunCatch(c, Rd32(h + 12), ebp, obj, ti);
+       c.esp = Rd32(frame - 4);
+       c.ebp = ebp;
+diff --git a/src/runtime/hle/msvcrt_misc.cpp b/src/runtime/hle/msvcrt_misc.cpp
+index 9c3c44c..949a3ef 100644
+--- a/src/runtime/hle/msvcrt_misc.cpp
++++ b/src/runtime/hle/msvcrt_misc.cpp
+@@ -93,6 +93,33 @@ HLE("msvcrt.dll", clock, kCdecl) { return TickCount(); }
+ // here and no image imports them (census), so there is nothing to set.
+ HLE("msvcrt.dll", _tzset, kCdecl) { return 0; }
+ 
++// ---- locale -------------------------------------------------------------------
++
++// setlocale(category, locale): only the "C" locale exists. A query (null
++// locale) and a request for "C" return "C"; any other locale, the user's
++// default ("") included, and an unknown category return null, which leaves
++// the locale unchanged.
++HLE("msvcrt.dll", setlocale, kCdecl) {
++  static const gaddr c_name = Dup("C");
++  const uint32_t category = uint32_t(Arg(c, 0));
++  const gaddr locale = Arg(c, 1);
++  if (category > 5) return 0;  // LC_ALL (0) .. LC_TIME (5)
++  if (!locale || GStr(locale) == "C") return c_name;
++  WarnF("setlocale(%u, \"%s\"): only the C locale is supported\n", category,
++        GStr(locale).c_str());
++  return 0;
++}
++
++// ___lc_codepage_func(): the locale's code page, 0 in the "C" locale.
++HLE("msvcrt.dll", ___lc_codepage_func, kCdecl) { return 0; }
++
++// ___lc_handle_func(): the six per-category locale ids, all 0 in the "C"
++// locale, in a block that lives as long as the process.
++HLE("msvcrt.dll", ___lc_handle_func, kCdecl) {
++  static const gaddr handles = HeapAllocProcess(6 * 4, true);
++  return handles;
++}
++
+ // ---- environment and diagnostics ---------------------------------------------
+ 
+ // getenv(name): a pointer to the value in a block that lives as long as
+diff --git a/src/runtime/hle/msvcrt_stdio.cpp b/src/runtime/hle/msvcrt_stdio.cpp
+index 3a92756..8693d14 100644
+--- a/src/runtime/hle/msvcrt_stdio.cpp
++++ b/src/runtime/hle/msvcrt_stdio.cpp
+@@ -82,6 +82,19 @@ HLE("msvcrt.dll", vsprintf, kCdecl) {
+   return PutBuffer(Arg(c, 0), Fmt(Arg(c, 1), Args{Arg(c, 2), 4}));
+ }
+ 
++// _vsnprintf(buffer, count, format, va_list): at most count characters. The
++// NUL is written only if there is room for it; -1 if the text is longer
++// than count. A null buffer with count 0 returns the length.
++HLE("msvcrt.dll", _vsnprintf, kCdecl) {
++  const gaddr buf = Arg(c, 0);
++  const uint32_t count = uint32_t(Arg(c, 1));
++  const std::string s = Fmt(Arg(c, 2), Args{Arg(c, 3), 4});
++  if (!buf && !count) return uint32_t(s.size());
++  if (s.size() < count) return PutBuffer(buf, s);
++  std::memcpy(GPtr(buf), s.data(), count);
++  return uint32_t(s.size() == count ? count : uint32_t(-1));
++}
++
+ // fprintf(stream, format, ...)
+ HLE("msvcrt.dll", fprintf, kCdecl) {
+   Stream& st = Must(Arg(c, 0), "fprintf");

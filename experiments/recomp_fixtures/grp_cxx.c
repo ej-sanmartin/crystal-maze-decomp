@@ -27,6 +27,10 @@ static void flush(const char* name) {
   g_n = 0;
 }
 
+// Logs what msvcrt's __uncaught_exception() answers right now.
+static int (*g_uncaught)(void);
+void ev_uncaught(void) { ev('u', g_uncaught()); }
+
 // ---- type metadata -------------------------------------------------------
 #define TD(sym, nm) static const CxxTd sym = {0, 0, nm}
 TD(td_int, ".H");
@@ -111,6 +115,7 @@ FN(cx_nest_helper_catch); FN(cx_nest6_catch); FN(cx_in6b_dQ);
 FN(cx_in6b_catch); FN(cx_out6b_catch);
 void cx_sel(int kind);
 void cx_sel_c(void); void cx_sel_i(void); void cx_sel_all(void);
+FN(cx_unc); FN(cx_unc_dtor); FN(cx_unc_catch);
 FN(cx_sehb); FN(cx_sehb_catch);
 FN(cx_r2a); FN(cx_r2b); FN(cx_r2c); FN(cx_r2a_catch); FN(cx_r2b_catch);
 FN(cx_r2c_catch);
@@ -138,6 +143,11 @@ static const CxxUw uw_outer2[] = {
     {-1, cx_outer2_dX}, {0, 0}, {1, cx_outer2_dY}, {0, 0}};
 CATCH1(outer2, 0, &td_int, -0x1C, cx_outer2_catch, 1, 2, 3);
 const CxxFi FI_outer2 = {0x19930520, 4, uw_outer2, 1, outer2_t, 0, 0, 0, 0};
+
+// State 0 is the try region, 1 the same with an object, 2 the catch block.
+static const CxxUw uw_unc[] = {{-1, 0}, {0, cx_unc_dtor}, {-1, 0}};
+CATCH1(unc, 0, &td_int, -0x1C, cx_unc_catch, 0, 1, 2);
+const CxxFi FI_unc = {0x19930520, 3, uw_unc, 1, unc_t, 0, 0, 0, 0};
 
 static const CxxHt sel_h[] = {{0, &td_char, -0x1C, cx_sel_c},
                               {0, &td_int, -0x1C, cx_sel_i},
@@ -263,6 +273,9 @@ static void run_cxx_xmod(void) {}  // needs regdll_a.dll
 #endif
 
 void run_cxx(void) {
+  g_uncaught = (int (*)(void))GetProcAddress(LoadLibraryA("msvcrt.dll"),
+                                             "__uncaught_exception");
+  RUN("uncaught_flag", cx_unc());
   RUN("basic_magic20", cx_basic0());
   RUN("basic_magic21", cx_basic1());
   RUN("basic_magic22", cx_basic2());
