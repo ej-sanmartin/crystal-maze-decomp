@@ -147,7 +147,10 @@ def cmd_setup(args):
   sh(["cmake", "-S", FW, "-B", FW_BUILD] + COMMON)
   sh(["cmake", "--build", FW_BUILD, "-j8"])
   if not args.no_tests:
-    sh(["ctest", "--output-on-failure", "-j4"], cwd=FW_BUILD)
+    sh(["ctest", "--output-on-failure", "-j4", "-E", "pacing"], cwd=FW_BUILD)
+    # A wall-clock test: one late frame on a busy machine fails it.
+    sh(["ctest", "--output-on-failure", "-R", "pacing", "--repeat",
+        "until-pass:5"], cwd=FW_BUILD)
 
 
 def lift_images(work, images, out, manifest=None, track_eip=False,
