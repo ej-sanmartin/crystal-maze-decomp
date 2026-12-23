@@ -480,6 +480,18 @@
       "suite": "interop",
       "kernels": "sync_timeout_.*",
       "min": 14
+    },
+    {
+      "match": "0076-lifter",
+      "suite": "regfix",
+      "kernels": "abs_memory_switch.*",
+      "min": 5
+    },
+    {
+      "match": "0077-ddraw",
+      "suite": "interop",
+      "kernels": "dd1_(coop|restore|setmode).*",
+      "min": 3
     }
   ]
 }

@@ -60,11 +60,25 @@ static __attribute__((naked, noinline)) int32_t byte_switch(int32_t x) {
       "4: .byte 0, 1, 2, 2, 1, 0\n");
 }
 
+// A switch whose bound is checked in memory, then loaded for the jump, as
+// unoptimised Visual C++ does.
+static __attribute__((naked, noinline)) int32_t memory_switch(int32_t x) {
+  __asm__(
+      "push 4(%esp)\n cmpl $2,(%esp)\n ja 2f\n mov (%esp),%edx\n"
+      " jmp *3f(,%edx,4)\n"
+      "0: mov $7,%eax\n pop %ecx\n ret\n"
+      "1: mov $8,%eax\n pop %ecx\n ret\n"
+      "2: mov $-1,%eax\n pop %ecx\n ret\n"
+      ".p2align 2\n3: .long 0b, 1b, 0b\n");
+}
+
 static void run_abs(void) {
   for (int i = 0; i < 5; i++)
     emit("abs_bound_switch", i, (uint32_t)bound_switch(i), 8);
   for (int i = 0; i < 7; i++)
     emit("abs_byte_switch", i, (uint32_t)byte_switch(i), 8);
+  for (int i = 0; i < 5; i++)
+    emit("abs_memory_switch", i, (uint32_t)memory_switch(i), 8);
   uint32_t sum = 0;
   for (int i = 0; i < 16; i++) sum = sum * 31 + g_tab[i];
   emit("abs_tab_hash", 16, sum, 8);

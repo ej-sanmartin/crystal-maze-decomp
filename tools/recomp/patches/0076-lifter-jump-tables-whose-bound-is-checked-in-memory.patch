@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 16:40:14 -0500
+Subject: [PATCH] lifter: jump tables whose bound is checked in memory
+
+---
+ tools/lifter/function.cpp | 21 +++++++++++++++++++--
+ 1 file changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/tools/lifter/function.cpp b/tools/lifter/function.cpp
+index 65fad02..eafdc31 100644
+--- a/tools/lifter/function.cpp
++++ b/tools/lifter/function.cpp
+@@ -324,6 +324,15 @@ bool ConstantBefore(const Function& f, const Insn* in, ZydisRegister r,
+   return false;
+ }
+ 
++// Whether two operands name the same memory.
++bool SameMemory(const ZydisDecodedOperand& a, const ZydisDecodedOperand& b) {
++  return a.type == ZYDIS_OPERAND_TYPE_MEMORY &&
++         b.type == ZYDIS_OPERAND_TYPE_MEMORY && a.size == b.size &&
++         a.mem.segment == b.mem.segment && a.mem.base == b.mem.base &&
++         a.mem.index == b.mem.index && a.mem.scale == b.mem.scale &&
++         a.mem.disp.value == b.mem.disp.value;
++}
++
+ }  // namespace
+ 
+ bool RecoverJumpTable(const Program& p, const Function& f, const Insn& jmp,
+@@ -347,6 +356,8 @@ bool RecoverJumpTable(const Program& p, const Function& f, const Insn& jmp,
+   ZydisRegister r = m.mem.index;
+   uint32_t index = 0;
+   bool two_level = false, seen_ja = false;
++  // Where the index was loaded from, when the check is on that memory.
++  const ZydisDecodedOperand* loaded = nullptr;
+   const Insn* in = &jmp;
+   for (int steps = 0; steps < 16; steps++) {
+     in = Before(f, in->va);
+@@ -369,6 +380,10 @@ bool RecoverJumpTable(const Program& p, const Function& f, const Insn& jmp,
+         two_level = true;
+         index = static_cast<uint32_t>(o1.mem.disp.value);
+         r = o1.mem.base;
++      } else if (!loaded && in->d.mnemonic == ZYDIS_MNEMONIC_MOV &&
++                 o0.type == ZYDIS_OPERAND_TYPE_REGISTER && o0.reg.value == r &&
++                 o1.type == ZYDIS_OPERAND_TYPE_MEMORY) {
++        loaded = &o1;
+       } else if (WritesReg(*in, r) || in->d.meta.branch_type != ZYDIS_BRANCH_TYPE_NONE) {
+         return false;
+       }
+@@ -378,8 +393,10 @@ bool RecoverJumpTable(const Program& p, const Function& f, const Insn& jmp,
+       if (WritesReg(*in, r) || in->d.meta.branch_type != ZYDIS_BRANCH_TYPE_NONE) return false;
+       continue;
+     }
+-    if (in->d.mnemonic != ZYDIS_MNEMONIC_CMP ||
+-        o0.type != ZYDIS_OPERAND_TYPE_REGISTER || Full(o0.reg.value) != Full(r))
++    if (in->d.mnemonic != ZYDIS_MNEMONIC_CMP) return false;
++    if (loaded ? !SameMemory(o0, *loaded)
++               : o0.type != ZYDIS_OPERAND_TYPE_REGISTER ||
++                     Full(o0.reg.value) != Full(r))
+       return false;
+     uint64_t bound = o1.imm.value.u;
+     if (o1.type == ZYDIS_OPERAND_TYPE_REGISTER) {

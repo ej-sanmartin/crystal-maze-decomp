@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 16:40:14 -0500
+Subject: [PATCH] ddraw: show frames in the game's current window
+
+---
+ src/runtime/gfx/device.h       |  3 +++
+ src/runtime/gfx/gpu_device.cpp | 16 ++++++++++++++++
+ src/runtime/hle/ddraw.cpp      | 22 ++++++++++++++++++++--
+ 3 files changed, 39 insertions(+), 2 deletions(-)
+
+diff --git a/src/runtime/gfx/device.h b/src/runtime/gfx/device.h
+index 5b7c603..a18fb94 100644
+--- a/src/runtime/gfx/device.h
++++ b/src/runtime/gfx/device.h
+@@ -206,6 +206,9 @@ class Device {
+                              Format fmt) = 0;
+   // Shows the front buffer as it is now.
+   virtual void PresentFront() = 0;
++  // Shows later frames in another window. Surfaces and textures are kept.
++  // Backends without an override keep the window they were created on.
++  virtual void SetWindow(SDL_Window*) {}
+ 
+   // ---- fixed-function state (D3D7 enums)
+   virtual void SetRenderState(uint32_t state, uint32_t value) = 0;
+diff --git a/src/runtime/gfx/gpu_device.cpp b/src/runtime/gfx/gpu_device.cpp
+index 0477de7..61284ba 100644
+--- a/src/runtime/gfx/gpu_device.cpp
++++ b/src/runtime/gfx/gpu_device.cpp
+@@ -439,6 +439,20 @@ class GpuDevice final : public Device {
+ 
+   // ---- swap chain
+ 
++  void SetWindow(SDL_Window* w) override {
++    std::lock_guard<std::recursive_mutex> l(mu_);
++    if (w == window_) return;
++    Flush();
++    SDL_WaitForGPUIdle(dev_);
++    SDL_ReleaseWindowFromGPUDevice(dev_, window_);
++    window_ = w;
++    if (!SDL_ClaimWindowForGPUDevice(dev_, window_))
++      FatalF("gfx: SDL_ClaimWindowForGPUDevice: %s", SDL_GetError());
++    SDL_SetGPUSwapchainParameters(dev_, window_,
++                                  SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
++                                  present_mode_);
++  }
++
+   void ResetSwapChain(int w, int h, bool vsync) override {
+     std::lock_guard<std::recursive_mutex> l(mu_);
+     Flush();
+@@ -467,6 +481,7 @@ class GpuDevice final : public Device {
+         next_show_ns_ = 0;
+       }
+     }
++    present_mode_ = mode;
+     SDL_SetGPUSwapchainParameters(dev_, window_, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode);
+     // Both start black, as a fresh D3D swap chain does.
+     for (SDL_GPUTexture* t : {backbuffer_, front_}) {
+@@ -2566,6 +2581,7 @@ void r_color0(inout vec4 c) {
+ 
+   std::recursive_mutex mu_;
+   SDL_Window* window_;
++  SDL_GPUPresentMode present_mode_ = SDL_GPU_PRESENTMODE_VSYNC;
+   SDL_GPUDevice* dev_ = nullptr;
+   SDL_GPUShader* vs_ = nullptr;
+   SDL_GPUShader* fs_ = nullptr;
+diff --git a/src/runtime/hle/ddraw.cpp b/src/runtime/hle/ddraw.cpp
+index c559cb9..24d44f4 100644
+--- a/src/runtime/hle/ddraw.cpp
++++ b/src/runtime/hle/ddraw.cpp
+@@ -480,7 +480,10 @@ void Pull(Surface& s, const guest::RECT& r) {
+ void PushFront(Surface& s, const gfx::Rect& r) {
+   if (r.right <= r.left || r.bottom <= r.top) return;
+   Gfx()->BlitFront(GPtr(s.mem), s.pitch, s.fmt, r, r);
+-  if (SDL_GetTicks() - g_last_present_ms > 50) Gfx()->PresentFront();
++  if (SDL_GetTicks() - g_last_present_ms > 50) {
++    Gfx()->PresentFront();
++    WatchdogFrame();  // a windowed game may show frames only this way
++  }
+ }
+ 
+ // `fill_raw` is DDBLTFX's dwFillColor/dwFillDepth union.
+@@ -709,6 +712,14 @@ HLE_NAMED("ddraw.dll", "IDirectDraw7::QueryInterface", DD7_QueryInterface, 3) {
+ HLE_NAMED("ddraw.dll", "IDirectDraw7::AddRef", DD7_AddRef, 1) { return com::AddRef(Arg(c, 0)); }
+ HLE_NAMED("ddraw.dll", "IDirectDraw7::Release", DD7_Release, 1) { return com::Release(Arg(c, 0)); }
+ 
++// Ends the application's display mode: the primary is the desktop's again.
++void RestoreMode() {
++  State& s = g_state;
++  if (!s.mode_w) return;
++  s.mode_w = s.mode_h = s.mode_bpp = 0;
++  if (s.gfx) s.gfx->ResetSwapChain(PrimaryWidth(), PrimaryHeight(), s.vsync);
++}
++
+ HLE_NAMED("ddraw.dll", "IDirectDraw7::SetCooperativeLevel", DD7_SetCooperativeLevel, 3) {
+   State& s = St();
+   if (Arg(c, 1)) s.hwnd = Arg(c, 1);
+@@ -717,6 +728,10 @@ HLE_NAMED("ddraw.dll", "IDirectDraw7::SetCooperativeLevel", DD7_SetCooperativeLe
+       std::static_pointer_cast<DirectDrawFace>(com::Lookup(Arg(c, 0)))
+           ->group.get();
+   if (!(s.coop_flags & 0x10)) SetExclusiveMode(s.hwnd, 0, 0);
++  // NORMAL or EXCLUSIVE names the window the application now draws in.
++  if (s.gfx && (s.coop_flags & (0x8 | 0x10)))
++    if (SDL_Window* w = SdlWindowFor(s.hwnd)) s.gfx->SetWindow(w);
++  if (s.coop_flags & 0x8) RestoreMode();  // only exclusive holds a mode
+   RECOMP_TRACE("  SetCooperativeLevel(hwnd %X, flags %X)\n", uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)));
+   return DD_OK;
+ }
+@@ -758,7 +773,10 @@ HLE_NAMED("ddraw.dll", "IDirectDraw7::SetDisplayMode", DD7_SetDisplayMode, 6) {
+   return SetMode(int(Arg(c, 1)), int(Arg(c, 2)), int(Arg(c, 3)));
+ }
+ 
+-HLE_NAMED("ddraw.dll", "IDirectDraw7::RestoreDisplayMode", DD7_RestoreDisplayMode, 1) { return DD_OK; }
++HLE_NAMED("ddraw.dll", "IDirectDraw7::RestoreDisplayMode", DD7_RestoreDisplayMode, 1) {
++  RestoreMode();
++  return DD_OK;
++}
+ HLE_NAMED("ddraw.dll", "IDirectDraw7::TestCooperativeLevel", DD7_TestCooperativeLevel, 1) { return DD_OK; }
+ HLE_NAMED("ddraw.dll", "IDirectDraw7::RestoreAllSurfaces", DD7_RestoreAllSurfaces, 1) { return DD_OK; }
+ HLE_NAMED("ddraw.dll", "IDirectDraw7::FlipToGDISurface", DD7_FlipToGDISurface, 1) { return DD_OK; }
