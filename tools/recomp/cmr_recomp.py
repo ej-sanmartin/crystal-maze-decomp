@@ -31,6 +31,8 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(ROOT, "tools/binary_inspection"))
 sys.path.insert(0, os.path.join(ROOT, "tools/launch"))
 import helpers  # noqa: E402
+import lift_stamp  # noqa: E402
+import patching  # noqa: E402
 import symbols  # noqa: E402
 from pe import parse_pe  # noqa: E402
 from pe_tables import read_exports  # noqa: E402
@@ -80,42 +82,9 @@ def save_registry(reg):
   open(APPS_CMAKE, "w").write("\n".join(lines) + "\n")
 
 
-def patches():
-  d = os.path.join(HERE, "patches")
-  return sorted(os.path.join(d, p) for p in os.listdir(d) if p.endswith(".patch"))
-
-
-GIT_ID = ["-c", "user.name=cmr-research", "-c",
-          "user.email=noreply@example.invalid"]
-
-
-def apply_patches():
-  """Puts the clone on branch `cmr` = pin + tools/recomp/patches (git am).
-
-  An existing `cmr` branch is kept as is: it may hold newer work than the
-  exported patches (see `export-patches`)."""
-  pin = PINS["frameworks"]["x86recomp"]["rev"]
-  have = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "cmr"],
-                        cwd=FW, capture_output=True).returncode == 0
-  if have:
-    n = subprocess.check_output(["git", "rev-list", "--count",
-                                 f"{pin}..cmr"], cwd=FW, text=True).strip()
-    sh(["git", "checkout", "--quiet", "cmr"], cwd=FW)
-    print(f"branch cmr kept: {n} commits over the pin")
-    return
-  sh(["git", "checkout", "--quiet", "-b", "cmr", pin], cwd=FW)
-  for p in patches():
-    sh(["git"] + GIT_ID + ["am", "--quiet", p], cwd=FW)
-
-
 def cmd_export_patches(_args):
   """Regenerates tools/recomp/patches from the commits of branch `cmr`."""
-  pin = PINS["frameworks"]["x86recomp"]["rev"]
-  for p in patches():
-    os.remove(p)
-  sh(["git", "format-patch", "--quiet", "--no-signature", "--no-numbered",
-      "--zero-commit", "-o", os.path.join(HERE, "patches"), f"{pin}..cmr"],
-     cwd=FW)
+  patching.export(FW, PINS["frameworks"]["x86recomp"]["rev"], sh)
 
 
 BREW = "cmake ninja llvm@22 sdl3 ffmpeg pkg-config glslang spirv-cross"
@@ -143,7 +112,7 @@ def cmd_setup(args):
   if not os.path.isdir(FW):
     sh(["git", "clone", pin["url"], FW])
   sh(["git", "fetch", "--quiet", "--tags", "origin"], cwd=FW, check=False)
-  apply_patches()
+  patching.apply(FW, pin["rev"], sh)
   sh(["cmake", "-S", FW, "-B", FW_BUILD] + COMMON)
   sh(["cmake", "--build", FW_BUILD, "-j8"])
   if not args.no_tests:
@@ -210,11 +179,20 @@ def lift_app(name, exe, modules, libs, functions=None, manifest=None,
   """
   app = os.path.join(APP_DIR, name)
   gen = os.path.join(app, "gen")
-  shutil.rmtree(gen, ignore_errors=True)
   names = list(dll_names or [os.path.basename(d) for d in modules])
   at = [(bases or {}).get(n) for n in names]
-  lift_images(app, [exe] + list(modules), gen, manifest, track_eip,
-              functions, at)
+  stamp = os.path.join(app, "gen.stamp")
+  want = lift_stamp.digest([lifter(), exe, *modules, manifest],
+                           (names, at, track_eip,
+                            sorted((functions or {}).items())))
+  if os.path.isdir(gen) and lift_stamp.matches(stamp, want):
+    print(f"{name}: lift inputs unchanged; keeping {gen}")
+  else:
+    shutil.rmtree(gen, ignore_errors=True)
+    lift_images(app, [exe] + list(modules), gen, manifest, track_eip,
+                functions, at)
+    with open(stamp, "w") as f:
+      f.write(want)
   reg = load_registry()
   reg[name] = {"exe": os.path.abspath(exe), "gen": gen,
                "dlls": [n + (f"@{b:08x}" if b else "")
@@ -273,6 +251,7 @@ def cmd_diff(args):
   out = os.path.join(APP_DIR, args.app)
   env = dict(os.environ)
   env.setdefault(args.app.upper() + "_BACKGROUND", "1")
+  env.setdefault("SDL_AUDIO_DRIVER", "dummy")  # tests stay silent
   with open(os.path.join(out, "native.txt"), "w") as so, \
        open(os.path.join(out, "native.err"), "w") as se:
     rc = subprocess.run([os.path.join(HOST_BUILD, args.app), a["exe"]] +
