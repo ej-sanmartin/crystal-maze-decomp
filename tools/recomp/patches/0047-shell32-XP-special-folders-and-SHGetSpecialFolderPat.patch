@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 01:23:52 -0500
+Subject: [PATCH] shell32: XP special folders and SHGetSpecialFolderPathA
+
+SHGetFolderPath knew nine folders, returned S_OK whether or not the folder
+existed and left the buffer alone on failure. It now covers the XP profile's
+file system folders, honours CSIDL_FLAG_CREATE and CSIDL_FLAG_DONT_VERIFY,
+reports a removed folder as missing and empties the buffer on failure.
+Adds SHGetSpecialFolderPathA and GetWindowsDirectoryA.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ src/runtime/hle/kernel32.cpp  |   4 +
+ src/runtime/hle/shell_net.cpp | 137 ++++++++++++++++++++++++++--------
+ 2 files changed, 110 insertions(+), 31 deletions(-)
+
+diff --git a/src/runtime/hle/kernel32.cpp b/src/runtime/hle/kernel32.cpp
+index cf3dbc5..222671f 100644
+--- a/src/runtime/hle/kernel32.cpp
++++ b/src/runtime/hle/kernel32.cpp
+@@ -365,6 +365,10 @@ HLE("kernel32.dll", SetThreadExecutionState, 1) {
+ // terminal's signals end the process directly. Registration succeeds.
+ HLE("kernel32.dll", SetConsoleCtrlHandler, 2) { return 1; }
+ 
++HLE("kernel32.dll", GetWindowsDirectoryA, 2) {
++  return CopyOut(Arg(c, 0), Arg(c, 1), "C:\\WINDOWS");
++}
++
+ HLE("kernel32.dll", GetSystemDirectoryA, 2) {
+   return CopyOut(Arg(c, 0), Arg(c, 1), "C:\\WINDOWS\\system32");
+ }
+diff --git a/src/runtime/hle/shell_net.cpp b/src/runtime/hle/shell_net.cpp
+index 3935812..b76e6dc 100644
+--- a/src/runtime/hle/shell_net.cpp
++++ b/src/runtime/hle/shell_net.cpp
+@@ -11,6 +11,8 @@
+ #include <sys/stat.h>
+ 
+ #include <cstring>
++#include <mutex>
++#include <set>
+ #include <string>
+ 
+ #include "runtime/hle/hle.h"
+@@ -21,54 +23,127 @@
+ namespace recomp::hle {
+ namespace {
+ 
+-std::string FolderFor(uint32_t csidl) {
+-  const std::string user = "C:\\Documents and Settings\\Player";
+-  switch (csidl & 0xFF) {
+-    case 0x05: return user + "\\My Documents";               // CSIDL_PERSONAL
+-    case 0x1A: return user + "\\Application Data";           // CSIDL_APPDATA
+-    case 0x1C: return user + "\\Local Settings\\Application Data";
+-    case 0x23: return "C:\\Documents and Settings\\All Users\\Application Data";
+-    case 0x2E: return "C:\\Documents and Settings\\All Users\\Documents";
+-    case 0x26: return "C:\\Program Files";
+-    case 0x24: return "C:\\WINDOWS";
+-    case 0x25: return "C:\\WINDOWS\\system32";
+-    case 0x10: return user + "\\Desktop";
+-    default: return {};
+-  }
++// The file system folders of a Windows XP profile, by CSIDL. Identifiers
++// not listed are virtual (My Computer, Network, the Recycle Bin, ...) or
++// unknown: both are refused.
++std::string FolderFor(uint32_t id) {
++  enum Root { kUser, kAll, kWindows, kPrograms };
++  static constexpr const char* kRoots[] = {
++      "C:\\Documents and Settings\\Player",
++      "C:\\Documents and Settings\\All Users", "C:\\WINDOWS",
++      "C:\\Program Files"};
++  struct Folder {
++    uint8_t id;
++    Root root;
++    const char* tail;
++  };
++  static constexpr Folder kFolders[] = {
++      {0x00, kUser, "\\Desktop"},
++      {0x02, kUser, "\\Start Menu\\Programs"},
++      {0x05, kUser, "\\My Documents"},
++      {0x06, kUser, "\\Favorites"},
++      {0x07, kUser, "\\Start Menu\\Programs\\Startup"},
++      {0x08, kUser, "\\Recent"},
++      {0x09, kUser, "\\SendTo"},
++      {0x0B, kUser, "\\Start Menu"},
++      {0x0D, kUser, "\\My Documents\\My Music"},
++      {0x0E, kUser, "\\My Documents\\My Videos"},
++      {0x10, kUser, "\\Desktop"},
++      {0x13, kUser, "\\NetHood"},
++      {0x14, kWindows, "\\Fonts"},
++      {0x15, kUser, "\\Templates"},
++      {0x16, kAll, "\\Start Menu"},
++      {0x17, kAll, "\\Start Menu\\Programs"},
++      {0x18, kAll, "\\Start Menu\\Programs\\Startup"},
++      {0x19, kAll, "\\Desktop"},
++      {0x1A, kUser, "\\Application Data"},
++      {0x1B, kUser, "\\PrintHood"},
++      {0x1C, kUser, "\\Local Settings\\Application Data"},
++      {0x1F, kAll, "\\Favorites"},
++      {0x20, kUser, "\\Local Settings\\Temporary Internet Files"},
++      {0x21, kUser, "\\Cookies"},
++      {0x22, kUser, "\\Local Settings\\History"},
++      {0x23, kAll, "\\Application Data"},
++      {0x24, kWindows, ""},
++      {0x25, kWindows, "\\system32"},
++      {0x26, kPrograms, ""},
++      {0x27, kUser, "\\My Documents\\My Pictures"},
++      {0x28, kUser, ""},
++      {0x2B, kPrograms, "\\Common Files"},
++      {0x2D, kAll, "\\Templates"},
++      {0x2E, kAll, "\\Documents"},
++      {0x2F, kAll, "\\Start Menu\\Programs\\Administrative Tools"},
++      {0x30, kUser, "\\Start Menu\\Programs\\Administrative Tools"},
++      {0x35, kAll, "\\Documents\\My Music"},
++      {0x36, kAll, "\\Documents\\My Pictures"},
++      {0x37, kAll, "\\Documents\\My Videos"},
++      {0x38, kWindows, "\\Resources"},
++  };
++  for (const Folder& f : kFolders)
++    if (f.id == id) return std::string(kRoots[f.root]) + f.tail;
++  return {};
++}
++
++constexpr uint32_t kCsidlDontVerify = 0x4000, kCsidlCreate = 0x8000;
++constexpr uint32_t kFolderMissing = 0x80070002;  // ERROR_FILE_NOT_FOUND
++
++bool IsHostDir(const std::string& guest_path) {
++  struct stat st;
++  return stat(HostPath(guest_path).c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+ }
+ 
+-uint32_t GetFolderPathA(Ctx& c) {
+-  uint32_t csidl = Arg(c, 1), out = Arg(c, 4);
+-  std::string p = FolderFor(csidl);
++// The folder of a CSIDL with its flags, as SHGetFolderPath reports it:
++// S_OK and *path, or an HRESULT and an empty *path. Every profile folder
++// exists when first asked for (Windows makes them with the profile); one
++// removed after that is reported missing until a caller asks to create it.
++uint32_t QueryFolder(uint32_t csidl, std::string* path) {
++  static std::mutex mu;
++  static std::set<uint32_t> seeded;
++  path->clear();
++  const std::string p = FolderFor(csidl & 0xFF);
+   if (p.empty()) {
+-    WarnF("SHGetFolderPathA(CSIDL %X): unknown folder\n", csidl);
++    WarnF("shell folder CSIDL %X: no file system folder\n", csidl & 0xFF);
+     return win32::kEInvalidArg;
+   }
+-  // Create it on the host either way: Windows has these folders.
+-  MakeDirs(HostPath(p));
++  std::lock_guard<std::mutex> l(mu);
++  if (seeded.insert(csidl & 0xFF).second || (csidl & kCsidlCreate))
++    MakeDirs(HostPath(p, PathAccess::kWrite));
++  if (!IsHostDir(p) && !(csidl & kCsidlDontVerify)) return kFolderMissing;
++  *path = p;
++  return 0;
++}
++
++// Writes the folder to a MAX_PATH ANSI buffer (empty on failure).
++uint32_t GetFolderA(uint32_t csidl, uint32_t out) {
++  if (!out) return win32::kEInvalidArg;
++  std::string p;
++  const uint32_t hr = QueryFolder(csidl, &p);
+   PutStr(out, p);
+-  return 0;  // S_OK
++  return hr;
+ }
+ 
+ // shfolder.dll is the redistributable for systems before Windows 2000;
+ // later games import the same function from shell32.
+ HLE_NAMED("shfolder.dll", "SHGetFolderPathA", ShfolderGetFolderPathA, 5) {
+-  return GetFolderPathA(c);
++  return GetFolderA(Arg(c, 1), Arg(c, 4));
+ }
+ HLE_NAMED("shell32.dll", "SHGetFolderPathA", Shell32GetFolderPathA, 5) {
+-  return GetFolderPathA(c);
++  return GetFolderA(Arg(c, 1), Arg(c, 4));
++}
++
++// SHGetSpecialFolderPathA(hwnd, path, csidl, create): BOOL.
++HLE("shell32.dll", SHGetSpecialFolderPathA, 4) {
++  const uint32_t create = Arg(c, 3) ? kCsidlCreate : 0;
++  return GetFolderA(Arg(c, 2) | create, Arg(c, 1)) == 0;
+ }
+ 
+ HLE("shfolder.dll", SHGetFolderPathW, 5) {
+-  uint32_t csidl = Arg(c, 1), out = Arg(c, 4);
+-  std::string p = FolderFor(csidl);
+-  if (p.empty()) {
+-    WarnF("SHGetFolderPathW(CSIDL %X): unknown folder\n", csidl);
+-    return win32::kEInvalidArg;
+-  }
+-  MakeDirs(HostPath(p));
++  uint32_t out = Arg(c, 4);
++  if (!out) return win32::kEInvalidArg;
++  std::string p;
++  const uint32_t hr = QueryFolder(Arg(c, 1), &p);
+   PutWStr(out, p);
+-  return 0;
++  return hr;
+ }
+ 
+ // SHGetKnownFolderPath(id, flags, token, &path): Vista and later, so the

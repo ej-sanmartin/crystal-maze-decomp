@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 01:48:53 -0500
+Subject: [PATCH] winmm: timeGetDevCaps
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ src/runtime/hle/kernel32.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/runtime/hle/kernel32.cpp b/src/runtime/hle/kernel32.cpp
+index 222671f..bf57c29 100644
+--- a/src/runtime/hle/kernel32.cpp
++++ b/src/runtime/hle/kernel32.cpp
+@@ -1087,6 +1087,13 @@ HLE("kernel32.dll", GetTimeZoneInformation, 1) {
+ 
+ HLE("winmm.dll", timeGetTime, 0) { return TickCount(); }
+ // The host timer is always fine-grained; nothing to change.
++// (TIMECAPS*, size): the periods timeSetEvent and timeBeginPeriod accept.
++HLE("winmm.dll", timeGetDevCaps, 2) {
++  if (!Arg(c, 0) || Arg(c, 1) < 8) return 97;  // TIMERR_NOCANDO
++  Wr32(Arg(c, 0), 1);
++  Wr32(Arg(c, 0) + 4, 0xFFFF);
++  return 0;
++}
+ HLE("winmm.dll", timeBeginPeriod, 1) { return Arg(c, 0) ? 0 : 97; }  // TIMERR_NOCANDO
+ HLE("winmm.dll", timeEndPeriod, 1) { return Arg(c, 0) ? 0 : 97; }
+ 

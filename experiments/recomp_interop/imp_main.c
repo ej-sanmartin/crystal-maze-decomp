@@ -56,6 +56,7 @@ typedef int32_t (*fn1)(int32_t);
 void run_com(void);
 void run_fail(void);
 void run_win(void);
+void run_shell(void);
 void run_dd1(void);
 void run_sync(void);
 void run_inp(void);
@@ -183,6 +184,7 @@ void interop_start(void) {
   if (imp || !(fu || fd || fv || com || dd1 || sync || inp || integ)) {
     run_imp();
     run_win();
+  run_shell();
   }
   if (inp) run_inp();
   if (integ) run_integ();

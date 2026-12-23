@@ -90,9 +90,11 @@ def main():
                             os.path.join(HERE, "grp_tlb.c"),
                             os.path.join(HERE, "grp_fail.c"),
                             os.path.join(HERE, "grp_win.c"),
+                            os.path.join(HERE, "grp_shell.c"),
                             os.path.join(fx.HERE, "rt.c"), *libs, "-o", exe,
                             "-nostdlib", "-lkernel32",
                             "-lole32", "-ladvapi32", "-luser32", "-lddraw", "-ldinput",
+                            "-lshell32", "-lwinmm",
                             "-Wl,--entry=interop_start", "-Wl,--subsystem,console",
                             "-Wl,--no-dynamicbase", "-Wl,--image-base=0x400000"])
   fx.strip_relocs(exe)

@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 01:31:08 -0500
+Subject: [PATCH] kernel32: GetPrivateProfileSectionNamesA; trim section names
+
+Section names keep no spaces inside their brackets, as Windows reads them.
+A one-byte list buffer gets its terminator.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ src/runtime/hle/generic_api.cpp | 28 +++++++++++++++++++++-------
+ 1 file changed, 21 insertions(+), 7 deletions(-)
+
+diff --git a/src/runtime/hle/generic_api.cpp b/src/runtime/hle/generic_api.cpp
+index 7a16614..c5a00c7 100644
+--- a/src/runtime/hle/generic_api.cpp
++++ b/src/runtime/hle/generic_api.cpp
+@@ -48,7 +48,7 @@ std::vector<std::string> ReadLines(const std::string& host) {
+ std::string SectionOf(const std::string& line) {
+   std::string t = Trim(line);
+   return t.size() > 1 && t[0] == '[' && t.find(']') != std::string::npos
+-             ? t.substr(1, t.find(']') - 1) : std::string();
++             ? Trim(t.substr(1, t.find(']') - 1)) : std::string();
+ }
+ 
+ // Key of a "key=value" line ("" for comments and other lines).
+@@ -86,7 +86,11 @@ uint32_t PutProfile(uint32_t buf, uint32_t cap, const std::vector<std::string>&
+   std::string out;
+   for (const auto& s : v) out += s + (list ? std::string(1, '\0') : "");
+   if (!list && !v.empty()) out = v[0];
+-  if (cap < (list ? 2u : 1u)) return 0;
++  if (!cap) return 0;
++  if (list && cap == 1) {
++    GPtr(buf)[0] = 0;
++    return 0;
++  }
+   size_t room = cap - (list ? 2 : 1);
+   if (out.size() > room) out.resize(room);
+   std::memcpy(GPtr(buf), out.data(), out.size());
+@@ -95,17 +99,27 @@ uint32_t PutProfile(uint32_t buf, uint32_t cap, const std::vector<std::string>&
+   return uint32_t(out.size());
+ }
+ 
++std::vector<std::string> SectionNames(const std::vector<std::string>& lines) {
++  std::vector<std::string> names;
++  for (const auto& l : lines)
++    if (!SectionOf(l).empty()) names.push_back(SectionOf(l));
++  return names;
++}
++
++// (buf, size, file)
++HLE("kernel32.dll", GetPrivateProfileSectionNamesA, 3) {
++  std::vector<std::string> lines = ReadLines(HostPath(IniPath(Arg(c, 2))));
++  return PutProfile(Arg(c, 0), Arg(c, 1), SectionNames(lines), true);
++}
++
+ // (app, key, default, buf, size, file)
+ HLE("kernel32.dll", GetPrivateProfileStringA, 6) {
+   std::vector<std::string> lines = ReadLines(HostPath(IniPath(Arg(c, 5))));
+   uint32_t buf = Arg(c, 3), cap = Arg(c, 4);
+   std::string def = Arg(c, 2) ? GStr(Arg(c, 2)) : "";
+   std::vector<std::string> found;
+-  if (!Arg(c, 0)) {  // all section names
+-    for (const auto& l : lines)
+-      if (!SectionOf(l).empty()) found.push_back(SectionOf(l));
+-    return PutProfile(buf, cap, found, true);
+-  }
++  if (!Arg(c, 0))  // all section names
++    return PutProfile(buf, cap, SectionNames(lines), true);
+   size_t first, last;
+   bool have = FindSection(lines, GStr(Arg(c, 0)), &first, &last);
+   if (!Arg(c, 1)) {  // all keys of the section

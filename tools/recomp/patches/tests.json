@@ -306,6 +306,24 @@
       "suite": "interop",
       "kernels": "win_thunk_.*",
       "min": 2
+    },
+    {
+      "match": "XP-special-folders",
+      "suite": "interop",
+      "kernels": "shell_(?!ini).*",
+      "min": 30
+    },
+    {
+      "match": "GetPrivateProfileSectionNamesA",
+      "suite": "interop",
+      "kernels": "shell_ini_.*",
+      "min": 12
+    },
+    {
+      "match": "timeGetDevCaps",
+      "suite": "interop",
+      "kernels": "sync_timecaps.*",
+      "min": 7
     }
   ]
 }

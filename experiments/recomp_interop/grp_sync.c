@@ -6,6 +6,7 @@
 // are diffed against Wine's. Original code.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <mmsystem.h>
 #include "../recomp_synth/emit.h"
 
 #define WM_SENDN (WM_USER + 1)
@@ -124,7 +125,20 @@ static void run_events(void) {
   emit("sync_thread_exit_code", 0, GetExitCodeThread(th, &code) | (uint64_t)code << 8, 16);
 }
 
+// The multimedia timer's limits, as an engine asks before using it.
+static void timer_caps(void) {
+  TIMECAPS caps = {0xAAAA, 0xAAAA};
+  emit("sync_timecaps", 0, timeGetDevCaps(&caps, sizeof caps), 8);
+  emit("sync_timecaps_min", 0, caps.wPeriodMin, 8);
+  emit("sync_timecaps_max", 0, caps.wPeriodMax, 8);
+  emit("sync_timecaps_short", 0, timeGetDevCaps(&caps, sizeof caps - 1), 8);
+  emit("sync_timecaps_null", 0, timeGetDevCaps(0, sizeof caps), 8);
+  emit("sync_timecaps_begin", 0, timeBeginPeriod(caps.wPeriodMin), 8);
+  emit("sync_timecaps_end", 0, timeEndPeriod(caps.wPeriodMin), 8);
+}
+
 void run_sync(void) {
+  timer_caps();
   run_critsect();
   run_events();
 
