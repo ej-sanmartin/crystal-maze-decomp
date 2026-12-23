@@ -252,6 +252,12 @@
       "suite": "failcases",
       "kernels": "fail_hang_typelib",
       "min": 1
+    },
+    {
+      "match": "bind-imports-between-lifted",
+      "suite": "failcases",
+      "kernels": "fail_ghost",
+      "min": 1
     }
   ]
 }

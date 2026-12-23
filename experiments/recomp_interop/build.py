@@ -28,6 +28,8 @@ DLLS = {
     "idep_b": ("MOD_B", "0x10100000", []),
     "idep_a": ("MOD_A", "0x10000000", ["idep_b"]),
     "ifail": ("MOD_FAIL", "0x10300000", ["idep_b"]),
+    # Imports a name idep_b does not export; loaded only by fail_ghost.
+    "ighost": ("MOD_GHOST", "0x10500000", ["ghost"]),
 }
 # The COM server is built from its own source, with oleaut32 by ordinal.
 ISRV_LIBS = ["-lole32", "-ladvapi32", os.path.join(HERE, "isrv.def")]
@@ -48,6 +50,7 @@ def def_lib(out, name, deffile):
 def main():
   os.makedirs(OUT, exist_ok=True)
   fx.OUT = OUT
+  def_lib(OUT, "ghost", "ghost.def")
   for name, (define, base, deps) in DLLS.items():
     fx.run(fx.ZIG + fx.X86 + [f"-D{define}", os.path.join(HERE, "imod.c"),
                               os.path.join(fx.HERE, "rt.c"), "-o",

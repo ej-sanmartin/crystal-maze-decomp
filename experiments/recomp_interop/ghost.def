@@ -1,0 +1,3 @@
+LIBRARY idep_b.dll
+EXPORTS
+b_ghost

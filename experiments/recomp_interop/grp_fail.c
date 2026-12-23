@@ -61,6 +61,13 @@ static void fail_com(void) {
   ExitProcess(3);
 }
 
+// Loads a DLL whose import cannot be resolved, then calls through it.
+static void fail_ghost(void) {
+  void* m = LoadLibraryA("ighost.dll");
+  emit("fail_ghost_loaded", 0, m != 0, 1);
+  ((void (*)(void))GetProcAddress(m, "g_call"))();
+}
+
 // Runs the failure named on the command line, if any.
 void run_fail(void) {
   static const struct {
@@ -72,6 +79,7 @@ void run_fail(void) {
       {" fail_hang_event", "fail_hang_event_before", hang_event},
       {" fail_hang_typelib", "fail_hang_typelib_before", hang_typelib},
       {" fail_com", "fail_com_before", fail_com},
+      {" fail_ghost", "fail_ghost_before", fail_ghost},
   };
   for (unsigned i = 0; i < sizeof kCases / sizeof kCases[0]; i++) {
     if (!has_arg(kCases[i].token)) continue;

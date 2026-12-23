@@ -18,8 +18,8 @@
 //   fail_hang_init  idep_a's DllMain never returns (watchdog stage dump).
 //   fail_hang_wait  every thread waits forever (watchdog deadlock dump).
 //   fail_assert  msvcrt _assert: fatal and named (no abort, no message box).
-//   fail_hang_pump, fail_hang_event, fail_hang_typelib, fail_com  start-up
-//                failures (grp_fail.c).
+//   fail_hang_pump, fail_hang_event, fail_hang_typelib, fail_com, fail_ghost
+//                start-up and loader failures (grp_fail.c).
 //   crt_exit     registers three _onexit functions and calls exit(5); the
 //                functions must run newest first (native-only check).
 // The fail_* groups end the process on purpose and are checked by

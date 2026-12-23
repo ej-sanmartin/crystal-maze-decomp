@@ -36,6 +36,11 @@ CASES = {
     # A failed COM activation, then an exit before anything is presented.
     "fail_com": ("fail_com", ["no in-process server registered",
                               "ExitProcess(3, before the first presented"], {}),
+    # An unresolved import between lifted DLLs warns at load and fails only
+    # when it is called.
+    "fail_ghost": ("fail_ghost", [
+        "loader: ighost.dll imports idep_b.dll!b_ghost", "fail_ghost_loaded",
+        "loader.entry_point_not_found"], {}),
     # The host graphics device cannot be created.
     "fail_gfx": ("dd1", ["SDL_CreateGPUDevice", "cannot create the graphics"],
                  {"SDL_GPU_DRIVER": "none"}),
@@ -55,7 +60,8 @@ def run_case(token, texts, extra):
   r = subprocess.run(command(token), env=env, capture_output=True, text=True,
                      timeout=120)
   before = not token.startswith("fail_") or f"{token}_before" in r.stdout
-  missing = [t for t in texts if t not in r.stderr]
+  both = r.stderr + r.stdout
+  missing = [t for t in texts if t not in both]
   return r.returncode != 0 and before and not missing, (
       f"exit {r.returncode}, record before failure: {before}, "
       f"report lacks {missing}")

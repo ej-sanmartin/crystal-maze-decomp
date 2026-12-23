@@ -48,6 +48,15 @@ int WINAPI_ mod_entry(void* h, uint32_t reason, void* r) {
   }
   return 1;
 }
+#elif defined(MOD_GHOST)
+// Imports a function idep_b does not export (failcases.py fail_ghost): the
+// load must succeed, and only the call may fail.
+IMPORT void b_ghost(void);
+EXPORT void g_call(void) { b_ghost(); }
+int WINAPI_ mod_entry(void* h, uint32_t reason, void* r) {
+  (void)h; (void)reason; (void)r;
+  return 1;
+}
 #else  // MOD_FAIL
 int WINAPI_ mod_entry(void* h, uint32_t reason, void* r) {
   (void)h; (void)r;
