@@ -59,6 +59,7 @@ void run_audio(void) {
   DWORD st = 0;
   IDirectSoundBuffer_GetStatus(buf, &st);
   emit("audio_status_idle_playing", 0, (st & DSBSTATUS_PLAYING) != 0, 2);
+  IDirectSoundBuffer_SetVolume(buf, DSBVOLUME_MIN);  // tests stay silent
   emit("audio_play", 0, (uint32_t)IDirectSoundBuffer_Play(buf, 0, 0, DSBPLAY_LOOPING), 8);
   IDirectSoundBuffer_GetStatus(buf, &st);
   emit("audio_status_playing", 0, (st & DSBSTATUS_PLAYING) != 0, 2);

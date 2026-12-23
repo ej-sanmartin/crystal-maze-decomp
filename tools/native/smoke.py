@@ -22,7 +22,8 @@ INTEG_REFERENCE = os.path.join(ROOT, "tests/references/interop.txt")
 
 
 def run(exe, args, logs, env=None, timeout=120):
-  e = dict(os.environ, **(env or {}))
+  # A test run must not be audible; the demo plays a looping chord.
+  e = dict(os.environ, SDL_AUDIO_DRIVER="dummy", **(env or {}))
   return subprocess.run([exe, "--log-dir", logs] + args, capture_output=True,
                         text=True, timeout=timeout, env=e)
 

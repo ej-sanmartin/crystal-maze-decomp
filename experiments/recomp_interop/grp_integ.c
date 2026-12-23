@@ -124,8 +124,7 @@ static IDirectSoundBuffer* start_audio(LPDIRECTSOUND* ds_out) {
   emit("integ_audio_create", 0, U(hr), 8);
   if (FAILED(hr)) return 0;
   emit("integ_audio_coop", 0, U(IDirectSound_SetCooperativeLevel(ds, g_wnd, DSSCL_PRIORITY)), 8);
-  static int16_t tone[22050];
-  for (int i = 0; i < 22050; i++) tone[i] = ((i / 25) & 1) ? 6000 : -6000;  // ~440 Hz square
+  static int16_t tone[22050];  // silence: a test must not be audible
   WAVEFORMATEX wf = {WAVE_FORMAT_PCM, 1, 22050, 44100, 2, 16, 0};
   DSBUFFERDESC bd;
   zero(&bd, sizeof bd);
