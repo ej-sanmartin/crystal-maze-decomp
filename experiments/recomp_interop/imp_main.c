@@ -58,6 +58,7 @@ void run_fail(void);
 void run_win(void);
 void run_shell(void);
 void run_dd1(void);
+void run_dd_child(void);
 void run_sync(void);
 void run_inp(void);
 void run_integ_init(void);
@@ -180,11 +181,14 @@ void interop_start(void) {
             integ = has_arg(" integ");
   if (integ) run_integ_init();
   if (com || integ) run_com();
-  if (dd1) run_dd1();
+  if (dd1) {
+    run_dd_child();  // before any other DirectDraw use creates the device
+    run_dd1();
+  }
   if (imp || !(fu || fd || fv || com || dd1 || sync || inp || integ)) {
     run_imp();
     run_win();
-  run_shell();
+    run_shell();
   }
   if (inp) run_inp();
   if (integ) run_integ();

@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 13:25:32 -0500
+Subject: [PATCH] lifter: jump tables bounded by push imm; pop reg
+
+---
+ tools/lifter/function.cpp | 36 +++++++++++++++++++++++++++++++++---
+ 1 file changed, 33 insertions(+), 3 deletions(-)
+
+diff --git a/tools/lifter/function.cpp b/tools/lifter/function.cpp
+index de4c443..9ee3944 100644
+--- a/tools/lifter/function.cpp
++++ b/tools/lifter/function.cpp
+@@ -300,6 +300,30 @@ bool RecoverJumpTable64(const Program& p, const Function& f, const Insn& jmp,
+   return unbounded();
+ }
+ 
++// The constant straight-line code before `in` leaves in `r`, loaded with
++// `mov r, imm` or MSVC's shorter `push imm; pop r`.
++bool ConstantBefore(const Function& f, const Insn* in, ZydisRegister r,
++                    uint64_t* value) {
++  for (int steps = 0; steps < 16; steps++) {
++    in = Before(f, in->va);
++    if (!in || in->d.meta.branch_type != ZYDIS_BRANCH_TYPE_NONE) return false;
++    if (!WritesReg(*in, r)) continue;
++    const Insn* source = in;
++    int operand = 1;
++    if (in->d.mnemonic == ZYDIS_MNEMONIC_POP) {
++      source = Before(f, in->va);
++      operand = 0;
++      if (!source || source->d.mnemonic != ZYDIS_MNEMONIC_PUSH) return false;
++    } else if (in->d.mnemonic != ZYDIS_MNEMONIC_MOV) {
++      return false;
++    }
++    if (source->ops[operand].type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
++    *value = source->ops[operand].imm.value.u;
++    return true;
++  }
++  return false;
++}
++
+ }  // namespace
+ 
+ bool RecoverJumpTable(const Program& p, const Function& f, const Insn& jmp,
+@@ -350,10 +374,16 @@ bool RecoverJumpTable(const Program& p, const Function& f, const Insn& jmp,
+       continue;
+     }
+     if (in->d.mnemonic != ZYDIS_MNEMONIC_CMP ||
+-        o0.type != ZYDIS_OPERAND_TYPE_REGISTER || Full(o0.reg.value) != Full(r) ||
+-        o1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE || o1.imm.value.u >= 4096)
++        o0.type != ZYDIS_OPERAND_TYPE_REGISTER || Full(o0.reg.value) != Full(r))
+       return false;
+-    uint32_t cases = static_cast<uint32_t>(o1.imm.value.u) + 1;
++    uint64_t bound = o1.imm.value.u;
++    if (o1.type == ZYDIS_OPERAND_TYPE_REGISTER) {
++      if (!ConstantBefore(f, in, Full(o1.reg.value), &bound)) return false;
++    } else if (o1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE) {
++      return false;
++    }
++    if (bound >= 4096) return false;
++    uint32_t cases = static_cast<uint32_t>(bound) + 1;
+     if (two_level) {
+       // A byte index table picks the entry.
+       if (!in_text(index, cases)) return false;

@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 13:22:57 -0500
+Subject: [PATCH] winmm: no mixer devices
+
+---
+ src/runtime/hle/kernel32.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/runtime/hle/kernel32.cpp b/src/runtime/hle/kernel32.cpp
+index b3810bc..9135ac5 100644
+--- a/src/runtime/hle/kernel32.cpp
++++ b/src/runtime/hle/kernel32.cpp
+@@ -1113,6 +1113,8 @@ HLE("winmm.dll", midiInOpen, 5) { return 2; }
+ HLE("winmm.dll", midiInStart, 1) { return 5; }  // MMSYSERR_INVALHANDLE
+ HLE("winmm.dll", midiInStop, 1) { return 5; }
+ HLE("winmm.dll", midiInClose, 1) { return 5; }
++// No volume mixer: the host's volume is never the guest's to read or set.
++HLE("winmm.dll", mixerGetNumDevs, 0) { return 0; }
+ 
+ // A kernel entry on Windows, so a barrier for guests that poll a flag
+ // with Sleep in the loop.

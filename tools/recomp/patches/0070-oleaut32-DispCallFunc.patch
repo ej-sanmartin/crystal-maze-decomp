@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 13:42:32 -0500
+Subject: [PATCH] oleaut32: DispCallFunc
+
+---
+ src/runtime/hle/oleaut32.cpp | 64 ++++++++++++++++++++++++++++++++++++
+ src/runtime/process.cpp      | 50 +++++++++++++++++++---------
+ src/runtime/runtime.h        |  3 ++
+ 3 files changed, 101 insertions(+), 16 deletions(-)
+
+diff --git a/src/runtime/hle/oleaut32.cpp b/src/runtime/hle/oleaut32.cpp
+index af15bd3..eefd5cc 100644
+--- a/src/runtime/hle/oleaut32.cpp
++++ b/src/runtime/hle/oleaut32.cpp
+@@ -8,6 +8,9 @@
+ #include "runtime/hle/hle.h"
+ #include "runtime/hle/kernel32_state.h"
+ #include "runtime/log.h"
++#include "runtime/x87.h"
++
++#include <vector>
+ 
+ namespace recomp::hle {
+ namespace {
+@@ -21,6 +24,8 @@ enum Vt : uint16_t {
+   kVtByRef = 0x4000, kVtArray = 0x2000, kVtVector = 0x1000,
+ };
+ constexpr uint32_t kDispEBadVarType = 0x80020008;
++constexpr uint32_t kEInvalidArg = 0x80070057;
++constexpr uint32_t kCcCdecl = 1, kCcStdcall = 4;  // CALLCONV
+ 
+ // Plain data types a VARIANT may hold by value (no ownership).
+ bool IsPlain(uint16_t t) {
+@@ -138,5 +143,64 @@ HLE_NAMED("oleaut32.dll", "#10", VariantCopy, 2) {
+ }
+ static ::recomp::hle::OrdinalName n10{"oleaut32.dll", "VariantCopy", 10};
+ 
++// Appends the stack slots of one argument of type vt held in VARIANT v.
++void PushArgument(std::vector<uint32_t>* args, uint16_t vt, uint32_t v) {
++  switch (vt) {
++    case kVtEmpty:
++      return;
++    case kVtR8: case kVtCy: case kVtDate: case kVtI8: case kVtUi8:
++      args->push_back(Rd32(v + 8));
++      args->push_back(Rd32(v + 12));
++      return;
++    case kVtVariant: case kVtDecimal:  // the whole VARIANT, by value
++      for (int i = 0; i < 16; i += 4) args->push_back(Rd32(v + i));
++      return;
++    case kVtBool:
++      args->push_back(uint32_t(int32_t(int16_t(Rd16(v + 8)))));
++      return;
++  }
++  args->push_back(Rd32(v + 8));
++}
++
++// (pvInstance, oVft, cc, vtReturn, cActuals, prgvt, prgpvarg, pvargResult):
++// calls a method of pvInstance's vtable, or the function at oVft if it is
++// null, with arguments unpacked from VARIANTs. ATL fires events through it.
++HLE_NAMED("oleaut32.dll", "#146", DispCallFunc, 8) {
++  const uint32_t obj = Arg(c, 0), ovft = Arg(c, 1), cc = Arg(c, 2);
++  const uint16_t result_vt = uint16_t(Arg(c, 3));
++  const uint32_t n = Arg(c, 4), types = Arg(c, 5), values = Arg(c, 6);
++  const uint32_t result = Arg(c, 7);
++  if (cc != kCcStdcall && cc != kCcCdecl) return kEInvalidArg;
++  const uint32_t func = obj ? Rd32(Rd32(obj) + (ovft & ~3u)) : ovft;
++  if (!result && result_vt != kVtEmpty) return kEInvalidArg;
++  if (result_vt == kVtVariant || result_vt == kVtDecimal)
++    FatalF("DispCallFunc returning a VARIANT or DECIMAL is not modelled");
++  std::vector<uint32_t> args;
++  if (obj) args.push_back(obj);
++  for (uint32_t i = 0; i < n; i++)
++    PushArgument(&args, Rd16(types + 2 * i), Rd32(values + 4 * i));
++  const uint32_t eax = CallGuestArgs(c, func, args);
++  if (result_vt == kVtEmpty) {
++    if (result) Wr16(result, kVtEmpty);
++    return 0;
++  }
++  if (result_vt == kVtR4 || result_vt == kVtR8 || result_vt == kVtDate) {
++    if (result_vt == kVtR4) {
++      Wr32(result + 8, x87::StoreF32(c.fpu));
++    } else {
++      const uint64_t d = x87::StoreF64(c.fpu);
++      std::memcpy(GPtr(result + 8), &d, 8);
++    }
++    x87::Pop(c.fpu);
++  } else {
++    Wr32(result + 8, eax);
++    if (result_vt == kVtI8 || result_vt == kVtUi8 || result_vt == kVtCy)
++      Wr32(result + 12, c.edx);
++  }
++  Wr16(result, result_vt);
++  return 0;
++}
++static ::recomp::hle::OrdinalName n146{"oleaut32.dll", "DispCallFunc", 146};
++
+ }  // namespace
+ }  // namespace recomp::hle
+diff --git a/src/runtime/process.cpp b/src/runtime/process.cpp
+index 3f78903..5cc35b6 100644
+--- a/src/runtime/process.cpp
++++ b/src/runtime/process.cpp
+@@ -118,13 +118,40 @@ void PutWStr(gaddr va, const std::string& s) {
+   for (size_t i = 0; i <= s.size(); i++) Wr16(va + 2 * i, uint8_t(s.c_str()[i]));
+ }
+ 
++namespace {
++
++// The 32-bit half of CallGuest and CallGuestArgs: pushes [first, last) right
++// to left, calls va and returns eax.
++template <typename It>
++uint32_t Call32(Ctx& c, gaddr va, It first, It last) {
++  uint32_t saved = c.esp;
++  while (last != first) {
++    c.esp -= 4;
++    Wr32(c.esp, uint32_t(*--last));
++  }
++  c.esp -= 4;
++  Wr32(c.esp, kReturnToHost);
++  Dispatch(c, uint32_t(va), kReturnToHost);
++  c.esp = saved;  // stdcall callees popped their args, cdecl didn't
++  return c.eax;
++}
++
++// Guest code runs below this: faults are guest access violations again.
++struct GuestDepth {
++  int saved = hle::t_hle_depth;
++  GuestDepth() { hle::t_hle_depth = 0; }
++  ~GuestDepth() { hle::t_hle_depth = saved; }
++};
++
++}  // namespace
++
++uint32_t CallGuestArgs(Ctx& c, gaddr va, const std::vector<uint32_t>& args) {
++  GuestDepth guard;
++  return Call32(c, va, args.begin(), args.end());
++}
++
+ uint64_t CallGuest(Ctx& c, gaddr va, std::initializer_list<uint64_t> args) {
+-  // Guest code runs here: faults are guest access violations again.
+-  struct DepthGuard {
+-    int saved = hle::t_hle_depth;
+-    DepthGuard() { hle::t_hle_depth = 0; }
+-    ~DepthGuard() { hle::t_hle_depth = saved; }
+-  } guard;
++  GuestDepth guard;
+   if (g_proc->x64) {
+     // Win64: the callee finds its stack arguments above the return
+     // address and 32 bytes of shadow space (homes for rcx..r9), and rsp
+@@ -145,16 +172,7 @@ uint64_t CallGuest(Ctx& c, gaddr va, std::initializer_list<uint64_t> args) {
+     c.rsp = saved;
+     return c.rax;
+   }
+-  uint32_t saved = c.esp;
+-  for (auto it = std::rbegin(args); it != std::rend(args); ++it) {
+-    c.esp -= 4;
+-    Wr32(c.esp, uint32_t(*it));
+-  }
+-  c.esp -= 4;
+-  Wr32(c.esp, kReturnToHost);
+-  Dispatch(c, uint32_t(va), kReturnToHost);
+-  c.esp = saved;  // stdcall callees popped their args, cdecl didn't
+-  return c.eax;
++  return Call32(c, va, args.begin(), args.end());
+ }
+ 
+ // The thread's TEB and TLS array, in the layout of the process's mode.
+diff --git a/src/runtime/runtime.h b/src/runtime/runtime.h
+index 7149d71..226f70b 100644
+--- a/src/runtime/runtime.h
++++ b/src/runtime/runtime.h
+@@ -180,6 +180,9 @@ void MapModule(Module& m);
+ // x64 processes the Win64 convention: rcx, rdx, r8, r9, then the stack
+ // above 32 bytes of shadow space; returns rax.
+ uint64_t CallGuest(Ctx& c, gaddr va, std::initializer_list<uint64_t> args);
++// The same for 32-bit guests with an argument count known only at run time:
++// each element is one stack slot.
++uint32_t CallGuestArgs(Ctx& c, gaddr va, const std::vector<uint32_t>& args);
+ 
+ // Dispatch for x64 guests (lifted.h declares it to x64 lifted code only).
+ void Dispatch(Ctx& c, uint64_t target, uint64_t va);

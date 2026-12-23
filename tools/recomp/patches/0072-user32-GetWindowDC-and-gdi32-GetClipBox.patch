@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 13:54:08 -0500
+Subject: [PATCH] user32: GetWindowDC and gdi32 GetClipBox
+
+---
+ src/runtime/hle/user32_window.cpp | 31 +++++++++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/src/runtime/hle/user32_window.cpp b/src/runtime/hle/user32_window.cpp
+index 1a29237..063aff8 100644
+--- a/src/runtime/hle/user32_window.cpp
++++ b/src/runtime/hle/user32_window.cpp
+@@ -2595,6 +2595,37 @@ HLE("user32.dll", ChangeDisplaySettingsA, 2) {
+ // screen DC (GetDC(NULL)) is a constant.
+ HLE("user32.dll", GetDC, 1) { return DcForWindow(Arg(c, 0)); }
+ HLE("user32.dll", ReleaseDC, 2) { return 1; }
++// A window's DC and its client area's DC are the same here: nothing draws
++// a non-client area.
++HLE("user32.dll", GetWindowDC, 1) { return DcForWindow(Arg(c, 0)); }
++
++// (hdc, rect): the box of the DC's visible region. NULLREGION for a hidden
++// or minimized window, else SIMPLEREGION (overlap by other windows is not
++// modelled); ERROR for a DC that is no window's or the screen's.
++HLE("gdi32.dll", GetClipBox, 2) {
++  constexpr uint32_t kError = 0, kNullRegion = 1, kSimpleRegion = 2;
++  const uint32_t dc = Arg(c, 0), rect = Arg(c, 1);
++  int w = 0, h = 0;
++  if (dc == DcForWindow(0)) {
++    w = g_display_w;
++    h = g_display_h;
++  } else {
++    std::lock_guard<std::recursive_mutex> l(g_mu);
++    Window* win = Win(WindowForDc(dc));
++    if (!win) return kError;
++    bool shown = true;
++    for (Window* p = win; p; p = Win(p->parent)) {
++      shown = shown && p->visible && !p->minimized;
++      if (!(p->style & WS_CHILD)) break;
++    }
++    if (shown) ClientSize(*win, &w, &h);
++  }
++  Wr32(rect, 0);
++  Wr32(rect + 4, 0);
++  Wr32(rect + 8, uint32_t(w));
++  Wr32(rect + 12, uint32_t(h));
++  return w && h ? kSimpleRegion : kNullRegion;
++}
+ HLE("user32.dll", BeginPaint, 2) {
+   uint32_t ps = Arg(c, 1), dc = DcForWindow(Arg(c, 0));
+   std::memset(GPtr(ps), 0, 64);

@@ -1,0 +1,341 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 01:55:09 -0500
+Subject: [PATCH] version.dll: read the version resource of any PE file
+
+---
+ CMakeLists.txt                    |   1 +
+ src/runtime/hle/kernel32.cpp      |   1 +
+ src/runtime/hle/kernel32_misc.cpp | 106 +-----------------
+ src/runtime/hle/version.cpp       | 177 ++++++++++++++++++++++++++++++
+ 4 files changed, 180 insertions(+), 105 deletions(-)
+ create mode 100644 src/runtime/hle/version.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 20de702..5f7e830 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -111,6 +111,7 @@ add_library(recomp_runtime SHARED
+   src/runtime/hle/crt_stdio.cpp
+   src/runtime/hle/crt_scanf.cpp
+   src/runtime/hle/kernel32_misc.cpp
++  src/runtime/hle/version.cpp
+   src/runtime/hle/advapi32.cpp
+   src/runtime/hle/registry.cpp
+   src/runtime/hle/ole32.cpp
+diff --git a/src/runtime/hle/kernel32.cpp b/src/runtime/hle/kernel32.cpp
+index bf57c29..5a193f6 100644
+--- a/src/runtime/hle/kernel32.cpp
++++ b/src/runtime/hle/kernel32.cpp
+@@ -213,6 +213,7 @@ HLE64("kernel32.dll", GetModuleFileNameA, 3) {
+     }
+     path = GuestGameDir() + "\\" +
+            Game().lifted_dlls[size_t(m - g_proc->modules.data())].name;
++    std::replace(path.begin(), path.end(), '/', '\\');
+   }
+   if (!size) return 0;
+   std::string s = path.substr(0, size - 1);
+diff --git a/src/runtime/hle/kernel32_misc.cpp b/src/runtime/hle/kernel32_misc.cpp
+index 0c91d59..573087b 100644
+--- a/src/runtime/hle/kernel32_misc.cpp
++++ b/src/runtime/hle/kernel32_misc.cpp
+@@ -1,6 +1,5 @@
+ // kernel32: resources, time conversion/formatting, strings, and the odds
+-// and ends (console title, FormatMessage, CreateProcess); version.dll
+-// (version resources).
++// and ends (console title, FormatMessage, CreateProcess).
+ 
+ #include <cstring>
+ #include <ctime>
+@@ -333,108 +332,5 @@ HLE64("kernel32.dll", DebugBreak, 0) {
+   FatalF("DebugBreak() called from %08llX", (unsigned long long)RdPtr(c.rsp));
+ }
+ 
+-// ---- version.dll ------------------------------------------------------------
+-// Only the game's own EXE has version info we can serve; it comes straight
+-// from the mapped .rsrc section.
+-
+-// Finds the first RT_VERSION resource in the mapped image. Returns its
+-// guest VA and size.
+-bool FindVersionResource(uint32_t* va, uint32_t* size) {
+-  uint32_t e = FindResourceImpl("#16", "", 0);  // RT_VERSION, first name/lang
+-  if (!e) return false;
+-  *va = g_proc->img.image_base + Rd32(e);
+-  *size = Rd32(e + 4);
+-  return true;
+-}
+-
+-bool IsOwnExe(const std::string& path) {
+-  std::string l = Lower(path), exe = Lower(Game().exe_name);
+-  size_t slash = l.find_last_of("\\/");
+-  return l.substr(slash == std::string::npos ? 0 : slash + 1) == exe;
+-}
+-
+-HLE("version.dll", GetFileVersionInfoSizeA, 2) {
+-  uint32_t va, size;
+-  if (Arg(c, 1)) Wr32(Arg(c, 1), 0);
+-  if (!IsOwnExe(GStr(Arg(c, 0))) || !FindVersionResource(&va, &size)) {
+-    SetLastError(kErrorFileNotFound);
+-    return 0;
+-  }
+-  // Room after the resource for ANSI copies handed out by VerQueryValueA.
+-  return size * 3;
+-}
+-
+-HLE("version.dll", GetFileVersionInfoA, 4) {
+-  uint32_t va, size;
+-  uint32_t len = Arg(c, 2), buf = Arg(c, 3);
+-  if (!IsOwnExe(GStr(Arg(c, 0))) || !FindVersionResource(&va, &size)) {
+-    SetLastError(kErrorFileNotFound);
+-    return 0;
+-  }
+-  std::memcpy(GPtr(buf), GPtr(va), std::min(len, size));
+-  // Remember where the scratch area starts (stored after the resource).
+-  if (len >= size + 8) Wr32(buf + size, size + 8);
+-  return 1;
+-}
+-
+-// Walks a VS_VERSIONINFO block tree (UTF-16 keys) along a backslash path.
+-bool VersionLookup(uint32_t block, const std::vector<std::string>& path,
+-                   size_t depth, uint32_t* value, uint32_t* vlen, bool* text) {
+-  uint16_t length = Rd16(block), value_len = Rd16(block + 2), type = Rd16(block + 4);
+-  std::u16string key = GWStr(block + 6);
+-  uint32_t p = block + 6 + uint32_t(key.size() + 1) * 2;
+-  p = (p + 3) & ~3u;
+-  if (depth == path.size()) {
+-    *value = p;
+-    *vlen = value_len;
+-    *text = type == 1;
+-    return true;
+-  }
+-  uint32_t child = (p + (type == 1 ? value_len * 2u : value_len) + 3) & ~3u;
+-  uint32_t end = block + length;
+-  while (child < end) {
+-    uint16_t clen = Rd16(child);
+-    if (!clen) break;
+-    if (Lower(Narrow(GWStr(child + 6))) == Lower(path[depth]))
+-      return VersionLookup(child, path, depth + 1, value, vlen, text);
+-    child = (child + clen + 3) & ~3u;
+-  }
+-  return false;
+-}
+-
+-HLE("version.dll", VerQueryValueA, 4) {
+-  uint32_t buf = Arg(c, 0), out_ptr = Arg(c, 2), out_len = Arg(c, 3);
+-  std::string sub = GStr(Arg(c, 1));
+-  std::vector<std::string> path;
+-  std::string cur;
+-  for (char ch : sub) {
+-    if (ch == '\\') {
+-      if (!cur.empty()) path.push_back(cur);
+-      cur.clear();
+-    } else {
+-      cur += ch;
+-    }
+-  }
+-  if (!cur.empty()) path.push_back(cur);
+-  uint32_t value, vlen;
+-  bool text;
+-  if (!VersionLookup(buf, path, 0, &value, &vlen, &text)) return 0;
+-  if (text) {
+-    // Hand out an ANSI copy from the scratch area after the resource.
+-    uint32_t size = Rd16(buf);
+-    uint32_t scratch_off = Rd32(buf + size);
+-    std::string s = Narrow(GWStr(value));
+-    uint32_t dst = buf + scratch_off;
+-    PutStr(dst, s);
+-    Wr32(buf + size, scratch_off + uint32_t(s.size()) + 1);
+-    Wr32(out_ptr, dst);
+-    Wr32(out_len, uint32_t(s.size() + 1));
+-  } else {
+-    Wr32(out_ptr, value);
+-    Wr32(out_len, vlen);
+-  }
+-  return 1;
+-}
+-
+ }  // namespace
+ }  // namespace recomp::hle
+diff --git a/src/runtime/hle/version.cpp b/src/runtime/hle/version.cpp
+new file mode 100644
+index 0000000..af43a93
+--- /dev/null
++++ b/src/runtime/hle/version.cpp
+@@ -0,0 +1,177 @@
++// version.dll: the version resource of any PE file the guest can name. The
++// file is read from disk and parsed here, so it need not be loaded. Records:
++// experiments/recomp_fixtures/grp_version.c, compared with Wine.
++
++#include <algorithm>
++#include <cstring>
++#include <fstream>
++#include <iterator>
++#include <string>
++#include <vector>
++
++#include "runtime/hle/hle.h"
++#include "runtime/hle/kernel32_state.h"
++#include "runtime/hle/win32.h"
++
++namespace recomp::hle {
++namespace {
++
++using namespace win32;
++
++constexpr uint32_t kErrorBadFormat = 11, kErrorNoResources = 1812,
++                   kErrorNoResourceType = 1813;
++constexpr uint32_t kDirectoryBit = 0x80000000, kRtVersion = 16;
++
++// Bounds-checked little-endian reads of a file; 0 past the end.
++struct FileBytes {
++  std::vector<char> data;
++  uint32_t Read(size_t offset, int size) const {
++    uint32_t v = 0;
++    if (offset > data.size() || data.size() - offset < size_t(size)) return 0;
++    std::memcpy(&v, data.data() + offset, size_t(size));
++    return v;
++  }
++};
++
++// The file offset of `rva`, or 0 if no section holds it.
++size_t OffsetOf(const FileBytes& f, size_t sections, uint32_t count,
++                uint32_t rva) {
++  for (uint32_t i = 0; i < count; i++) {
++    const size_t s = sections + 40 * i;
++    const uint32_t va = f.Read(s + 12, 4), raw_size = f.Read(s + 16, 4);
++    if (rva >= va && rva - va < raw_size)
++      return size_t(f.Read(s + 20, 4)) + (rva - va);
++  }
++  return 0;
++}
++
++// The offset field of the entry with id `id` (or, with id 0, of the first
++// entry) of the resource directory at `dir`; 0 if there is none.
++uint32_t Entry(const FileBytes& f, size_t dir, uint32_t id) {
++  const uint32_t count = f.Read(dir + 12, 2) + f.Read(dir + 14, 2);
++  for (uint32_t i = 0; i < count; i++) {
++    const size_t e = dir + 16 + 8 * i;
++    if (!id || f.Read(e, 4) == id) return f.Read(e + 4, 4);
++  }
++  return 0;
++}
++
++// Reads the VS_VERSIONINFO block of the PE file at guest `path` into `out`.
++// Returns 0, or the Win32 error to report.
++uint32_t LoadVersion(const std::string& path, std::vector<char>* out) {
++  std::ifstream in(HostPath(path), std::ios::binary);
++  if (!in) return kErrorFileNotFound;
++  FileBytes f{{std::istreambuf_iterator<char>(in), {}}};
++  const size_t pe = f.Read(0x3C, 4);
++  if (f.Read(0, 2) != 0x5A4D || f.Read(pe, 4) != 0x4550) return kErrorBadFormat;
++  const size_t optional = pe + 24, sections = optional + f.Read(pe + 20, 2);
++  const uint32_t count = f.Read(pe + 6, 2);
++  // Data directory 2 is the resource table (PE32+ has a longer header).
++  const size_t dirs = optional + (f.Read(optional, 2) == 0x20B ? 112 : 96);
++  const uint32_t rva = f.Read(dirs + 16, 4);
++  const size_t root = rva ? OffsetOf(f, sections, count, rva) : 0;
++  if (!root) return kErrorNoResources;
++  uint32_t next = Entry(f, root, kRtVersion);
++  if (!(next & kDirectoryBit)) return kErrorNoResourceType;
++  next = Entry(f, root + (next & ~kDirectoryBit), 0);  // first name
++  if (!(next & kDirectoryBit)) return kErrorNoResourceType;
++  next = Entry(f, root + (next & ~kDirectoryBit), 0);  // first language
++  if (!next || (next & kDirectoryBit)) return kErrorNoResourceType;
++  const size_t start = OffsetOf(f, sections, count, f.Read(root + next, 4));
++  const uint32_t size = f.Read(root + next + 4, 4);
++  if (!start || start > f.data.size() || size > f.data.size() - start ||
++      size < 6 || f.Read(start, 2) > size)
++    return kErrorBadFormat;
++  // wLength: the root block without any padding of the resource.
++  out->assign(f.data.begin() + start,
++              f.data.begin() + start + f.Read(start, 2));
++  return 0;
++}
++
++HLE("version.dll", GetFileVersionInfoSizeA, 2) {
++  if (Arg(c, 1)) Wr32(uint32_t(Arg(c, 1)), 0);
++  std::vector<char> info;
++  if (const uint32_t error = LoadVersion(GStr(Arg(c, 0)), &info)) {
++    SetLastError(error);
++    return 0;
++  }
++  // Room after the block for the ANSI copies VerQueryValueA hands out.
++  return uint32_t(info.size()) * 3;
++}
++
++HLE("version.dll", GetFileVersionInfoA, 4) {
++  const uint32_t len = uint32_t(Arg(c, 2)), buf = uint32_t(Arg(c, 3));
++  std::vector<char> info;
++  if (const uint32_t error = LoadVersion(GStr(Arg(c, 0)), &info)) {
++    SetLastError(error);
++    return 0;
++  }
++  const uint32_t size = uint32_t(info.size());
++  std::memcpy(GPtr(buf), info.data(), std::min(len, size));
++  // Where the scratch area's next free byte is, kept right after the block.
++  if (len >= size + 8) Wr32(buf + size, size + 8);
++  return 1;
++}
++
++// Walks a VS_VERSIONINFO block tree (UTF-16 keys) along a backslash path.
++bool VersionLookup(uint32_t block, const std::vector<std::string>& path,
++                   size_t depth, uint32_t* value, uint32_t* vlen, bool* text) {
++  uint16_t length = Rd16(block), value_len = Rd16(block + 2),
++           type = Rd16(block + 4);
++  std::u16string key = GWStr(block + 6);
++  uint32_t p = block + 6 + uint32_t(key.size() + 1) * 2;
++  p = (p + 3) & ~3u;
++  if (depth == path.size()) {
++    *value = p;
++    *vlen = value_len;
++    *text = type == 1;
++    return true;
++  }
++  uint32_t child = (p + (type == 1 ? value_len * 2u : value_len) + 3) & ~3u;
++  uint32_t end = block + length;
++  while (child < end) {
++    uint16_t clen = Rd16(child);
++    if (!clen) break;
++    if (Lower(Narrow(GWStr(child + 6))) == Lower(path[depth]))
++      return VersionLookup(child, path, depth + 1, value, vlen, text);
++    child = (child + clen + 3) & ~3u;
++  }
++  return false;
++}
++
++HLE("version.dll", VerQueryValueA, 4) {
++  uint32_t buf = Arg(c, 0), out_ptr = Arg(c, 2), out_len = Arg(c, 3);
++  std::string sub = GStr(Arg(c, 1));
++  std::vector<std::string> path;
++  std::string cur;
++  for (char ch : sub) {
++    if (ch == '\\') {
++      if (!cur.empty()) path.push_back(cur);
++      cur.clear();
++    } else {
++      cur += ch;
++    }
++  }
++  if (!cur.empty()) path.push_back(cur);
++  uint32_t value, vlen;
++  bool text;
++  if (!VersionLookup(buf, path, 0, &value, &vlen, &text)) return 0;
++  if (text) {
++    // Hand out an ANSI copy from the scratch area after the block.
++    uint32_t size = Rd16(buf);
++    uint32_t scratch_off = Rd32(buf + size);
++    std::string s = Narrow(GWStr(value));
++    uint32_t dst = buf + scratch_off;
++    PutStr(dst, s);
++    Wr32(buf + size, scratch_off + uint32_t(s.size()) + 1);
++    Wr32(out_ptr, dst);
++    Wr32(out_len, uint32_t(s.size() + 1));
++  } else {
++    Wr32(out_ptr, value);
++    Wr32(out_len, vlen);
++  }
++  return 1;
++}
++
++}  // namespace
++}  // namespace recomp::hle

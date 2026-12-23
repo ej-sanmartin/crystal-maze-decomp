@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 12:35:58 -0500
+Subject: [PATCH] user32: Unicode subclassing of ANSI windows
+
+---
+ src/runtime/hle/user32_wide.cpp | 89 ++++++++++++++++++++++++++++++---
+ 1 file changed, 82 insertions(+), 7 deletions(-)
+
+diff --git a/src/runtime/hle/user32_wide.cpp b/src/runtime/hle/user32_wide.cpp
+index aac35ab..b39a326 100644
+--- a/src/runtime/hle/user32_wide.cpp
++++ b/src/runtime/hle/user32_wide.cpp
+@@ -1,10 +1,11 @@
+ // Unicode window procedures. The window system keeps ANSI message data; a
+ // procedure registered by RegisterClassExW is remembered here and gets the
+ // text of a message as UTF-16, as Windows converts between the two forms.
+-// Converted: CREATESTRUCT strings, WM_SETTEXT, WM_GETTEXT and WM_CHAR.
+-// Other messages that carry text pass through unchanged (not modelled).
++// Converted: CREATESTRUCT strings (to a procedure only), WM_SETTEXT,
++// WM_GETTEXT and WM_CHAR, both ways. Other messages that carry text pass through unchanged (not modelled).
+ // Records: experiments/recomp_interop/grp_win.c, compared with Wine.
+ 
++#include <algorithm>
+ #include <mutex>
+ #include <set>
+ #include <string>
+@@ -27,6 +28,10 @@ constexpr uint32_t kCreateStructSize = 48, kNameAt = 36, kClassAt = 40;
+ 
+ std::mutex g_wide_mu;
+ std::set<uint32_t> g_wide_procs;
++// Procedures SetWindowLongW returned as a window's ANSI procedure: putting
++// one back must not mark it wide.
++std::set<uint32_t> g_ansi_procs;
++constexpr int32_t kGwlWndProc = -4;
+ 
+ // A heap copy of the ANSI string at va as UTF-16, freed with the block.
+ struct WideString {
+@@ -73,11 +78,49 @@ uint64_t GetTextWide(Ctx& c, uint32_t proc, uint32_t hwnd, uint32_t cap,
+   return narrow.size();
+ }
+ 
++// A heap copy of text as ANSI, or an empty buffer of `size` bytes.
++struct NarrowString {
++  gaddr p = 0;
++  explicit NarrowString(const std::string& s, size_t size = 0) {
++    p = HeapAllocProcess(std::max(s.size() + 1, size), true);
++    PutStr(p, s);
++  }
++  NarrowString(const NarrowString&) = delete;
++  NarrowString& operator=(const NarrowString&) = delete;
++  ~NarrowString() { HeapFreeProcess(p); }
++};
++
++// Calls `proc` with a message whose text is UTF-16, as a Unicode procedure
++// does when it chains to the previous one.
++uint64_t CallFromWide(Ctx& c, uint32_t proc, uint32_t hwnd, uint32_t msg,
++                      uint32_t wp, uint32_t lp) {
++  if (msg == kWmSetText && lp) {
++    const NarrowString text(Narrow(GWStr(lp)));
++    return CallWndProc(c, proc, hwnd, msg, wp, uint32_t(text.p));
++  }
++  if (msg == kWmGetText && wp && lp) {
++    const NarrowString text("", wp);
++    CallWndProc(c, proc, hwnd, msg, wp, uint32_t(text.p));
++    const std::u16string wide = Widen(GStr(text.p)).substr(0, wp - 1);
++    for (size_t i = 0; i < wide.size(); i++) Wr16(lp + 2 * i, wide[i]);
++    Wr16(lp + 2 * wide.size(), 0);
++    return wide.size();
++  }
++  if (msg == kWmChar && wp >= 0x80)
++    wp = uint8_t(Narrow(std::u16string(1, char16_t(wp)))[0]);
++  return CallWndProc(c, proc, hwnd, msg, wp, lp);
++}
++
++// A user32 function by name, for the handlers below to call.
++gaddr User32(const char* name) {
++  return ProcAddress(ModuleHandle("user32.dll"), name);
++}
++
+ }  // namespace
+ 
+ void AddWideWndProc(uint32_t proc) {
+   std::lock_guard<std::mutex> l(g_wide_mu);
+-  g_wide_procs.insert(proc);
++  if (!g_ansi_procs.count(proc)) g_wide_procs.insert(proc);
+ }
+ 
+ uint64_t CallWndProc(Ctx& c, uint32_t proc, uint32_t hwnd, uint32_t msg,
+@@ -102,11 +145,43 @@ uint64_t CallWndProc(Ctx& c, uint32_t proc, uint32_t hwnd, uint32_t msg,
+ 
+ namespace hle {
+ 
+-// The messages the runtime handles by default carry no text.
+ HLE("user32.dll", DefWindowProcW, 4) {
+-  const uint32_t def =
+-      ProcAddress(ModuleHandle("user32.dll"), "DefWindowProcA");
+-  return CallGuest(c, def, {Arg(c, 0), Arg(c, 1), Arg(c, 2), Arg(c, 3)});
++  return CallFromWide(c, User32("DefWindowProcA"), Arg(c, 0), Arg(c, 1),
++                      Arg(c, 2), Arg(c, 3));
++}
++
++HLE("user32.dll", CallWindowProcW, 5) {
++  return CallFromWide(c, Arg(c, 0), Arg(c, 1), Arg(c, 2), Arg(c, 3),
++                      Arg(c, 4));
++}
++
++HLE("user32.dll", SetWindowLongW, 3) {
++  const uint32_t value = uint32_t(Arg(c, 2));
++  const uint32_t old = uint32_t(CallGuest(c, User32("SetWindowLongA"),
++                                          {Arg(c, 0), Arg(c, 1), value}));
++  if (int32_t(Arg(c, 1)) != kGwlWndProc) return old;
++  {
++    std::lock_guard<std::mutex> l(g_wide_mu);
++    if (old && !g_wide_procs.count(old)) g_ansi_procs.insert(old);
++  }
++  AddWideWndProc(value);
++  return old;
++}
++
++// (hwnd, buffer, characters): the window's text as UTF-16.
++HLE("user32.dll", GetWindowTextW, 3) {
++  const uint32_t out = uint32_t(Arg(c, 1)), cap = uint32_t(Arg(c, 2));
++  if (!cap) return 0;
++  const NarrowString text("", cap);
++  CallGuest(c, User32("GetWindowTextA"), {Arg(c, 0), text.p, cap});
++  const std::u16string wide = Widen(GStr(text.p));
++  for (size_t i = 0; i < wide.size(); i++) Wr16(out + 2 * i, wide[i]);
++  Wr16(out + 2 * wide.size(), 0);
++  return wide.size();
++}
++
++HLE("user32.dll", GetWindowTextLengthW, 1) {
++  return CallGuest(c, User32("GetWindowTextLengthA"), {Arg(c, 0)});
+ }
+ 
+ }  // namespace hle

@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 03:53:24 -0500
+Subject: [PATCH] user32: window properties
+
+---
+ src/runtime/hle/user32_window.cpp | 50 +++++++++++++++++++++++++++++++
+ 1 file changed, 50 insertions(+)
+
+diff --git a/src/runtime/hle/user32_window.cpp b/src/runtime/hle/user32_window.cpp
+index 6dfdf9c..6b75d92 100644
+--- a/src/runtime/hle/user32_window.cpp
++++ b/src/runtime/hle/user32_window.cpp
+@@ -104,6 +104,7 @@ struct Window {
+   // `title`; selection, font, image and check state are kept here.
+   uint32_t sel_lo = 0, sel_hi = 0, font = 0, image = 0, check = 0;
+   uint32_t limit = 30000;  // edit text limit (EM_SETLIMITTEXT)
++  std::map<std::string, uint32_t> props;  // SetProp, by PropKey
+ };
+ 
+ struct Msg {
+@@ -1806,6 +1807,55 @@ HLE("user32.dll", GetWindowTextLengthA, 1) {
+   return w ? uint32_t(w->title.size()) : 0;
+ }
+ 
++// The key of a property name argument: an atom, or a name without case.
++std::string PropKey(uint32_t name, bool wide) {
++  if (name < 0x10000) return "#" + std::to_string(name);
++  return wide ? WideClassKey(name) : Lower(GStr(name));
++}
++
++// SetProp, GetProp and RemoveProp of either encoding. Returns SetProp's
++// success, or the value GetProp finds or RemoveProp takes out.
++enum class PropOp { kSet, kGet, kRemove };
++uint32_t Property(uint32_t hwnd, uint32_t name, bool wide, PropOp op,
++                  uint32_t value) {
++  constexpr uint32_t kErrorInvalidWindow = 1400;
++  const std::string key = PropKey(name, wide);
++  std::lock_guard<std::recursive_mutex> l(g_mu);
++  Window* w = Win(hwnd);
++  if (!w) {
++    SetLastError(kErrorInvalidWindow);
++    return 0;
++  }
++  if (op == PropOp::kSet) {
++    w->props[key] = value;
++    return 1;
++  }
++  const auto it = w->props.find(key);
++  if (it == w->props.end()) return 0;
++  const uint32_t found = it->second;
++  if (op == PropOp::kRemove) w->props.erase(it);
++  return found;
++}
++
++HLE("user32.dll", SetPropA, 3) {
++  return Property(Arg(c, 0), Arg(c, 1), false, PropOp::kSet, Arg(c, 2));
++}
++HLE("user32.dll", SetPropW, 3) {
++  return Property(Arg(c, 0), Arg(c, 1), true, PropOp::kSet, Arg(c, 2));
++}
++HLE("user32.dll", GetPropA, 2) {
++  return Property(Arg(c, 0), Arg(c, 1), false, PropOp::kGet, 0);
++}
++HLE("user32.dll", GetPropW, 2) {
++  return Property(Arg(c, 0), Arg(c, 1), true, PropOp::kGet, 0);
++}
++HLE("user32.dll", RemovePropA, 2) {
++  return Property(Arg(c, 0), Arg(c, 1), false, PropOp::kRemove, 0);
++}
++HLE("user32.dll", RemovePropW, 2) {
++  return Property(Arg(c, 0), Arg(c, 1), true, PropOp::kRemove, 0);
++}
++
+ HLE("user32.dll", GetWindowLongA, 2) {
+   std::lock_guard<std::recursive_mutex> l(g_mu);
+   Window* w = Win(Arg(c, 0));

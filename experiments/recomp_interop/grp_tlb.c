@@ -11,6 +11,7 @@ IMPORT int32_t WINAPI_ QueryPathOfRegTypeLib(const GUID_*, uint16_t, uint16_t, u
 IMPORT uint32_t WINAPI_ SysStringLen(BSTR_);
 IMPORT void WINAPI_ SysFreeString(BSTR_);
 IMPORT DWORD_ WINAPI_ GetModuleFileNameA(void*, char*, DWORD_);
+IMPORT void* WINAPI_ GetModuleHandleA(const char*);
 IMPORT DWORD_ WINAPI_ RegOpenKeyExA(void*, const char*, DWORD_, DWORD_, void**);
 IMPORT DWORD_ WINAPI_ RegQueryValueExA(void*, const char*, DWORD_*, DWORD_*, char*, DWORD_*);
 IMPORT DWORD_ WINAPI_ RegCloseKey(void*);
@@ -69,7 +70,29 @@ static void check_info(ITypeInfo_* ti, uint32_t kind_expect) {
   ti->vt->ReleaseTypeAttr(ti, a);
 }
 
+// LoadTypeLib on a PE file: its TYPELIB resource, number 1 or the one a
+// trailing "\n" names. idep_b.dll has none.
+static void load_from_module(void* module, uint32_t id, const char* suffix) {
+  char path[280];
+  uint32_t n = GetModuleFileNameA(module, path, 260);
+  for (const char* s = suffix; *s; ++s) path[n++] = *s;
+  WCHAR_ wide[280];
+  for (uint32_t i = 0; i < n; i++) wide[i] = (uint8_t)path[i];
+  wide[n] = 0;
+  ITypeLib_* tl = 0;
+  emit("com_tl_module", id, (uint32_t)LoadTypeLib(wide, (void**)&tl), 8);
+  if (!tl) return;
+  emit("com_tl_module_count", id, tl->vt->GetTypeInfoCount(tl), 8);
+  tl->vt->Release(tl);
+}
+
+void run_funcdesc(ITypeLib_* tl);
+
 void run_typelib(void* isrv) {
+  load_from_module(isrv, 0, "");
+  load_from_module(isrv, 1, "\\1");
+  load_from_module(isrv, 2, "\\9");
+  load_from_module(GetModuleHandleA("idep_b.dll"), 3, "");
   ITypeLib_* tl = 0;
   emit("com_tl_load", 0, (uint32_t)LoadRegTypeLib(&LIBID_Interop, 1, 0, 0, (void**)&tl), 8);
   if (!tl) return;
@@ -156,6 +179,7 @@ void run_typelib(void* isrv) {
   emit("com_tl_query_path_match", 0, match, 1);
   SysFreeString(path);
 
+  run_funcdesc(tl);
   tl->vt->Release(tl);
   void* bad = (void*)0xdeadbeef;
   emit("com_tl_unknown_libid", 0, (uint32_t)LoadRegTypeLib(&IID_IUnrelated, 1, 0, 0, &bad), 8);

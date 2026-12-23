@@ -40,7 +40,21 @@ __declspec(dllimport) uint32_t WINAPI_ CallWindowProcA(void*, void*, uint32_t,
 __declspec(dllimport) uint32_t WINAPI_ DefWindowProcW(void*, uint32_t,
                                                       uint32_t, void*);
 __declspec(dllimport) void* WINAPI_ GetModuleHandleA(const char*);
+__declspec(dllimport) void* WINAPI_ GetProcAddress(void*, const char*);
+__declspec(dllimport) void* WINAPI_ SetWindowLongW(void*, int, void*);
+__declspec(dllimport) uint32_t WINAPI_ CallWindowProcW(void*, void*, uint32_t,
+                                                       uint32_t, void*);
+__declspec(dllimport) int WINAPI_ GetWindowTextA(void*, char*, int);
+__declspec(dllimport) int WINAPI_ GetWindowTextW(void*, uint16_t*, int);
+__declspec(dllimport) int WINAPI_ GetWindowTextLengthW(void*);
 __declspec(dllimport) DWORD_ WINAPI_ GetLastError(void);
+__declspec(dllimport) void* WINAPI_ GetDC(void*);
+__declspec(dllimport) void* WINAPI_ GetWindowDC(void*);
+__declspec(dllimport) int WINAPI_ ReleaseDC(void*, void*);
+__declspec(dllimport) int WINAPI_ ShowWindow(void*, int);
+
+typedef struct { int left, top, right, bottom; } RECT;
+__declspec(dllimport) int WINAPI_ GetClipBox(void*, RECT*);
 
 enum { kCreate = 1, kSetText = 12, kGetText = 13, kNcCreate = 0x81,
        kChar = 0x102, kApp = 0x8000 };
@@ -142,6 +156,90 @@ static void run_thunk(void* wnd) {
   SetWindowLongA(wnd, -4, old);
 }
 
+static void* g_old;
+
+// A Unicode subclass procedure chaining with `def` or the old procedure.
+static uint32_t WINAPI_ sub_proc(void* h, uint32_t m, uint32_t wp, void* lp) {
+  if (m == kSetText) {
+    add('S');
+    add_wide((const uint16_t*)lp);
+  }
+  if (m == kApp) return DefWindowProcW(h, kSetText, 0, L"via-def");
+  return CallWindowProcW(g_old, h, m, wp, lp);
+}
+
+// Records the window's text as both encodings read it.
+static void rec_text(void* wnd, uint32_t id) {
+  char narrow[16] = "";
+  uint16_t wide[6] = {0};
+  GetWindowTextA(wnd, narrow, sizeof narrow);
+  emit_str("win_sub_text", id, narrow);
+  emit("win_sub_wlen", id, (uint32_t)GetWindowTextW(wnd, wide, 6), 8);
+  g_len = 0;
+  g_log[0] = 0;
+  add_wide(wide);
+  emit_str("win_sub_wtext", id, g_log);
+  emit("win_sub_length", id, (uint32_t)GetWindowTextLengthW(wnd), 8);
+}
+
+// SetWindowLongW on an ANSI window: text converts both ways, and putting the
+// old procedure back leaves it ANSI.
+static void run_subclass(void* self) {
+  WndClassEx wc = {48};
+  wc.wndproc = GetProcAddress(GetModuleHandleA("user32.dll"),
+                              "DefWindowProcA");
+  wc.instance = self;
+  wc.name = "CmrPlain";
+  RegisterClassExA(&wc);
+  void* wnd = CreateWindowExA(0, "CmrPlain", "old", 0, 0, 0, 40, 40, 0, 0,
+                              self, 0);
+  void* other = CreateWindowExA(0, "CmrPlain", "other", 0, 0, 0, 40, 40, 0,
+                                0, self, 0);
+  g_old = SetWindowLongW(wnd, -4, (void*)sub_proc);
+  emit("win_sub_old", 0, g_old != 0, 1);
+  g_len = 0;
+  SendMessageA(wnd, kSetText, 0, "subclassed");
+  emit_str("win_sub_log", 0, g_log);
+  rec_text(wnd, 0);
+  SendMessageA(wnd, kApp, 0, 0);
+  rec_text(wnd, 1);
+  SetWindowLongW(wnd, -4, g_old);
+  g_len = 0;
+  g_log[0] = 0;
+  SendMessageA(wnd, kSetText, 0, "restored");
+  emit_str("win_sub_log", 1, g_log);
+  rec_text(wnd, 2);
+  SendMessageA(other, kSetText, 0, "untouched");
+  rec_text(other, 3);
+  DestroyWindow(wnd);
+  DestroyWindow(other);
+}
+
+// What a DC can draw on, as an engine asks to skip hidden windows.
+static void clip_box(void* dc, uint32_t i) {
+  RECT box = {-1, -1, -1, -1};
+  emit("win_clip_type", i, (uint32_t)GetClipBox(dc, &box), 8);
+  emit("win_clip_size", i,
+       (uint32_t)(box.right - box.left) << 16 | (uint16_t)(box.bottom - box.top),
+       8);
+}
+
+static void run_clip_box(void* self) {
+  void* wnd = CreateWindowExA(0, "STATIC", "clip", 0x90000000u, 20, 20, 64, 48,
+                              0, 0, self, 0);  // WS_POPUP | WS_VISIBLE
+  void* dc = GetDC(wnd);
+  clip_box(dc, 0);
+  ReleaseDC(wnd, dc);
+  dc = GetWindowDC(wnd);
+  clip_box(dc, 1);
+  ShowWindow(wnd, 0);
+  clip_box(dc, 2);
+  ReleaseDC(wnd, dc);
+  DestroyWindow(wnd);
+  RECT box;
+  emit("win_clip_bad_dc", 0, (uint32_t)GetClipBox((void*)0x1234, &box), 8);
+}
+
 void run_win(void) {
   static const uint16_t name[] = {'C', 'm', 'r', 'W', 'i', 'd', 'e', 0};
   WndClassEx wc = {48};
@@ -191,6 +289,8 @@ void run_win(void) {
   emit_str("win_super_log", 0, g_log);
   run_thunk(wnd);
   DestroyWindow(wnd);
+  run_subclass(self);
+  run_clip_box(self);
   emit("win_unregister", 0,
        UnregisterClassA("CmrSuper", self) && UnregisterClassA(ansi, self), 1);
 }

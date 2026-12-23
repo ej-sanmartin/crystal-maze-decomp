@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 14:08:00 -0500
+Subject: [PATCH] oleaut32: VariantChangeType for numbers and strings
+
+---
+ src/runtime/hle/oleaut32.cpp | 90 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 90 insertions(+)
+
+diff --git a/src/runtime/hle/oleaut32.cpp b/src/runtime/hle/oleaut32.cpp
+index eefd5cc..063f199 100644
+--- a/src/runtime/hle/oleaut32.cpp
++++ b/src/runtime/hle/oleaut32.cpp
+@@ -10,6 +10,9 @@
+ #include "runtime/log.h"
+ #include "runtime/x87.h"
+ 
++#include <cmath>
++#include <cstdlib>
++#include <string>
+ #include <vector>
+ 
+ namespace recomp::hle {
+@@ -25,6 +28,8 @@ enum Vt : uint16_t {
+ };
+ constexpr uint32_t kDispEBadVarType = 0x80020008;
+ constexpr uint32_t kEInvalidArg = 0x80070057;
++constexpr uint32_t kDispETypeMismatch = 0x80020005;
++constexpr uint32_t kDispEOverflow = 0x8002000A;
+ constexpr uint32_t kCcCdecl = 1, kCcStdcall = 4;  // CALLCONV
+ 
+ // Plain data types a VARIANT may hold by value (no ownership).
+@@ -143,6 +148,91 @@ HLE_NAMED("oleaut32.dll", "#10", VariantCopy, 2) {
+ }
+ static ::recomp::hle::OrdinalName n10{"oleaut32.dll", "VariantCopy", 10};
+ 
++// The number a VARIANT of a numeric, boolean, empty or string type holds.
++uint32_t NumberOf(uint32_t v, double* out) {
++  const uint16_t vt = Rd16(v);
++  uint64_t bits = 0;
++  std::memcpy(&bits, GPtr(v + 8), 8);
++  switch (vt) {
++    case kVtEmpty: *out = 0; return 0;
++    case kVtNull: return kDispETypeMismatch;
++    case kVtI1: *out = int8_t(bits); return 0;
++    case kVtUi1: *out = uint8_t(bits); return 0;
++    case kVtI2: case kVtBool: *out = int16_t(bits); return 0;
++    case kVtUi2: *out = uint16_t(bits); return 0;
++    case kVtI4: case kVtInt: *out = int32_t(bits); return 0;
++    case kVtUi4: case kVtUint: *out = uint32_t(bits); return 0;
++    case kVtR4: {
++      float f;
++      std::memcpy(&f, &bits, 4);
++      *out = f;
++      return 0;
++    }
++    case kVtR8: std::memcpy(out, &bits, 8); return 0;
++    case kVtBstr: break;
++    default:
++      FatalF("VariantChangeType from vt %04X is not modelled", vt);
++  }
++  // Plain decimal notation; separators and radix prefixes are not modelled.
++  std::string s;
++  for (char16_t ch : GWStr(uint32_t(bits))) s += ch < 128 ? char(ch) : '?';
++  if (s.find_first_of(",&$(") != std::string::npos)
++    FatalF("VariantChangeType of the string \"%s\" is not modelled", s.c_str());
++  char* end = nullptr;
++  *out = std::strtod(s.c_str(), &end);
++  const bool number = end != s.c_str() &&
++                      s.find_first_not_of(' ', end - s.c_str()) ==
++                          std::string::npos &&
++                      s.find_first_of("xXnN") == std::string::npos;
++  return number ? 0 : kDispETypeMismatch;
++}
++
++// (dest, src, flags, vt): converts src to type vt in dest (which may be
++// src). Integers round half to even.
++HLE_NAMED("oleaut32.dll", "#12", VariantChangeType, 4) {
++  const uint32_t dst = Arg(c, 0), src = Arg(c, 1);
++  const uint16_t vt = uint16_t(Arg(c, 3));
++  double low = 0, high = 0, n = 0;
++  switch (vt) {
++    case kVtI1: low = -128, high = 127; break;
++    case kVtUi1: high = 255; break;
++    case kVtI2: low = -32768, high = 32767; break;
++    case kVtUi2: high = 65535; break;
++    case kVtI4: case kVtInt: low = INT32_MIN, high = INT32_MAX; break;
++    case kVtUi4: case kVtUint: high = UINT32_MAX; break;
++    case kVtR4: case kVtR8: case kVtBool: break;
++    default:
++      FatalF("VariantChangeType to vt %04X is not modelled", vt);
++  }
++  if (uint32_t hr = NumberOf(src, &n)) return hr;
++  uint64_t bits = 0;
++  if (vt == kVtR8) {
++    std::memcpy(&bits, &n, 8);
++  } else if (vt == kVtR4) {
++    const float f = float(n);
++    if (std::isinf(f)) return kDispEOverflow;
++    std::memcpy(&bits, &f, 4);
++  } else if (vt == kVtBool) {
++    bits = n != 0 ? 0xFFFF : 0;
++  } else {
++    const double r = std::nearbyint(n);
++    // As the reference does: VARIANT_TRUE keeps its low bits in an unsigned
++    // type, and a UI4 is reinterpreted as I4.
++    const uint16_t from = Rd16(src);
++    const bool wraps =
++        (from == kVtBool && low == 0) ||
++        ((from == kVtUi4 || from == kVtUint) &&
++         (vt == kVtI4 || vt == kVtInt));
++    if (!wraps && !(r >= low && r <= high)) return kDispEOverflow;
++    bits = uint64_t(int64_t(r));
++  }
++  if (uint32_t hr = ClearVariant(c, dst)) return hr;
++  Wr16(dst, vt);
++  std::memcpy(GPtr(dst + 8), &bits, vt == kVtR8 ? 8 : 4);
++  return 0;
++}
++static ::recomp::hle::OrdinalName n12{"oleaut32.dll", "VariantChangeType", 12};
++
+ // Appends the stack slots of one argument of type vt held in VARIANT v.
+ void PushArgument(std::vector<uint32_t>* args, uint16_t vt, uint32_t v) {
+   switch (vt) {

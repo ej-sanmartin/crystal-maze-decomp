@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 01:55:53 -0500
+Subject: [PATCH] user32: rectangle helpers in their own file
+
+---
+ CMakeLists.txt                  |  1 +
+ src/runtime/hle/generic_api.cpp | 27 +---------
+ src/runtime/hle/user32_rect.cpp | 94 +++++++++++++++++++++++++++++++++
+ 3 files changed, 96 insertions(+), 26 deletions(-)
+ create mode 100644 src/runtime/hle/user32_rect.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5f7e830..c44d09b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -112,6 +112,7 @@ add_library(recomp_runtime SHARED
+   src/runtime/hle/crt_scanf.cpp
+   src/runtime/hle/kernel32_misc.cpp
+   src/runtime/hle/version.cpp
++  src/runtime/hle/user32_rect.cpp
+   src/runtime/hle/advapi32.cpp
+   src/runtime/hle/registry.cpp
+   src/runtime/hle/ole32.cpp
+diff --git a/src/runtime/hle/generic_api.cpp b/src/runtime/hle/generic_api.cpp
+index c5a00c7..6abbf16 100644
+--- a/src/runtime/hle/generic_api.cpp
++++ b/src/runtime/hle/generic_api.cpp
+@@ -1,6 +1,5 @@
+ // Small, self-contained Win32 functions with exact documented behaviour:
+-// private profile (INI) files, lstrlenW, CharNextA/CharLowerBuffA and
+-// UnionRect. Each is covered by a record in the regression fixtures
++// private profile (INI) files, lstrlenW and CharNextA/CharLowerBuffA. Each is covered by a record in the regression fixtures
+ // (experiments/recomp_fixtures/grp_api.c, compared against Wine).
+ 
+ #include <algorithm>
+@@ -221,29 +220,5 @@ HLE("user32.dll", CharLowerBuffA, 2) {
+   return n;
+ }
+ 
+-bool EmptyRect(uint32_t r) {
+-  return int32_t(Rd32(r + 8)) <= int32_t(Rd32(r)) ||
+-         int32_t(Rd32(r + 12)) <= int32_t(Rd32(r + 4));
+-}
+-
+-// (dst, a, b): the smallest rectangle containing both; an empty one is
+-// ignored. Returns whether the result is non-empty.
+-HLE("user32.dll", UnionRect, 3) {
+-  uint32_t dst = Arg(c, 0), a = Arg(c, 1), b = Arg(c, 2);
+-  bool ea = EmptyRect(a), eb = EmptyRect(b);
+-  int32_t r[4] = {0, 0, 0, 0};
+-  if (!ea || !eb) {
+-    uint32_t only = eb ? a : b;
+-    for (int i = 0; i < 4; i++) r[i] = int32_t(Rd32(only + 4 * i));
+-    if (!ea && !eb)
+-      for (int i = 0; i < 4; i++) {
+-        int32_t x = int32_t(Rd32(a + 4 * i)), y = int32_t(Rd32(b + 4 * i));
+-        r[i] = i < 2 ? std::min(x, y) : std::max(x, y);
+-      }
+-  }
+-  for (int i = 0; i < 4; i++) Wr32(dst + 4 * i, uint32_t(r[i]));
+-  return ea && eb ? 0 : 1;
+-}
+-
+ }  // namespace
+ }  // namespace recomp::hle
+diff --git a/src/runtime/hle/user32_rect.cpp b/src/runtime/hle/user32_rect.cpp
+new file mode 100644
+index 0000000..1d3a6f2
+--- /dev/null
++++ b/src/runtime/hle/user32_rect.cpp
+@@ -0,0 +1,94 @@
++// user32: the rectangle helpers. Records:
++// experiments/recomp_fixtures/grp_api.c and grp_rect.c, compared with Wine.
++
++#include <algorithm>
++
++#include "runtime/hle/hle.h"
++
++namespace recomp::hle {
++namespace {
++
++// A RECT's left, top, right and bottom.
++struct Box {
++  int32_t v[4] = {0, 0, 0, 0};
++  bool Empty() const { return v[2] <= v[0] || v[3] <= v[1]; }
++};
++
++Box Read(uint32_t rect) {
++  Box b;
++  for (int i = 0; i < 4; i++) b.v[i] = int32_t(Rd32(rect + 4 * i));
++  return b;
++}
++
++// Stores `b` and returns `result`.
++uint32_t Store(uint32_t rect, const Box& b, uint32_t result) {
++  for (int i = 0; i < 4; i++) Wr32(rect + 4 * i, uint32_t(b.v[i]));
++  return result;
++}
++
++HLE("user32.dll", SetRect, 5) {
++  const uint32_t rect = uint32_t(Arg(c, 0));
++  if (!rect) return 0;
++  Box b;
++  for (int i = 0; i < 4; i++) b.v[i] = int32_t(Arg(c, i + 1));
++  return Store(rect, b, 1);
++}
++
++HLE("user32.dll", SetRectEmpty, 1) {
++  const uint32_t rect = uint32_t(Arg(c, 0));
++  return rect ? Store(rect, Box{}, 1) : 0;
++}
++
++HLE("user32.dll", OffsetRect, 3) {
++  const uint32_t rect = uint32_t(Arg(c, 0));
++  if (!rect) return 0;
++  Box b = Read(rect);
++  for (int i = 0; i < 4; i++)
++    b.v[i] = int32_t(uint32_t(b.v[i]) + uint32_t(Arg(c, 1 + i % 2)));
++  return Store(rect, b, 1);
++}
++
++// (dst, a, b): the common area; dst is emptied and FALSE returned if none.
++HLE("user32.dll", IntersectRect, 3) {
++  const uint32_t dst = uint32_t(Arg(c, 0)), a = uint32_t(Arg(c, 1)),
++                 b = uint32_t(Arg(c, 2));
++  if (!dst || !a || !b) return 0;
++  const Box x = Read(a), y = Read(b);
++  Box out;
++  for (int i = 0; i < 4; i++)
++    out.v[i] = i < 2 ? std::max(x.v[i], y.v[i]) : std::min(x.v[i], y.v[i]);
++  if (x.Empty() || y.Empty() || out.Empty()) return Store(dst, Box{}, 0);
++  return Store(dst, out, 1);
++}
++
++// (dst, a, b): the smallest rectangle containing both; an empty one is
++// ignored. Returns whether the result is non-empty.
++HLE("user32.dll", UnionRect, 3) {
++  const uint32_t dst = uint32_t(Arg(c, 0));
++  const Box a = Read(uint32_t(Arg(c, 1))), b = Read(uint32_t(Arg(c, 2)));
++  if (a.Empty() && b.Empty()) return Store(dst, Box{}, 0);
++  Box out = a.Empty() ? b : a;
++  if (!a.Empty() && !b.Empty())
++    for (int i = 0; i < 4; i++)
++      out.v[i] = i < 2 ? std::min(a.v[i], b.v[i]) : std::max(a.v[i], b.v[i]);
++  return Store(dst, out, 1);
++}
++
++HLE("user32.dll", EqualRect, 2) {
++  const uint32_t a = uint32_t(Arg(c, 0)), b = uint32_t(Arg(c, 1));
++  if (!a || !b) return 0;
++  const Box x = Read(a), y = Read(b);
++  return std::equal(x.v, x.v + 4, y.v);
++}
++
++// (rect, POINT by value): the right and bottom edges are outside.
++HLE("user32.dll", PtInRect, 3) {
++  const uint32_t rect = uint32_t(Arg(c, 0));
++  if (!rect) return 0;
++  const Box b = Read(rect);
++  const int32_t x = int32_t(Arg(c, 1)), y = int32_t(Arg(c, 2));
++  return x >= b.v[0] && x < b.v[2] && y >= b.v[1] && y < b.v[3];
++}
++
++}  // namespace
++}  // namespace recomp::hle

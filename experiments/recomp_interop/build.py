@@ -67,7 +67,10 @@ def main():
                             dll_lib(OUT, "idep_b"), "-shared", "-nostdlib",
                             "-Wl,--entry=mod_entry@12", "-Wl,--no-dynamicbase"])
   fx.strip_relocs(f"{OUT}/fwd.dll")
-  fx.run(fx.ZIG + fx.X86 + [os.path.join(HERE, "isrv.c"),
+  isrv_res = f"{OUT}/isrv.res"
+  fx.run(fx.ZIG[:3] + ["rc", "/x", "/fo", isrv_res,
+                       os.path.join(HERE, "isrv.rc")])
+  fx.run(fx.ZIG + fx.X86 + [os.path.join(HERE, "isrv.c"), isrv_res,
                             os.path.join(fx.HERE, "rt.c"), "-o", f"{OUT}/isrv.dll",
                             "-Wl,--image-base=0x10400000",
                             def_lib(OUT, "isrv_oleaut", "isrv_imports.def")] +
@@ -83,18 +86,20 @@ def main():
                                "ziglang/lib/libc/include/any-windows-any"))[0]
   fx.run(fx.ZIG + fx.X86 + ["-isystem", inc, os.path.join(HERE, "imp_main.c"),
                             os.path.join(HERE, "grp_dd1.c"),
+                            os.path.join(HERE, "grp_dd_child.c"),
                             os.path.join(HERE, "grp_sync.c"),
                             os.path.join(HERE, "grp_inp.c"),
                             os.path.join(HERE, "grp_integ.c"),
                             os.path.join(HERE, "grp_com.c"),
                             os.path.join(HERE, "grp_tlb.c"),
+                            os.path.join(HERE, "grp_tlb_func.c"),
                             os.path.join(HERE, "grp_fail.c"),
                             os.path.join(HERE, "grp_win.c"),
                             os.path.join(HERE, "grp_shell.c"),
                             os.path.join(fx.HERE, "rt.c"), *libs, "-o", exe,
                             "-nostdlib", "-lkernel32",
                             "-lole32", "-ladvapi32", "-luser32", "-lddraw", "-ldinput",
-                            "-lshell32", "-lwinmm",
+                            "-lshell32", "-lwinmm", "-lgdi32",
                             "-Wl,--entry=interop_start", "-Wl,--subsystem,console",
                             "-Wl,--no-dynamicbase", "-Wl,--image-base=0x400000"])
   fx.strip_relocs(exe)

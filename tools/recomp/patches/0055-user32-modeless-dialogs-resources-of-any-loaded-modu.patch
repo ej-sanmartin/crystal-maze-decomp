@@ -1,0 +1,489 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 02:00:16 -0500
+Subject: [PATCH] user32: modeless dialogs; resources of any loaded module
+
+---
+ CMakeLists.txt                    |   1 +
+ src/runtime/hle/kernel32_misc.cpp |  66 ++++++----
+ src/runtime/hle/kernel32_state.h  |   3 +
+ src/runtime/hle/user32_dialog.cpp | 212 ++++++++++++++++++++++++++++++
+ src/runtime/hle/user32_window.cpp |  48 ++++++-
+ 5 files changed, 303 insertions(+), 27 deletions(-)
+ create mode 100644 src/runtime/hle/user32_dialog.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6dc783d..c3f8c4d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -113,6 +113,7 @@ add_library(recomp_runtime SHARED
+   src/runtime/hle/kernel32_misc.cpp
+   src/runtime/hle/version.cpp
+   src/runtime/hle/user32_rect.cpp
++  src/runtime/hle/user32_dialog.cpp
+   src/runtime/hle/kernel32_compare.cpp
+   src/runtime/hle/advapi32.cpp
+   src/runtime/hle/registry.cpp
+diff --git a/src/runtime/hle/kernel32_misc.cpp b/src/runtime/hle/kernel32_misc.cpp
+index 573087b..6080652 100644
+--- a/src/runtime/hle/kernel32_misc.cpp
++++ b/src/runtime/hle/kernel32_misc.cpp
+@@ -16,18 +16,25 @@ namespace {
+ using namespace win32;
+ 
+ // ---- resources ------------------------------------------------------------------
+-// Only the EXE's own .rsrc exists. Resource "handles" (HRSRC) are guest
+-// addresses of IMAGE_RESOURCE_DATA_ENTRY records; LoadResource returns the
+-// data pointer and LockResource is the identity, as on Win32.
++// Each loaded module's .rsrc section (0: the EXE's). Resource "handles"
++// (HRSRC) are guest addresses of IMAGE_RESOURCE_DATA_ENTRY records;
++// LoadResource returns the data pointer and LockResource is the identity, as
++// on Win32.
++
++// The image of the module with handle `module`, or nullptr.
++const PeImage* ResourceImage(uint32_t module) {
++  if (!module) return &g_proc->img;
++  const PeImage* img = ImageAt(module);
++  return img && img->image_base == module ? img : nullptr;
++}
+ 
+-uint32_t RsrcBase() {
+-  for (const auto& s : g_proc->img.sections)
+-    if (s.name == ".rsrc") return s.va;
++uint32_t RsrcBase(uint32_t module) {
++  if (const PeImage* img = ResourceImage(module))
++    for (const auto& s : img->sections)
++      if (s.name == ".rsrc") return s.va;
+   return 0;
+ }
+ 
+-bool IsOwnModule(uint32_t h) { return h == 0 || h == g_proc->img.image_base; }
+-
+ // Name-or-id argument as a comparable key: "#123" for integer ids.
+ std::string ResKey(uint32_t v) {
+   if (v < 0x10000) return "#" + std::to_string(v);
+@@ -60,10 +67,11 @@ uint32_t FindEntry(uint32_t rsrc, uint32_t dir, const std::string& key) {
+   return 0;
+ }
+ 
+-// The IMAGE_RESOURCE_DATA_ENTRY for type/name keys (an empty name: the
+-// first one) in language `lang` (0: the first one), or 0.
+-uint32_t FindResourceImpl(const std::string& type, const std::string& name, uint32_t lang) {
+-  uint32_t rsrc = RsrcBase();
++// The IMAGE_RESOURCE_DATA_ENTRY of `module` for type/name keys (an empty
++// name: the first one) in language `lang` (0: the first one), or 0.
++uint32_t FindResourceImpl(uint32_t module, const std::string& type,
++                          const std::string& name, uint32_t lang) {
++  uint32_t rsrc = RsrcBase(module);
+   if (!rsrc) return 0;
+   uint32_t t = FindEntry(rsrc, rsrc, type);
+   if (!(t & 0x80000000)) return 0;
+@@ -76,23 +84,35 @@ uint32_t FindResourceImpl(const std::string& type, const std::string& name, uint
+   return rsrc + l;
+ }
+ 
++}  // namespace
++
++uint32_t ModuleResource(uint32_t module, uint32_t type, uint32_t name) {
++  const uint32_t entry =
++      FindResourceImpl(module, ResKey(type), ResKey(name), 0);
++  const PeImage* img = ResourceImage(module);
++  return entry && img ? img->image_base + Rd32(entry) : 0;
++}
++
++namespace {
++
+ HLE("kernel32.dll", FindResourceA, 3) {
+-  if (!IsOwnModule(Arg(c, 0))) return 0;
+-  uint32_t r = FindResourceImpl(ResKey(Arg(c, 2)), ResKey(Arg(c, 1)), 0);
++  uint32_t r = FindResourceImpl(Arg(c, 0), ResKey(Arg(c, 2)),
++                                ResKey(Arg(c, 1)), 0);
+   if (!r) SetLastError(kErrorResourceNameNotFound);
+   return r;
+ }
+ 
+ HLE("kernel32.dll", FindResourceExA, 4) {
+-  if (!IsOwnModule(Arg(c, 0))) return 0;
+-  uint32_t r = FindResourceImpl(ResKey(Arg(c, 1)), ResKey(Arg(c, 2)), Arg(c, 3) & 0xFFFF);
++  uint32_t r = FindResourceImpl(Arg(c, 0), ResKey(Arg(c, 1)),
++                                ResKey(Arg(c, 2)), Arg(c, 3) & 0xFFFF);
+   if (!r) SetLastError(kErrorResourceNameNotFound);
+   return r;
+ }
+ 
+ HLE("kernel32.dll", LoadResource, 2) {
+   uint32_t hrsrc = Arg(c, 1);
+-  return hrsrc ? g_proc->img.image_base + Rd32(hrsrc) : 0;
++  const PeImage* img = ResourceImage(Arg(c, 0));
++  return hrsrc && img ? img->image_base + Rd32(hrsrc) : 0;
+ }
+ 
+ HLE("kernel32.dll", LockResource, 1) { return Arg(c, 0); }
+@@ -106,8 +126,8 @@ uint32_t KeyArg(const std::string& key, uint32_t* tmp) {
+ }
+ 
+ HLE("kernel32.dll", EnumResourceTypesA, 3) {
+-  uint32_t rsrc = RsrcBase(), fn = Arg(c, 1), param = Arg(c, 2);
+-  if (!rsrc || !IsOwnModule(Arg(c, 0))) return 0;
++  uint32_t rsrc = RsrcBase(Arg(c, 0)), fn = Arg(c, 1), param = Arg(c, 2);
++  if (!rsrc) return 0;
+   uint32_t n = uint32_t(Rd16(rsrc + 12)) + Rd16(rsrc + 14);
+   for (uint32_t i = 0; i < n; i++) {
+     uint32_t tmp = 0;
+@@ -120,8 +140,8 @@ HLE("kernel32.dll", EnumResourceTypesA, 3) {
+ }
+ 
+ HLE("kernel32.dll", EnumResourceNamesA, 4) {
+-  uint32_t rsrc = RsrcBase(), type = Arg(c, 1), fn = Arg(c, 2), param = Arg(c, 3);
+-  if (!rsrc || !IsOwnModule(Arg(c, 0))) return 0;
++  uint32_t rsrc = RsrcBase(Arg(c, 0)), type = Arg(c, 1), fn = Arg(c, 2), param = Arg(c, 3);
++  if (!rsrc) return 0;
+   uint32_t t = FindEntry(rsrc, rsrc, ResKey(type));
+   if (!(t & 0x80000000)) return 0;
+   uint32_t dir = rsrc + (t & 0x7FFFFFFF);
+@@ -137,9 +157,9 @@ HLE("kernel32.dll", EnumResourceNamesA, 4) {
+ }
+ 
+ HLE("kernel32.dll", EnumResourceLanguagesA, 5) {
+-  uint32_t rsrc = RsrcBase(), type = Arg(c, 1), name = Arg(c, 2), fn = Arg(c, 3),
++  uint32_t rsrc = RsrcBase(Arg(c, 0)), type = Arg(c, 1), name = Arg(c, 2), fn = Arg(c, 3),
+            param = Arg(c, 4);
+-  if (!rsrc || !IsOwnModule(Arg(c, 0))) return 0;
++  if (!rsrc) return 0;
+   uint32_t t = FindEntry(rsrc, rsrc, ResKey(type));
+   if (!(t & 0x80000000)) return 0;
+   uint32_t nd = FindEntry(rsrc, rsrc + (t & 0x7FFFFFFF), ResKey(name));
+diff --git a/src/runtime/hle/kernel32_state.h b/src/runtime/hle/kernel32_state.h
+index 6961da9..81c77b7 100644
+--- a/src/runtime/hle/kernel32_state.h
++++ b/src/runtime/hle/kernel32_state.h
+@@ -44,6 +44,9 @@ void SehUnwind(Ctx& c, uint32_t target, uint32_t rec, uint32_t eip);
+ // Calls a filter, unwind action or catch funclet with EBP set to its
+ // frame's and returns its EAX (msvcrt_eh.cpp).
+ uint32_t CallFunclet(Ctx& c, uint32_t fn, uint32_t ebp);
++// The data of a module's resource (0: the EXE), or 0 if absent. `type` and
++// `name` are FindResourceA's arguments (kernel32_misc.cpp).
++uint32_t ModuleResource(uint32_t module, uint32_t type, uint32_t name);
+ }  // namespace hle
+ 
+ // QueryPerformanceCounter's clock: 100 ns ticks (QueryPerformanceFrequency
+diff --git a/src/runtime/hle/user32_dialog.cpp b/src/runtime/hle/user32_dialog.cpp
+new file mode 100644
+index 0000000..221bc36
+--- /dev/null
++++ b/src/runtime/hle/user32_dialog.cpp
+@@ -0,0 +1,212 @@
++// user32: modeless dialogs from DIALOG and DIALOGEX templates.
++//
++// The dialog is a window of class #32770 whose procedure calls the guest's
++// dialog procedure (DWL_DLGPROC); its controls are created as child windows.
++// Only the guest-visible window APIs are used. Sizes assume the 6x13 pixel
++// base units of MS Sans Serif 8; fonts are not created, so no WM_SETFONT is
++// sent. Records: experiments/recomp_fixtures/grp_dialog.c, compared with
++// Wine.
++
++#include <initializer_list>
++#include <string>
++#include <vector>
++
++#include "runtime/hle/hle.h"
++#include "runtime/hle/kernel32_state.h"
++#include "runtime/hle/user32_window.h"
++#include "runtime/hle/win32.h"
++
++namespace recomp::hle {
++namespace {
++
++using namespace win32;
++
++constexpr uint32_t kWmInitDialog = 0x110, kWmCommand = 0x111, kWmClose = 0x10;
++constexpr uint32_t kWmCtlColorFirst = 0x132, kWmCtlColorLast = 0x138;
++constexpr uint32_t kDwlMsgResult = 0, kDwlDlgProc = 4, kIdCancel = 2;
++constexpr uint32_t kRtDialog = 5, kDsSetFont = 0x40;
++constexpr uint32_t kWsChild = 0x40000000, kWsVisible = 0x10000000;
++constexpr uint32_t kWsDisabled = 0x08000000, kWsTabStop = 0x00010000;
++constexpr uint32_t kSwShowNormal = 1;
++
++uint32_t Api(Ctx& c, const char* name, std::initializer_list<uint64_t> args) {
++  return uint32_t(CallGuest(
++      c, ProcAddress(ModuleHandle("user32.dll"), name), args));
++}
++
++// Reads a template front to back.
++struct Reader {
++  uint32_t p;
++  uint16_t Word() {
++    p += 2;
++    return Rd16(p - 2);
++  }
++  uint32_t Dword() {
++    p += 4;
++    return Rd32(p - 4);
++  }
++  // A string-or-ordinal field: an ordinal as "#n", else the text.
++  std::string Name() {
++    const uint16_t first = Word();
++    if (first == 0xFFFF) return "#" + std::to_string(Word());
++    std::u16string text;
++    for (uint16_t ch = first; ch; ch = Word()) text.push_back(ch);
++    return Narrow(text);
++  }
++};
++
++struct Item {
++  uint32_t style = 0, exstyle = 0, id = 0;
++  int x = 0, y = 0, cx = 0, cy = 0;
++  std::string cls, title;
++};
++
++struct Template {
++  Item dialog;  // cls empty: the dialog class
++  std::vector<Item> items;
++};
++
++// The window class of a control's class field.
++std::string ControlClass(const std::string& name) {
++  static const char* const kClasses[] = {"button",  "edit",      "static",
++                                         "listbox", "scrollbar", "combobox"};
++  for (int i = 0; i < 6; i++)
++    if (name == "#" + std::to_string(0x80 + i)) return kClasses[i];
++  return name;
++}
++
++void ReadBox(Reader& r, Item* item) {
++  item->x = int16_t(r.Word());
++  item->y = int16_t(r.Word());
++  item->cx = int16_t(r.Word());
++  item->cy = int16_t(r.Word());
++}
++
++Template Parse(uint32_t data) {
++  const bool extended = Rd16(data) == 1 && Rd16(data + 2) == 0xFFFF;
++  Reader r{data + (extended ? 8u : 0u)};  // version, signature and help id
++  Template t;
++  Item& d = t.dialog;
++  if (extended) {
++    d.exstyle = r.Dword();
++    d.style = r.Dword();
++  } else {
++    d.style = r.Dword();
++    d.exstyle = r.Dword();
++  }
++  const uint16_t count = r.Word();
++  ReadBox(r, &d);
++  r.Name();  // menu
++  d.cls = r.Name();
++  d.title = r.Name();
++  if (d.style & kDsSetFont) {
++    r.p += extended ? 6 : 2;  // point size [, weight, italic, charset]
++    r.Name();                 // typeface
++  }
++  for (uint16_t i = 0; i < count; i++) {
++    r.p = (r.p + 3) & ~3u;
++    Item item;
++    if (extended) {
++      r.Dword();  // help id
++      item.exstyle = r.Dword();
++      item.style = r.Dword();
++      ReadBox(r, &item);
++      item.id = r.Dword();
++    } else {
++      item.style = r.Dword();
++      item.exstyle = r.Dword();
++      ReadBox(r, &item);
++      item.id = r.Word();
++    }
++    item.cls = ControlClass(r.Name());
++    item.title = r.Name();
++    if (item.title.starts_with("#")) item.title.clear();  // a resource id
++    r.p += r.Word();                                      // creation data
++    t.items.push_back(item);
++  }
++  return t;
++}
++
++// CreateWindowExA for one template entry, in dialog units.
++uint32_t Create(Ctx& c, const Item& item, const std::string& cls,
++                uint32_t style, uint32_t parent, uint32_t id,
++                uint32_t instance) {
++  const uint32_t strings =
++      HeapAllocProcess(uint32_t(cls.size() + item.title.size() + 2), true);
++  const uint32_t title = strings + uint32_t(cls.size()) + 1;
++  PutStr(strings, cls);
++  PutStr(title, item.title);
++  const uint32_t hwnd = Api(
++      c, "CreateWindowExA",
++      {item.exstyle, strings, title, style, uint32_t(item.x * 6 / 4),
++       uint32_t(item.y * 13 / 8), uint32_t(item.cx * 6 / 4),
++       uint32_t(item.cy * 13 / 8), parent, id, instance, 0});
++  HeapFreeProcess(strings);
++  return hwnd;
++}
++
++// CreateDialogParamA(instance, template, parent, procedure, parameter)
++HLE("user32.dll", CreateDialogParamA, 5) {
++  const uint32_t instance = uint32_t(Arg(c, 0)), parent = uint32_t(Arg(c, 2)),
++                 proc = uint32_t(Arg(c, 3)), param = uint32_t(Arg(c, 4));
++  const uint32_t data =
++      ModuleResource(instance, kRtDialog, uint32_t(Arg(c, 1)));
++  if (!data) {
++    SetLastError(kErrorResourceNameNotFound);
++    return 0;
++  }
++  const Template t = Parse(data);
++  const std::string cls = t.dialog.cls.empty() ? "#32770" : t.dialog.cls;
++  const uint32_t dialog = Create(c, t.dialog, cls, t.dialog.style & ~kWsVisible,
++                                 parent, 0, instance);
++  if (!dialog) return 0;
++  Api(c, "SetWindowLongA", {dialog, kDwlDlgProc, proc});
++  uint32_t focus = 0;
++  for (const Item& item : t.items) {
++    const uint32_t child = Create(c, item, item.cls, item.style | kWsChild,
++                                  dialog, item.id, instance);
++    const uint32_t wanted = kWsTabStop | kWsVisible;
++    if (!focus && (item.style & (wanted | kWsDisabled)) == wanted)
++      focus = child;
++  }
++  Api(c, "SendMessageA", {dialog, kWmInitDialog, focus, param});
++  if (t.dialog.style & kWsVisible)
++    Api(c, "ShowWindow", {dialog, kSwShowNormal});
++  return dialog;
++}
++
++// The window procedure of class #32770.
++HLE_NAMED("user32.dll", "<#32770>", DialogWndProc, 4) {
++  const uint32_t hwnd = uint32_t(Arg(c, 0)), msg = uint32_t(Arg(c, 1)),
++                 wp = uint32_t(Arg(c, 2)), lp = uint32_t(Arg(c, 3));
++  Api(c, "SetWindowLongA", {hwnd, kDwlMsgResult, 0});
++  const uint32_t proc = Api(c, "GetWindowLongA", {hwnd, kDwlDlgProc});
++  const uint32_t handled =
++      proc ? uint32_t(CallWndProc(c, proc, hwnd, msg, wp, lp)) : 0;
++  if (handled) {
++    const bool direct = msg == kWmInitDialog ||
++                        (msg >= kWmCtlColorFirst && msg <= kWmCtlColorLast);
++    return direct ? handled
++                  : Api(c, "GetWindowLongA", {hwnd, kDwlMsgResult});
++  }
++  if (msg == kWmClose) {
++    Api(c, "PostMessageA", {hwnd, kWmCommand, kIdCancel, 0});
++    return 0;
++  }
++  return Api(c, "DefWindowProcA", {hwnd, msg, wp, lp});
++}
++
++HLE("user32.dll", SendDlgItemMessageA, 5) {
++  const uint32_t item = Api(c, "GetDlgItem", {Arg(c, 0), Arg(c, 1)});
++  return item ? Api(c, "SendMessageA",
++                    {item, Arg(c, 2), Arg(c, 3), Arg(c, 4)})
++              : 0;
++}
++
++HLE("user32.dll", SetDlgItemTextA, 3) {
++  const uint32_t item = Api(c, "GetDlgItem", {Arg(c, 0), Arg(c, 1)});
++  return item ? Api(c, "SetWindowTextA", {item, Arg(c, 2)}) : 0;
++}
++
++}  // namespace
++}  // namespace recomp::hle
+diff --git a/src/runtime/hle/user32_window.cpp b/src/runtime/hle/user32_window.cpp
+index a03e171..3e682b3 100644
+--- a/src/runtime/hle/user32_window.cpp
++++ b/src/runtime/hle/user32_window.cpp
+@@ -1244,10 +1244,11 @@ std::string WideClassKey(uint32_t name) {
+ void EnsureSystemClasses() {
+   std::lock_guard<std::recursive_mutex> l(g_mu);
+   if (g_classes.count("edit")) return;
+-  for (const char* n : {"static", "edit", "button"}) {
++  for (const char* n : {"static", "edit", "button", "combobox", "#32770"}) {
+     WndClass k;
+     k.name = n;
+     k.wndproc = ThunkFor("user32.dll", std::string("<") + n + ">");
++    if (k.name == "#32770") k.wnd_extra = 30;  // DLGWINDOWEXTRA
+     k.atom = g_next_atom++;
+     g_classes[n] = k;
+   }
+@@ -1437,13 +1438,22 @@ HLE("user32.dll", CreateWindowExA, 12) {
+   return hwnd;
+ }
+ 
+-HLE("user32.dll", DestroyWindow, 1) {
+-  uint32_t hwnd = Arg(c, 0);
++// Destroys a window after its children: WM_DESTROY reaches the parent first,
++// WM_NCDESTROY the children first.
++uint32_t DestroyTree(uint32_t hwnd) {
+   {
+     std::lock_guard<std::recursive_mutex> l(g_mu);
+     if (!Win(hwnd)) return 0;
+   }
+   Send(hwnd, WM_DESTROY, 0, 0);
++  std::vector<uint32_t> children;
++  {
++    std::lock_guard<std::recursive_mutex> l(g_mu);
++    for (const auto& [h, w] : g_windows)
++      if (!w.destroyed && (w.style & WS_CHILD) && w.parent == hwnd)
++        children.push_back(h);
++  }
++  for (const uint32_t child : children) DestroyTree(child);
+   Send(hwnd, WM_NCDESTROY, 0, 0);
+   std::lock_guard<std::recursive_mutex> l(g_mu);
+   if (Window* w = Win(hwnd)) {
+@@ -1462,6 +1472,8 @@ HLE("user32.dll", DestroyWindow, 1) {
+   return 1;
+ }
+ 
++HLE("user32.dll", DestroyWindow, 1) { return DestroyTree(Arg(c, 0)); }
++
+ HLE("user32.dll", IsWindow, 1) {
+   std::lock_guard<std::recursive_mutex> l(g_mu);
+   return Win(Arg(c, 0)) ? 1 : 0;
+@@ -1713,6 +1725,16 @@ HLE("user32.dll", GetWindow, 2) {
+   return Arg(c, 1) == 4 ? w->parent : 0;
+ }
+ 
++// The child of `dialog` with control id `id`; creation order breaks ties.
++HLE("user32.dll", GetDlgItem, 2) {
++  std::lock_guard<std::recursive_mutex> l(g_mu);
++  for (const auto& [h, w] : g_windows)
++    if (!w.destroyed && (w.style & WS_CHILD) && w.parent == Arg(c, 0) &&
++        w.id == Arg(c, 1))
++      return h;
++  return 0;
++}
++
+ HLE("user32.dll", GetLastActivePopup, 1) { return Arg(c, 0); }
+ 
+ HLE("user32.dll", FindWindowA, 2) {
+@@ -2048,7 +2070,8 @@ HLE("user32.dll", DefWindowProcA, 4) {
+ 
+ // ---- built-in control classes ------------------------------------------------------
+ //
+-// "static", "edit" and "button" exist in every Windows process. Nothing is
++// The control classes exist in every Windows process (the dialog class is
++// user32_dialog.cpp's). Nothing is
+ // drawn; the text (the window title) and state are kept so the game can
+ // read them back. A read-only multi-line edit is a log the game appends to
+ // (a dedicated console window): appended text is echoed to stdout,
+@@ -2149,6 +2172,23 @@ HLE_NAMED("user32.dll", "<button>", ButtonWndProc, 4) {
+   return CallDefWindowProc(c, hwnd, msg, wp, lp);
+ }
+ 
++// Only text is kept: list messages are reported as not modelled.
++HLE_NAMED("user32.dll", "<combobox>", ComboBoxWndProc, 4) {
++  uint32_t hwnd = Arg(c, 0), msg = Arg(c, 1), wp = Arg(c, 2), lp = Arg(c, 3),
++           r = 0;
++  {
++    std::lock_guard<std::recursive_mutex> l(g_mu);
++    Window* w = Win(hwnd);
++    if (!w) return 0;
++    if (CommonControlMsg(*w, msg, wp, lp, &r)) return r;
++    if (msg >= 0x0140 && msg <= 0x0164) {
++      UnhandledControlMsg("combobox", msg);
++      return 0;
++    }
++  }
++  return CallDefWindowProc(c, hwnd, msg, wp, lp);
++}
++
+ HLE_NAMED("user32.dll", "<edit>", EditWndProc, 4) {
+   uint32_t hwnd = Arg(c, 0), msg = Arg(c, 1), wp = Arg(c, 2), lp = Arg(c, 3), r = 0;
+   std::string echo;

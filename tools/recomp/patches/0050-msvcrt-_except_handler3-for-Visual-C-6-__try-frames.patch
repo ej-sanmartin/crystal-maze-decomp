@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 01:51:53 -0500
+Subject: [PATCH] msvcrt: _except_handler3 for Visual C++ 6 __try frames
+
+---
+ CMakeLists.txt                   |  1 +
+ src/runtime/hle/kernel32_state.h |  3 ++
+ src/runtime/hle/msvcrt_eh.cpp    | 18 ++++----
+ src/runtime/hle/msvcrt_misc.cpp  |  2 +-
+ src/runtime/hle/msvcrt_seh.cpp   | 75 ++++++++++++++++++++++++++++++++
+ 5 files changed, 89 insertions(+), 10 deletions(-)
+ create mode 100644 src/runtime/hle/msvcrt_seh.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 956bca8..20de702 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -102,6 +102,7 @@ add_library(recomp_runtime SHARED
+   src/runtime/hle/kernel32_seh.cpp
+   src/runtime/hle/seh64.cpp
+   src/runtime/hle/msvcrt_eh.cpp
++  src/runtime/hle/msvcrt_seh.cpp
+   src/runtime/hle/msvcrt.cpp
+   src/runtime/hle/msvcrt_init.cpp
+   src/runtime/hle/msvcrt_math.cpp
+diff --git a/src/runtime/hle/kernel32_state.h b/src/runtime/hle/kernel32_state.h
+index 5dfdfd1..6961da9 100644
+--- a/src/runtime/hle/kernel32_state.h
++++ b/src/runtime/hle/kernel32_state.h
+@@ -41,6 +41,9 @@ bool SehDispatch(Ctx& c, uint32_t code, uint32_t flags, uint32_t nparams,
+ // with the unwinding flag and pops them. `rec` 0 makes a STATUS_UNWIND
+ // record. `eip` is the CONTEXT's EIP.
+ void SehUnwind(Ctx& c, uint32_t target, uint32_t rec, uint32_t eip);
++// Calls a filter, unwind action or catch funclet with EBP set to its
++// frame's and returns its EAX (msvcrt_eh.cpp).
++uint32_t CallFunclet(Ctx& c, uint32_t fn, uint32_t ebp);
+ }  // namespace hle
+ 
+ // QueryPerformanceCounter's clock: 100 ns ticks (QueryPerformanceFrequency
+diff --git a/src/runtime/hle/msvcrt_eh.cpp b/src/runtime/hle/msvcrt_eh.cpp
+index 9059db0..4f077b5 100644
+--- a/src/runtime/hle/msvcrt_eh.cpp
++++ b/src/runtime/hle/msvcrt_eh.cpp
+@@ -32,6 +32,15 @@
+ #include "runtime/log.h"
+ 
+ namespace recomp::hle {
++// Calls an unwind action or catch funclet with EBP set to its frame's.
++uint32_t CallFunclet(Ctx& c, uint32_t fn, uint32_t ebp) {
++  uint32_t saved = c.ebp;
++  c.ebp = ebp;
++  uint32_t r = uint32_t(CallGuest(c, fn, {}));
++  c.ebp = saved;
++  return r;
++}
++
+ namespace {
+ 
+ constexpr uint32_t kCxxCode = 0xE06D7363;  // 'msc' | 0xE0000000
+@@ -64,15 +73,6 @@ void CheckMagic(uint32_t fi) {
+ 
+ std::string TypeName(uint32_t td) { return td ? GStr(td + 8) : "(...)"; }
+ 
+-// Calls an unwind action or catch funclet with EBP set to its frame's.
+-uint32_t CallFunclet(Ctx& c, uint32_t fn, uint32_t ebp) {
+-  uint32_t saved = c.ebp;
+-  c.ebp = ebp;
+-  uint32_t r = uint32_t(CallGuest(c, fn, {}));
+-  c.ebp = saved;
+-  return r;
+-}
+-
+ // Runs the frame's unwind actions from its current state down to `stop`.
+ void LocalUnwind(Ctx& c, uint32_t frame, uint32_t fi, int32_t stop) {
+   const uint32_t map = Rd32(fi + 8);
+diff --git a/src/runtime/hle/msvcrt_misc.cpp b/src/runtime/hle/msvcrt_misc.cpp
+index 949a3ef..b2866a1 100644
+--- a/src/runtime/hle/msvcrt_misc.cpp
++++ b/src/runtime/hle/msvcrt_misc.cpp
+@@ -3,7 +3,7 @@
+ // experiments/recomp_fixtures/grp_crt_misc.c, compared with Wine's msvcrt.
+ // Deferred (a call is fatal and named): _chdir, _tempnam, raise,
+ // _beginthread, _purecall, ?terminate@@YAXXZ, ??1type_info@@UAE@XZ,
+-// _except_handler3, _setjmp3.
++// _setjmp3.
+ 
+ #include <algorithm>
+ #include <cstdint>
+diff --git a/src/runtime/hle/msvcrt_seh.cpp b/src/runtime/hle/msvcrt_seh.cpp
+new file mode 100644
+index 0000000..2feb4e8
+--- /dev/null
++++ b/src/runtime/hle/msvcrt_seh.cpp
+@@ -0,0 +1,75 @@
++// msvcrt: _except_handler3, the handler of Visual C++ 6 __try frames.
++//
++// Layout around the registration record (the establisher frame):
++//   +0 previous, +4 handler, +8 scope table, +12 try level, +16 saved EBP;
++//   -4 the exception pointers, -8 the saved ESP.
++// A scope table entry is {enclosing level, filter, block}; without a filter
++// the block is a __finally. Records: experiments/recomp_fixtures/grp_seh3.c,
++// compared with Wine.
++
++#include "runtime/hle/hle.h"
++#include "runtime/hle/kernel32_state.h"
++#include "runtime/lifted.h"
++
++namespace recomp::hle {
++namespace {
++
++constexpr uint32_t kUnwinding = 0x2 | 0x4;  // UNWINDING | EXIT_UNWIND
++constexpr int32_t kNoTry = -1;
++constexpr uint32_t kContinueExecution = 0, kContinueSearch = 1;
++
++uint32_t Entry(uint32_t frame, int32_t level) {
++  return Rd32(frame + 8) + 12 * uint32_t(level);
++}
++
++// Leaves the frame's try blocks down to `stop`, running their __finally
++// blocks.
++void LocalUnwind3(Ctx& c, uint32_t frame, int32_t stop) {
++  int32_t level = int32_t(Rd32(frame + 12));
++  while (level != kNoTry && level != stop) {
++    const uint32_t entry = Entry(frame, level);
++    Wr32(frame + 12, Rd32(entry));
++    if (!Rd32(entry + 4)) CallFunclet(c, Rd32(entry + 8), frame + 16);
++    level = int32_t(Rd32(frame + 12));
++  }
++}
++
++// EXCEPTION_DISPOSITION __cdecl _except_handler3(rec, frame, ctx, dc). A
++// filter that takes the exception does not return here: its block resumes
++// in the function owning the frame.
++HLE("msvcrt.dll", _except_handler3, kCdecl) {
++  const uint32_t rec = uint32_t(Arg(c, 0)), frame = uint32_t(Arg(c, 1)),
++                 context = uint32_t(Arg(c, 2));
++  if (Rd32(rec + 4) & kUnwinding) {  // this frame is being left
++    LocalUnwind3(c, frame, kNoTry);
++    return kContinueSearch;
++  }
++  const uint32_t saved_esp = c.esp, ebp = frame + 16;
++  c.esp -= 8;  // EXCEPTION_POINTERS for GetExceptionInformation()
++  Wr32(c.esp, rec);
++  Wr32(c.esp + 4, context);
++  Wr32(frame - 4, c.esp);
++  for (int32_t level = int32_t(Rd32(frame + 12)); level != kNoTry;
++       level = int32_t(Rd32(Entry(frame, level)))) {
++    const uint32_t entry = Entry(frame, level);
++    if (!Rd32(entry + 4)) continue;
++    const int32_t verdict = int32_t(CallFunclet(c, Rd32(entry + 4), ebp));
++    if (verdict < 0) {  // EXCEPTION_CONTINUE_EXECUTION
++      c.esp = saved_esp;
++      return kContinueExecution;
++    }
++    if (!verdict) continue;  // EXCEPTION_CONTINUE_SEARCH
++    const uint32_t from = Rd32(rec + 0xC);
++    SehUnwind(c, frame, rec, from);
++    LocalUnwind3(c, frame, level);
++    Wr32(frame + 12, Rd32(entry));
++    c.esp = Rd32(frame - 8);
++    c.ebp = ebp;
++    throw GuestResume{Rd32(entry + 8), ebp, from};
++  }
++  c.esp = saved_esp;
++  return kContinueSearch;
++}
++
++}  // namespace
++}  // namespace recomp::hle

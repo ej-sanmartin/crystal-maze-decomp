@@ -1,0 +1,375 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 13:12:26 -0500
+Subject: [PATCH] oleaut32: LoadTypeLib reads the TYPELIB resource of PE files
+
+---
+ CMakeLists.txt                       |  1 +
+ src/runtime/hle/pe_resource.cpp      | 98 ++++++++++++++++++++++++++++
+ src/runtime/hle/pe_resource.h        | 18 +++++
+ src/runtime/hle/typelib_com.cpp      | 25 ++++++-
+ src/runtime/hle/typelib_com.h        |  8 ++-
+ src/runtime/hle/typelib_registry.cpp | 12 ++--
+ src/runtime/hle/version.cpp          | 73 +++------------------
+ 7 files changed, 161 insertions(+), 74 deletions(-)
+ create mode 100644 src/runtime/hle/pe_resource.cpp
+ create mode 100644 src/runtime/hle/pe_resource.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c3f8c4d..d4d33b1 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -111,6 +111,7 @@ add_library(recomp_runtime SHARED
+   src/runtime/hle/crt_stdio.cpp
+   src/runtime/hle/crt_scanf.cpp
+   src/runtime/hle/kernel32_misc.cpp
++  src/runtime/hle/pe_resource.cpp
+   src/runtime/hle/version.cpp
+   src/runtime/hle/user32_rect.cpp
+   src/runtime/hle/user32_dialog.cpp
+diff --git a/src/runtime/hle/pe_resource.cpp b/src/runtime/hle/pe_resource.cpp
+new file mode 100644
+index 0000000..abdd3f8
+--- /dev/null
++++ b/src/runtime/hle/pe_resource.cpp
+@@ -0,0 +1,98 @@
++// Bounds-checked walk of a PE file's resource directory.
++
++#include "runtime/hle/pe_resource.h"
++
++#include <cctype>
++#include <cstdlib>
++#include <cstring>
++
++namespace recomp::hle {
++namespace {
++
++constexpr uint32_t kErrorBadFormat = 11, kErrorNoResources = 1812,
++                   kErrorNoResourceType = 1813;
++constexpr uint32_t kDirectoryBit = 0x80000000, kNameBit = 0x80000000;
++
++// Bounds-checked little-endian reads of a file; 0 past the end.
++struct FileBytes {
++  const std::vector<uint8_t>& data;
++  uint32_t Read(size_t offset, int size) const {
++    uint32_t v = 0;
++    if (offset > data.size() || data.size() - offset < size_t(size)) return 0;
++    std::memcpy(&v, data.data() + offset, size_t(size));
++    return v;
++  }
++};
++
++// The file offset of `rva`, or 0 if no section holds it.
++size_t OffsetOf(const FileBytes& f, size_t sections, uint32_t count,
++                uint32_t rva) {
++  for (uint32_t i = 0; i < count; i++) {
++    const size_t s = sections + 40 * i;
++    const uint32_t va = f.Read(s + 12, 4), raw_size = f.Read(s + 16, 4);
++    if (rva >= va && rva - va < raw_size)
++      return size_t(f.Read(s + 20, 4)) + (rva - va);
++  }
++  return 0;
++}
++
++// Whether the counted UTF-16 string at `at` is `name`, ignoring ASCII case.
++bool NameIs(const FileBytes& f, size_t at, const std::string& name) {
++  if (f.Read(at, 2) != name.size()) return false;
++  for (size_t i = 0; i < name.size(); i++)
++    if (std::toupper(int(f.Read(at + 2 + 2 * i, 2))) !=
++        std::toupper(static_cast<unsigned char>(name[i])))
++      return false;
++  return true;
++}
++
++// The offset field of the entry of the directory at `dir` that is named
++// `name`, or has id `id`, or (with neither) comes first; 0 if none.
++uint32_t Entry(const FileBytes& f, size_t root, size_t dir, uint32_t id,
++               const std::string& name) {
++  const uint32_t count = f.Read(dir + 12, 2) + f.Read(dir + 14, 2);
++  for (uint32_t i = 0; i < count; i++) {
++    const size_t e = dir + 16 + 8 * i;
++    const uint32_t key = f.Read(e, 4);
++    const bool match = !name.empty()
++                           ? (key & kNameBit) &&
++                                 NameIs(f, root + (key & ~kNameBit), name)
++                           : !id || key == id;
++    if (match) return f.Read(e + 4, 4);
++  }
++  return 0;
++}
++
++}  // namespace
++
++uint32_t PeResource(const std::vector<uint8_t>& file, const std::string& type,
++                    uint32_t name, std::vector<uint8_t>* out) {
++  const FileBytes f{file};
++  const size_t pe = f.Read(0x3C, 4);
++  if (f.Read(0, 2) != 0x5A4D || f.Read(pe, 4) != 0x4550) return kErrorBadFormat;
++  const size_t optional = pe + 24, sections = optional + f.Read(pe + 20, 2);
++  const uint32_t count = f.Read(pe + 6, 2);
++  // Data directory 2 is the resource table (PE32+ has a longer header).
++  const size_t dirs = optional + (f.Read(optional, 2) == 0x20B ? 112 : 96);
++  const uint32_t rva = f.Read(dirs + 16, 4);
++  const size_t root = rva ? OffsetOf(f, sections, count, rva) : 0;
++  if (!root) return kErrorNoResources;
++  const bool numeric = !type.empty() && type[0] == '#';
++  uint32_t next = Entry(
++      f, root, root,
++      numeric ? uint32_t(std::strtoul(type.c_str() + 1, nullptr, 10)) : 0,
++      numeric ? std::string() : type);
++  if (!(next & kDirectoryBit)) return kErrorNoResourceType;
++  next = Entry(f, root, root + (next & ~kDirectoryBit), name, "");
++  if (!(next & kDirectoryBit)) return kErrorNoResourceType;
++  next = Entry(f, root, root + (next & ~kDirectoryBit), 0, "");  // language
++  if (!next || (next & kDirectoryBit)) return kErrorNoResourceType;
++  const size_t start = OffsetOf(f, sections, count, f.Read(root + next, 4));
++  const uint32_t size = f.Read(root + next + 4, 4);
++  if (!start || start > file.size() || size > file.size() - start)
++    return kErrorBadFormat;
++  out->assign(file.begin() + start, file.begin() + start + size);
++  return 0;
++}
++
++}  // namespace recomp::hle
+diff --git a/src/runtime/hle/pe_resource.h b/src/runtime/hle/pe_resource.h
+new file mode 100644
+index 0000000..18844e8
+--- /dev/null
++++ b/src/runtime/hle/pe_resource.h
+@@ -0,0 +1,18 @@
++#pragma once
++// Resources of a PE file read from disk, for the APIs that take a file name
++// rather than a loaded module (version.dll, LoadTypeLib).
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace recomp::hle {
++
++// Copies the first language of resource (type, name) of the PE image in
++// `file` to `out`. `type` is a name ("TYPELIB") or "#n"; name 0 takes the
++// first one. Returns 0, or the Win32 error: not a PE image (11), no
++// resources (1812), no such resource (1813).
++uint32_t PeResource(const std::vector<uint8_t>& file, const std::string& type,
++                    uint32_t name, std::vector<uint8_t>* out);
++
++}  // namespace recomp::hle
+diff --git a/src/runtime/hle/typelib_com.cpp b/src/runtime/hle/typelib_com.cpp
+index ec4794e..9116840 100644
+--- a/src/runtime/hle/typelib_com.cpp
++++ b/src/runtime/hle/typelib_com.cpp
+@@ -4,12 +4,14 @@
+ // ITypeInfo2/ITypeComp are not provided: their vtable slots are fatal and
+ // named when called, rather than returning invented data.
+ 
++#include <cstdlib>
+ #include <fstream>
+ #include <iterator>
+ 
+ #include "runtime/hle/com.h"
+ #include "runtime/hle/hle.h"
+ #include "runtime/hle/kernel32_state.h"
++#include "runtime/hle/pe_resource.h"
+ #include "runtime/hle/typelib_com.h"
+ #include "runtime/log.h"
+ 
+@@ -86,10 +88,31 @@ uint32_t Qi(uint32_t self, uint32_t iid, uint32_t out, const guest::GUID& own) {
+ 
+ namespace tlb {
+ 
+-uint32_t LoadFile(const std::string& guest_path, std::shared_ptr<Lib>* lib) {
++uint32_t SplitIndex(std::string* path) {
++  const size_t slash = path->find_last_of('\\');
++  const size_t dot = path->find_last_of('.');
++  if (dot == std::string::npos || slash == std::string::npos || dot > slash ||
++      slash + 1 == path->size() ||
++      path->find_first_not_of("0123456789", slash + 1) != std::string::npos)
++    return 1;
++  const uint32_t index =
++      uint32_t(std::strtoul(path->c_str() + slash + 1, nullptr, 10));
++  path->erase(slash);
++  return index;
++}
++
++uint32_t LoadFile(const std::string& spec, std::shared_ptr<Lib>* lib) {
++  std::string guest_path = spec;
++  const uint32_t index = SplitIndex(&guest_path);
+   std::ifstream f(HostPath(guest_path), std::ios::binary);
+   if (!f) return kTypeECantLoadLibrary;
+   std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), {});
++  if (bytes.size() > 2 && bytes[0] == 'M' && bytes[1] == 'Z') {
++    std::vector<uint8_t> resource;
++    if (PeResource(bytes, "TYPELIB", index, &resource))
++      return kTypeECantLoadLibrary;
++    bytes.swap(resource);
++  }
+   std::string why;
+   *lib = typelib::Parse(bytes, &why);
+   if (!*lib) {
+diff --git a/src/runtime/hle/typelib_com.h b/src/runtime/hle/typelib_com.h
+index 631d362..2e492c7 100644
+--- a/src/runtime/hle/typelib_com.h
++++ b/src/runtime/hle/typelib_com.h
+@@ -15,8 +15,12 @@ constexpr uint32_t kTypeELibNotRegistered = 0x8002801D,
+                    kTypeEElementNotFound = 0x8002802B,
+                    kTypeEInvalidState = 0x80028029;
+ 
+-// Loads and parses the type library file at a guest path. 0 or the
+-// HRESULT LoadTypeLib returns (TYPE_E_CANTLOADLIBRARY).
++// Removes a trailing "\<n>" after a file name (the number of a TYPELIB
++// resource) from `path` and returns it, or 1 when there is none.
++uint32_t SplitIndex(std::string* path);
++// Loads and parses the type library at a guest path: a .tlb file, or the
++// TYPELIB resource of a PE file. 0 or the HRESULT LoadTypeLib returns
++// (TYPE_E_CANTLOADLIBRARY).
+ uint32_t LoadFile(const std::string& guest_path, std::shared_ptr<typelib::Lib>* lib);
+ // A guest ITypeLib for `lib` (reference count 1 more than before).
+ uint32_t WrapLib(const std::shared_ptr<typelib::Lib>& lib);
+diff --git a/src/runtime/hle/typelib_registry.cpp b/src/runtime/hle/typelib_registry.cpp
+index b09bd5d..240a1ee 100644
+--- a/src/runtime/hle/typelib_registry.cpp
++++ b/src/runtime/hle/typelib_registry.cpp
+@@ -99,13 +99,9 @@ std::string RegisteredPath(uint32_t guid_va, uint16_t major, uint16_t minor,
+ 
+ namespace {
+ 
+-// Registered paths may end in "\<n>" (a resource index): only files here.
++// Registered paths may end in "\<n>" (a resource index): the file alone.
+ std::string PlainPath(std::string p) {
+-  const size_t slash = p.find_last_of('\\');
+-  const size_t dot = p.find_last_of('.');
+-  if (dot != std::string::npos && slash != std::string::npos && dot < slash &&
+-      p.find_first_not_of("0123456789", slash + 1) == std::string::npos)
+-    p.erase(slash);
++  tlb::SplitIndex(&p);
+   return p;
+ }
+ 
+@@ -154,7 +150,7 @@ HLE_NAMED("oleaut32.dll", "#162", LoadRegTypeLib, 5) {
+     return hr;
+   }
+   std::shared_ptr<typelib::Lib> lib;
+-  if (uint32_t err = tlb::LoadFile(PlainPath(path), &lib)) return err;
++  if (uint32_t err = tlb::LoadFile(path, &lib)) return err;
+   Wr32(Arg(c, 4), tlb::WrapLib(lib));
+   return 0;
+ }
+@@ -192,7 +188,7 @@ HLE_NAMED("oleaut32.dll", "#186", UnRegisterTypeLib, 5) {
+       tlb::RegisteredPath(Arg(c, 0), major, minor, uint32_t(Arg(c, 3)), &hr, &found);
+   if (hr) return hr;
+   std::shared_ptr<typelib::Lib> lib;
+-  if (!tlb::LoadFile(PlainPath(path), &lib)) {
++  if (!tlb::LoadFile(path, &lib)) {
+     for (const typelib::Info& ti : lib->infos) {
+       const uint32_t p = HeapAllocProcess(16, false);
+       std::memcpy(GPtr(p), &ti.guid, 16);
+diff --git a/src/runtime/hle/version.cpp b/src/runtime/hle/version.cpp
+index af43a93..4667c20 100644
+--- a/src/runtime/hle/version.cpp
++++ b/src/runtime/hle/version.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include "runtime/hle/hle.h"
+ #include "runtime/hle/kernel32_state.h"
++#include "runtime/hle/pe_resource.h"
+ #include "runtime/hle/win32.h"
+ 
+ namespace recomp::hle {
+@@ -18,79 +19,25 @@ namespace {
+ 
+ using namespace win32;
+ 
+-constexpr uint32_t kErrorBadFormat = 11, kErrorNoResources = 1812,
+-                   kErrorNoResourceType = 1813;
+-constexpr uint32_t kDirectoryBit = 0x80000000, kRtVersion = 16;
+-
+-// Bounds-checked little-endian reads of a file; 0 past the end.
+-struct FileBytes {
+-  std::vector<char> data;
+-  uint32_t Read(size_t offset, int size) const {
+-    uint32_t v = 0;
+-    if (offset > data.size() || data.size() - offset < size_t(size)) return 0;
+-    std::memcpy(&v, data.data() + offset, size_t(size));
+-    return v;
+-  }
+-};
+-
+-// The file offset of `rva`, or 0 if no section holds it.
+-size_t OffsetOf(const FileBytes& f, size_t sections, uint32_t count,
+-                uint32_t rva) {
+-  for (uint32_t i = 0; i < count; i++) {
+-    const size_t s = sections + 40 * i;
+-    const uint32_t va = f.Read(s + 12, 4), raw_size = f.Read(s + 16, 4);
+-    if (rva >= va && rva - va < raw_size)
+-      return size_t(f.Read(s + 20, 4)) + (rva - va);
+-  }
+-  return 0;
+-}
+-
+-// The offset field of the entry with id `id` (or, with id 0, of the first
+-// entry) of the resource directory at `dir`; 0 if there is none.
+-uint32_t Entry(const FileBytes& f, size_t dir, uint32_t id) {
+-  const uint32_t count = f.Read(dir + 12, 2) + f.Read(dir + 14, 2);
+-  for (uint32_t i = 0; i < count; i++) {
+-    const size_t e = dir + 16 + 8 * i;
+-    if (!id || f.Read(e, 4) == id) return f.Read(e + 4, 4);
+-  }
+-  return 0;
+-}
++constexpr uint32_t kErrorBadFormat = 11;
+ 
+ // Reads the VS_VERSIONINFO block of the PE file at guest `path` into `out`.
+ // Returns 0, or the Win32 error to report.
+-uint32_t LoadVersion(const std::string& path, std::vector<char>* out) {
++uint32_t LoadVersion(const std::string& path, std::vector<uint8_t>* out) {
+   std::ifstream in(HostPath(path), std::ios::binary);
+   if (!in) return kErrorFileNotFound;
+-  FileBytes f{{std::istreambuf_iterator<char>(in), {}}};
+-  const size_t pe = f.Read(0x3C, 4);
+-  if (f.Read(0, 2) != 0x5A4D || f.Read(pe, 4) != 0x4550) return kErrorBadFormat;
+-  const size_t optional = pe + 24, sections = optional + f.Read(pe + 20, 2);
+-  const uint32_t count = f.Read(pe + 6, 2);
+-  // Data directory 2 is the resource table (PE32+ has a longer header).
+-  const size_t dirs = optional + (f.Read(optional, 2) == 0x20B ? 112 : 96);
+-  const uint32_t rva = f.Read(dirs + 16, 4);
+-  const size_t root = rva ? OffsetOf(f, sections, count, rva) : 0;
+-  if (!root) return kErrorNoResources;
+-  uint32_t next = Entry(f, root, kRtVersion);
+-  if (!(next & kDirectoryBit)) return kErrorNoResourceType;
+-  next = Entry(f, root + (next & ~kDirectoryBit), 0);  // first name
+-  if (!(next & kDirectoryBit)) return kErrorNoResourceType;
+-  next = Entry(f, root + (next & ~kDirectoryBit), 0);  // first language
+-  if (!next || (next & kDirectoryBit)) return kErrorNoResourceType;
+-  const size_t start = OffsetOf(f, sections, count, f.Read(root + next, 4));
+-  const uint32_t size = f.Read(root + next + 4, 4);
+-  if (!start || start > f.data.size() || size > f.data.size() - start ||
+-      size < 6 || f.Read(start, 2) > size)
+-    return kErrorBadFormat;
++  const std::vector<uint8_t> file{std::istreambuf_iterator<char>(in), {}};
++  if (const uint32_t error = PeResource(file, "#16", 0, out)) return error;
+   // wLength: the root block without any padding of the resource.
+-  out->assign(f.data.begin() + start,
+-              f.data.begin() + start + f.Read(start, 2));
++  const size_t length = out->size() < 6 ? 0 : (*out)[0] | (*out)[1] << 8;
++  if (!length || length > out->size()) return kErrorBadFormat;
++  out->resize(length);
+   return 0;
+ }
+ 
+ HLE("version.dll", GetFileVersionInfoSizeA, 2) {
+   if (Arg(c, 1)) Wr32(uint32_t(Arg(c, 1)), 0);
+-  std::vector<char> info;
++  std::vector<uint8_t> info;
+   if (const uint32_t error = LoadVersion(GStr(Arg(c, 0)), &info)) {
+     SetLastError(error);
+     return 0;
+@@ -101,7 +48,7 @@ HLE("version.dll", GetFileVersionInfoSizeA, 2) {
+ 
+ HLE("version.dll", GetFileVersionInfoA, 4) {
+   const uint32_t len = uint32_t(Arg(c, 2)), buf = uint32_t(Arg(c, 3));
+-  std::vector<char> info;
++  std::vector<uint8_t> info;
+   if (const uint32_t error = LoadVersion(GStr(Arg(c, 0)), &info)) {
+     SetLastError(error);
+     return 0;

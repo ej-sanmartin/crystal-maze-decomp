@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 13:30:32 -0500
+Subject: [PATCH] kernel32: WaitForMultipleObjectsEx and the handle limit
+
+---
+ src/runtime/hle/kernel32_sync.cpp | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/runtime/hle/kernel32_sync.cpp b/src/runtime/hle/kernel32_sync.cpp
+index f7e68f4..dd03cbd 100644
+--- a/src/runtime/hle/kernel32_sync.cpp
++++ b/src/runtime/hle/kernel32_sync.cpp
+@@ -354,9 +354,14 @@ uint64_t WaitOne(const Ctx& c) {
+ HLE64("kernel32.dll", WaitForSingleObject, 2) { return WaitOne(c); }
+ HLE64("kernel32.dll", WaitForSingleObjectEx, 3) { return WaitOne(c); }
+ 
+-HLE64("kernel32.dll", WaitForMultipleObjects, 4) {
++// (count, handles, wait_all, timeout): at most 64 handles.
++uint64_t WaitMany(const Ctx& c) {
+   GuestSyncPoint sync;
+   uint32_t n = uint32_t(Arg(c, 0));
++  if (n == 0 || n > 64) {
++    SetLastError(kErrorInvalidParameter);
++    return kWaitFailed;
++  }
+   gaddr arr = Arg(c, 1);
+   const uint32_t ptr = g_proc->x64 ? 8 : 4;  // HANDLE[]
+   std::vector<std::shared_ptr<Waitable>> objs;
+@@ -372,6 +377,8 @@ HLE64("kernel32.dll", WaitForMultipleObjects, 4) {
+   }
+   return WaitObjects(objs, Arg(c, 2) != 0, Arg(c, 3), hs.data());
+ }
++HLE64("kernel32.dll", WaitForMultipleObjects, 4) { return WaitMany(c); }
++HLE64("kernel32.dll", WaitForMultipleObjectsEx, 5) { return WaitMany(c); }
+ 
+ // ---- slim reader/writer locks and condition variables ------------------------
+ // Host objects keyed by the guest SRWLOCK / CONDITION_VARIABLE address (the

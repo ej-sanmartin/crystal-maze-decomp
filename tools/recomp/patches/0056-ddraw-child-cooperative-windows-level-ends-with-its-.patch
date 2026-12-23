@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 02:26:33 -0500
+Subject: [PATCH] ddraw: child cooperative windows; level ends with its object
+
+---
+ src/runtime/hle/ddraw.cpp         | 3 +++
+ src/runtime/hle/ddraw_impl.h      | 7 +++++++
+ src/runtime/hle/user32_window.cpp | 7 +++++--
+ src/runtime/hle/user32_window.h   | 3 ++-
+ 4 files changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/src/runtime/hle/ddraw.cpp b/src/runtime/hle/ddraw.cpp
+index a35998f..c559cb9 100644
+--- a/src/runtime/hle/ddraw.cpp
++++ b/src/runtime/hle/ddraw.cpp
+@@ -713,6 +713,9 @@ HLE_NAMED("ddraw.dll", "IDirectDraw7::SetCooperativeLevel", DD7_SetCooperativeLe
+   State& s = St();
+   if (Arg(c, 1)) s.hwnd = Arg(c, 1);
+   s.coop_flags = Arg(c, 2);
++  s.coop_owner =
++      std::static_pointer_cast<DirectDrawFace>(com::Lookup(Arg(c, 0)))
++          ->group.get();
+   if (!(s.coop_flags & 0x10)) SetExclusiveMode(s.hwnd, 0, 0);
+   RECOMP_TRACE("  SetCooperativeLevel(hwnd %X, flags %X)\n", uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)));
+   return DD_OK;
+diff --git a/src/runtime/hle/ddraw_impl.h b/src/runtime/hle/ddraw_impl.h
+index e9c02c9..b6240ae 100644
+--- a/src/runtime/hle/ddraw_impl.h
++++ b/src/runtime/hle/ddraw_impl.h
+@@ -80,6 +80,7 @@ struct Surface;
+ struct State {
+   uint32_t hwnd = 0;
+   uint32_t coop_flags = 0;
++  const void* coop_owner = nullptr;  // the DdGroup that set them
+   int mode_w = 0, mode_h = 0, mode_bpp = 0;
+   std::unique_ptr<gfx::Device> gfx;
+   Surface* backbuffer = nullptr;  // first back buffer (render target)
+@@ -142,6 +143,12 @@ uint32_t Surface7Vtable();
+ // count; the group lets QueryInterface return the live pointer of a version.
+ struct DdGroup {
+   uint32_t face[2] = {0, 0};  // [0] IDirectDraw, [1] IDirectDraw7
++  // The cooperative level ends with the object that set it.
++  ~DdGroup() {
++    if (St().coop_owner != this) return;
++    St().coop_owner = nullptr;
++    St().coop_flags = 0;
++  }
+ };
+ struct DirectDrawFace : com::Object {
+   std::shared_ptr<DdGroup> group;
+diff --git a/src/runtime/hle/user32_window.cpp b/src/runtime/hle/user32_window.cpp
+index 3e682b3..b843f38 100644
+--- a/src/runtime/hle/user32_window.cpp
++++ b/src/runtime/hle/user32_window.cpp
+@@ -1142,6 +1142,7 @@ uint32_t WindowForDc(uint32_t hdc) { return hdc & 0x40000000u ? hdc & ~0x4000000
+ SDL_Window* SdlWindowFor(uint32_t hwnd) {
+   std::lock_guard<std::recursive_mutex> l(g_mu);
+   Window* w = Win(hwnd);
++  while (w && (w->style & WS_CHILD)) w = Win(w->parent);
+   return w ? w->sdl : nullptr;
+ }
+ 
+@@ -1618,10 +1619,12 @@ HLE("user32.dll", SetWindowPos, 7) {
+   ApplyRect(hwnd, int32_t(Arg(c, 2)), int32_t(Arg(c, 3)), int32_t(Arg(c, 4)),
+             int32_t(Arg(c, 5)), !nomove, !nosize);
+   if (flags & 0x40) {  // SWP_SHOWWINDOW
+-    if (SDL_Window* s = SdlWindowFor(hwnd)) SDL_ShowWindow(s);
+     {
+       std::lock_guard<std::recursive_mutex> l(g_mu);
+-      if (Window* w = Win(hwnd)) w->visible = true;
++      if (Window* w = Win(hwnd)) {
++        w->visible = true;
++        if (w->sdl) SDL_ShowWindow(w->sdl);  // not a child's top-level
++      }
+     }
+     UpdateFullscreen(hwnd);
+   }
+diff --git a/src/runtime/hle/user32_window.h b/src/runtime/hle/user32_window.h
+index 31ea62c..abc9aed 100644
+--- a/src/runtime/hle/user32_window.h
++++ b/src/runtime/hle/user32_window.h
+@@ -17,7 +17,8 @@ namespace recomp {
+ // message boxes with their default button.
+ bool Background();
+ 
+-// The SDL window behind a top-level HWND, or nullptr.
++// The SDL window behind an HWND (for a child window, its top-level
++// ancestor's), or nullptr.
+ SDL_Window* SdlWindowFor(uint32_t hwnd);
+ 
+ // HDCs: GetDC(hwnd) returns DcForWindow(hwnd); WindowForDc maps it back

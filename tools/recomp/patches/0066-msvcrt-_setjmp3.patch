@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 13:24:06 -0500
+Subject: [PATCH] msvcrt: _setjmp3
+
+---
+ src/runtime/hle/msvcrt_misc.cpp |  2 +-
+ src/runtime/hle/msvcrt_seh.cpp  | 21 ++++++++++++++++++++-
+ 2 files changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/src/runtime/hle/msvcrt_misc.cpp b/src/runtime/hle/msvcrt_misc.cpp
+index b2866a1..d434718 100644
+--- a/src/runtime/hle/msvcrt_misc.cpp
++++ b/src/runtime/hle/msvcrt_misc.cpp
+@@ -3,7 +3,7 @@
+ // experiments/recomp_fixtures/grp_crt_misc.c, compared with Wine's msvcrt.
+ // Deferred (a call is fatal and named): _chdir, _tempnam, raise,
+ // _beginthread, _purecall, ?terminate@@YAXXZ, ??1type_info@@UAE@XZ,
+-// _setjmp3.
++// longjmp.
+ 
+ #include <algorithm>
+ #include <cstdint>
+diff --git a/src/runtime/hle/msvcrt_seh.cpp b/src/runtime/hle/msvcrt_seh.cpp
+index 2feb4e8..4bdd924 100644
+--- a/src/runtime/hle/msvcrt_seh.cpp
++++ b/src/runtime/hle/msvcrt_seh.cpp
+@@ -1,4 +1,5 @@
+-// msvcrt: _except_handler3, the handler of Visual C++ 6 __try frames.
++// msvcrt: _except_handler3, the handler of Visual C++ 6 __try frames, and
++// _setjmp3, which records such a frame's state.
+ //
+ // Layout around the registration record (the establisher frame):
+ //   +0 previous, +4 handler, +8 scope table, +12 try level, +16 saved EBP;
+@@ -71,5 +72,23 @@ HLE("msvcrt.dll", _except_handler3, kCdecl) {
+   return kContinueSearch;
+ }
+ 
++// int __cdecl _setjmp3(jmp_buf, int count, ...): Visual C++'s x86
++// _JUMP_BUFFER. There is no longjmp yet: a call to it is fatal and named.
++HLE("msvcrt.dll", _setjmp3, kCdecl) {
++  constexpr uint32_t kCookie = 0x56433230;  // "VC20"
++  const uint32_t buf = uint32_t(Arg(c, 0)), count = uint32_t(Arg(c, 1));
++  const uint32_t registration = Rd32(c.fs_base);
++  uint32_t level = 0xFFFFFFFF;
++  if (registration != 0xFFFFFFFF)
++    level = count > 1 ? uint32_t(Arg(c, 3)) : Rd32(registration + 12);
++  const uint32_t fields[] = {c.ebp,        c.ebx, c.edi,   c.esi, c.esp,
++                             Rd32(c.esp), registration,    level, kCookie,
++                             count ? uint32_t(Arg(c, 2)) : 0};
++  for (uint32_t i = 0; i < 10; i++) Wr32(buf + 4 * i, fields[i]);
++  for (uint32_t i = 0; i < 6; i++)
++    Wr32(buf + 40 + 4 * i, i + 2 < count ? uint32_t(Arg(c, 4 + i)) : 0);
++  return 0;
++}
++
+ }  // namespace
+ }  // namespace recomp::hle

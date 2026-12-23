@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 01:57:04 -0500
+Subject: [PATCH] kernel32: CompareStringA, lstrcmpA and lstrcmpiA in word-sort
+ order
+
+---
+ CMakeLists.txt                       |   1 +
+ src/runtime/hle/kernel32_compare.cpp | 125 +++++++++++++++++++++++++++
+ 2 files changed, 126 insertions(+)
+ create mode 100644 src/runtime/hle/kernel32_compare.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c44d09b..6dc783d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -113,6 +113,7 @@ add_library(recomp_runtime SHARED
+   src/runtime/hle/kernel32_misc.cpp
+   src/runtime/hle/version.cpp
+   src/runtime/hle/user32_rect.cpp
++  src/runtime/hle/kernel32_compare.cpp
+   src/runtime/hle/advapi32.cpp
+   src/runtime/hle/registry.cpp
+   src/runtime/hle/ole32.cpp
+diff --git a/src/runtime/hle/kernel32_compare.cpp b/src/runtime/hle/kernel32_compare.cpp
+new file mode 100644
+index 0000000..0ea1eef
+--- /dev/null
++++ b/src/runtime/hle/kernel32_compare.cpp
+@@ -0,0 +1,125 @@
++// kernel32: ANSI string comparison in the US English locale's order.
++//
++// Three levels, as Windows' "word sort": the characters' order without case,
++// then case (lower before upper), then hyphens and apostrophes, which the
++// first two levels skip unless SORT_STRINGSORT is set. Records:
++// experiments/recomp_fixtures/grp_compare.c (printable ASCII), compared with
++// Wine. The order of other bytes is not verified.
++
++#include <algorithm>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "runtime/hle/hle.h"
++#include "runtime/hle/kernel32_state.h"
++#include "runtime/log.h"
++
++namespace recomp::hle {
++namespace {
++
++constexpr uint32_t kIgnoreCase = 0x1, kStringSort = 0x1000;
++constexpr uint32_t kErrorInvalidFlags = 1004, kErrorBadParameter = 87;
++
++// The printable characters below the digits, in sort order.
++constexpr char kSymbols[] = " !\"#$%&()*,./:;?@[\\]^_`{|}~+<=>";
++
++struct SortKey {
++  std::vector<int> primary;
++  std::vector<bool> upper;
++  // Hyphens and apostrophes skipped: (characters before it, weight).
++  std::vector<std::pair<size_t, int>> special;
++};
++
++// The first-level weight of a character other than ' and -.
++int Weight(uint8_t ch) {
++  if (ch < 0x20) return ch;  // controls, before the printable characters
++  const std::string symbols = kSymbols;
++  const size_t symbol = symbols.find(char(ch));
++  if (symbol != std::string::npos) return 0x100 + int(symbol);
++  if (ch >= '0' && ch <= '9') return 0x200 + ch;
++  if (ch >= 'a' && ch <= 'z') return 0x300 + ch;
++  if (ch >= 'A' && ch <= 'Z') return 0x300 + ch - 'A' + 'a';
++  return 0x400 + ch;
++}
++
++SortKey KeyOf(const std::string& s, uint32_t flags) {
++  SortKey key;
++  for (const char c : s) {
++    const uint8_t ch = uint8_t(c);
++    if (ch == '\'' || ch == '-') {
++      const int weight = ch == '-' ? 1 : 0;
++      if (flags & kStringSort) {
++        key.primary.push_back(0x80 + weight);  // just below the space
++        key.upper.push_back(false);
++      } else {
++        key.special.push_back({key.primary.size(), weight});
++      }
++      continue;
++    }
++    key.primary.push_back(Weight(ch));
++    key.upper.push_back(ch >= 'A' && ch <= 'Z');
++  }
++  return key;
++}
++
++// <0, 0 or >0 as `a` sorts before, with or after `b`.
++int Compare(const std::string& a, const std::string& b, uint32_t flags) {
++  const SortKey x = KeyOf(a, flags), y = KeyOf(b, flags);
++  if (x.primary != y.primary) return x.primary < y.primary ? -1 : 1;
++  if (!(flags & kIgnoreCase) && x.upper != y.upper)
++    return x.upper < y.upper ? -1 : 1;
++  const size_t n = std::min(x.special.size(), y.special.size());
++  for (size_t i = 0; i < n; i++) {
++    // An earlier hyphen or apostrophe sorts after a later one.
++    if (x.special[i].first != y.special[i].first)
++      return x.special[i].first < y.special[i].first ? 1 : -1;
++    if (x.special[i].second != y.special[i].second)
++      return x.special[i].second < y.special[i].second ? -1 : 1;
++  }
++  if (x.special.size() == y.special.size()) return 0;
++  return x.special.size() < y.special.size() ? -1 : 1;
++}
++
++// A counted string argument; a count of -1 means NUL-terminated.
++std::string Counted(uint32_t s, int32_t count) {
++  return count < 0 ? GStr(s)
++                   : std::string(g_proc->mem.ptr<const char>(s), size_t(count));
++}
++
++// CompareStringA(locale, flags, s1, n1, s2, n2): 1 less, 2 equal, 3 greater,
++// 0 on error.
++HLE("kernel32.dll", CompareStringA, 6) {
++  const uint32_t flags = uint32_t(Arg(c, 1)), a = uint32_t(Arg(c, 2)),
++                 b = uint32_t(Arg(c, 4));
++  if (flags & ~(kIgnoreCase | kStringSort)) {
++    WarnF("CompareStringA: unsupported flags %X\n", flags);
++    SetLastError(kErrorInvalidFlags);
++    return 0;
++  }
++  if (!a || !b) {
++    SetLastError(kErrorBadParameter);
++    return 0;
++  }
++  const int order = Compare(Counted(a, int32_t(Arg(c, 3))),
++                            Counted(b, int32_t(Arg(c, 5))), flags);
++  return order < 0 ? 1 : order > 0 ? 3 : 2;
++}
++
++// lstrcmp(i)A: -1, 0 or 1; NULL sorts before every string.
++uint32_t StringOrder(uint32_t a, uint32_t b, uint32_t flags) {
++  if (!a || !b) return uint32_t(a ? 1 : b ? -1 : 0);
++  const int order = Compare(GStr(a), GStr(b), flags);
++  return uint32_t(order < 0 ? -1 : order > 0 ? 1 : 0);
++}
++
++HLE("kernel32.dll", lstrcmpA, 2) {
++  return StringOrder(uint32_t(Arg(c, 0)), uint32_t(Arg(c, 1)), 0);
++}
++
++HLE("kernel32.dll", lstrcmpiA, 2) {
++  return StringOrder(uint32_t(Arg(c, 0)), uint32_t(Arg(c, 1)), kIgnoreCase);
++}
++
++}  // namespace
++}  // namespace recomp::hle

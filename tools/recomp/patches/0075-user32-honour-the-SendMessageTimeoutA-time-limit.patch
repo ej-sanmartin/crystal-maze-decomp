@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 14:21:12 -0500
+Subject: [PATCH] user32: honour the SendMessageTimeoutA time limit
+
+---
+ src/runtime/hle/user32_window.cpp | 33 ++++++++++++++++++++++++-------
+ 1 file changed, 26 insertions(+), 7 deletions(-)
+
+diff --git a/src/runtime/hle/user32_window.cpp b/src/runtime/hle/user32_window.cpp
+index 063aff8..4bff77b 100644
+--- a/src/runtime/hle/user32_window.cpp
++++ b/src/runtime/hle/user32_window.cpp
+@@ -252,7 +252,12 @@ bool ProcessSent() {
+ // caller blocks until then (meanwhile running messages sent to it).
+ // Returns the window procedure's result, 0 for an unknown window or one
+ // whose thread has finished.
+-uint32_t Send(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
++// Sends to the window's thread and waits. A send to another thread gives up
++// after timeout_ms (setting *timed_out) and withdraws the message if it was
++// not yet received; with `block`, messages sent to the caller wait too.
++uint32_t Send(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp,
++              uint32_t timeout_ms = 0xFFFFFFFF, bool block = false,
++              bool* timed_out = nullptr) {
+   uint32_t proc, owner;
+   {
+     std::lock_guard<std::recursive_mutex> l(g_mu);
+@@ -273,14 +278,22 @@ uint32_t Send(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+     g_queues[owner].sent.push_back(m);
+   }
+   g_queue_cv.notify_all();
++  const auto deadline = std::chrono::steady_clock::now() +
++                        std::chrono::milliseconds(timeout_ms);
+   for (;;) {
+     {
+       std::unique_lock<std::recursive_mutex> l(g_mu);
+       if (m->done) return m->result;
+-      if (g_queues[self].sent.empty())
++      if (timeout_ms != 0xFFFFFFFF &&
++          std::chrono::steady_clock::now() >= deadline) {
++        std::erase(g_queues[owner].sent, m);
++        if (timed_out) *timed_out = true;
++        return 0;
++      }
++      if (block || g_queues[self].sent.empty())
+         g_queue_cv.wait_for(l, std::chrono::milliseconds(10));
+     }
+-    ProcessSent();
++    if (!block) ProcessSent();
+     if (!hle::ThreadAlive(owner)) {  // finished without pumping
+       std::lock_guard<std::recursive_mutex> l(g_mu);
+       if (!m->done) return 0;
+@@ -2008,8 +2021,9 @@ HLE("user32.dll", SendMessageA, 4) {
+   return Send(Arg(c, 0), Arg(c, 1), Arg(c, 2), Arg(c, 3));
+ }
+ 
+-// (hwnd, msg, wparam, lparam, flags, ms, result*): SendMessageA without the
+-// time limit, which would only matter for a hung receiving thread.
++// (hwnd, msg, wparam, lparam, flags, ms, result*): SendMessageA with a time
++// limit on a send to another thread. SMTO_BLOCK is honoured; a hung receiver
++// is not detected early (SMTO_ABORTIFHUNG waits out the limit).
+ HLE("user32.dll", SendMessageTimeoutA, 7) {
+   constexpr uint32_t kHwndBroadcast = 0xFFFF, kErrorInvalidWindow = 1400;
+   const uint32_t hwnd = uint32_t(Arg(c, 0));
+@@ -2020,9 +2034,14 @@ HLE("user32.dll", SendMessageTimeoutA, 7) {
+       return 0;
+     }
+   }
+-  const uint32_t result = Send(hwnd, Arg(c, 1), Arg(c, 2), Arg(c, 3));
++  constexpr uint32_t kSmtoBlock = 1;
++  bool timed_out = false;
++  const uint32_t result =
++      Send(hwnd, Arg(c, 1), Arg(c, 2), Arg(c, 3), Arg(c, 5),
++           Arg(c, 4) & kSmtoBlock, &timed_out);
+   if (Arg(c, 6)) Wr32(uint32_t(Arg(c, 6)), result);
+-  return 1;
++  if (timed_out) SetLastError(kErrorTimeout);
++  return timed_out ? 0 : 1;
+ }
+ 
+ HLE("user32.dll", DispatchMessageA, 1) {

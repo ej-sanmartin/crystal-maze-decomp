@@ -55,6 +55,54 @@ static DWORD WINAPI blocked_sender(void* arg) {
   return 0;
 }
 
+static void pump_until(HANDLE h, DWORD ms) {
+  MSG msg;
+  for (;;) {
+    DWORD r = MsgWaitForMultipleObjects(1, &h, FALSE, ms, QS_ALLINPUT);
+    while (PeekMessageA(&msg, 0, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+    if (r != WAIT_OBJECT_0 + 1) return;
+  }
+}
+
+static volatile LONG g_timed_ok, g_timed_error, g_timed_value;
+
+// Sends with a time limit to a window whose thread is not pumping.
+static DWORD WINAPI timed_sender(void* arg) {
+  DWORD_PTR out = 0xAAAA;
+  SetLastError(0);
+  g_timed_ok = SendMessageTimeoutA(g_wnd, WM_SENDN, 1, 2, (UINT)(UINT_PTR)arg,
+                                   100, &out) != 0;
+  g_timed_error = (LONG)GetLastError();
+  g_timed_value = (LONG)out;
+  return 0;
+}
+
+// A limited send gives up on a busy window, and the message is not delivered
+// later; it succeeds when the window pumps.
+static void run_send_timeout(void) {
+  static const UINT flags[] = {SMTO_NORMAL, SMTO_BLOCK, SMTO_ABORTIFHUNG};
+  DWORD tid;
+  for (unsigned i = 0; i < 3; i++) {
+    g_delivered = 0;
+    HANDLE t = CreateThread(0, 0, timed_sender, (void*)(UINT_PTR)flags[i], 0,
+                            &tid);
+    const DWORD waited = WaitForSingleObject(t, 3000);  // no pumping
+    emit("sync_timeout_returned", i, waited, 8);
+    emit("sync_timeout_ok", i, g_timed_ok, 8);
+    emit("sync_timeout_error", i, g_timed_error, 8);
+    MSG msg;
+    while (PeekMessageA(&msg, 0, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+    emit("sync_timeout_delivered", i, g_delivered, 8);
+    CloseHandle(t);
+  }
+  HANDLE t = CreateThread(0, 0, timed_sender, 0, 0, &tid);
+  pump_until(t, 3000);
+  emit("sync_timeout_pumped_ok", 0, g_timed_ok, 8);
+  emit("sync_timeout_pumped_value", 0, (uint32_t)g_timed_value, 8);
+  CloseHandle(t);
+  g_delivered = 0;
+}
+
 static DWORD WINAPI exit_waiter(void* arg) {
   WaitForSingleObject((HANDLE)arg, INFINITE);  // never signalled
   return 0;
@@ -64,15 +112,6 @@ static DWORD WINAPI set_after(void* arg) {
   Sleep(20);
   SetEvent((HANDLE)arg);
   return 0;
-}
-
-static void pump_until(HANDLE h, DWORD ms) {
-  MSG msg;
-  for (;;) {
-    DWORD r = MsgWaitForMultipleObjects(1, &h, FALSE, ms, QS_ALLINPUT);
-    while (PeekMessageA(&msg, 0, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
-    if (r != WAIT_OBJECT_0 + 1) return;
-  }
 }
 
 // A critical section has a DebugInfo block that points back at it, and
@@ -110,6 +149,15 @@ static void run_events(void) {
   SetEvent(manual);
   SetEvent(autoev);
   emit("sync_multi_all", 0, WaitForMultipleObjects(2, two, TRUE, 0), 8);
+  SetEvent(autoev);
+  emit("sync_multi_ex", 0, WaitForMultipleObjectsEx(2, two, FALSE, 0, TRUE), 8);
+  SetLastError(0);
+  emit("sync_multi_none", 0, WaitForMultipleObjects(0, two, FALSE, 0), 8);
+  emit("sync_multi_none_error", 0, GetLastError(), 8);
+  SetLastError(0);
+  emit("sync_multi_over", 0,
+       WaitForMultipleObjectsEx(65, two, FALSE, 0, FALSE), 8);
+  emit("sync_multi_over_error", 0, GetLastError(), 8);
   emit("sync_wait_bad_handle", 0, WaitForSingleObject((HANDLE)0x7777, 0), 8);
   HANDLE sem = CreateSemaphoreA(0, 1, 2, 0);
   LONG prev = -1;
@@ -168,6 +216,7 @@ void run_sync(void) {
   emit("sync_send_delivered", 0, g_blocked_done == 1 && g_delivered == 1, 1);
   emit("sync_send_on_ui_thread", 0, g_proc_tid == ui_tid, 1);
   g_delivered = 0;
+  run_send_timeout();
 
   HANDLE rt = CreateThread(0, 0, render_thread, 0, 0, &tid);
   pump_until(g_render_done, 10000);

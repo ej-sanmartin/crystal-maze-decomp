@@ -324,6 +324,162 @@
       "suite": "interop",
       "kernels": "sync_timecaps.*",
       "min": 7
+    },
+    {
+      "match": "_except_handler3",
+      "suite": "regfix",
+      "kernels": "seh3_.*",
+      "min": 6
+    },
+    {
+      "match": "lstrcatA",
+      "suite": "regfix",
+      "kernels": "lstr_(cat|cpyn).*",
+      "min": 21
+    },
+    {
+      "match": "version.dll-read",
+      "suite": "regfix",
+      "kernels": "ver_.*",
+      "min": 21
+    },
+    {
+      "match": "rectangle-helpers",
+      "suite": "regfix",
+      "kernels": "rect_.*",
+      "min": 255
+    },
+    {
+      "match": "CompareStringA",
+      "suite": "regfix",
+      "kernels": "cmp_.*",
+      "min": 229
+    },
+    {
+      "match": "modeless-dialogs",
+      "suite": "regfix",
+      "kernels": "dlg(ex)?_.*",
+      "min": 44
+    },
+    {
+      "match": "child-cooperative-windows",
+      "suite": "interop",
+      "kernels": "ddchild_.*|dd1_primary_no_coop",
+      "min": 4
+    },
+    {
+      "match": "SendMessageTimeoutA",
+      "suite": "regfix",
+      "kernels": "dlg_timeout_.*",
+      "min": 5
+    },
+    {
+      "match": "SetParent-and-IsChild",
+      "suite": "regfix",
+      "kernels": "dlg_(is_child|set_parent)",
+      "min": 9
+    },
+    {
+      "match": "window-properties",
+      "suite": "regfix",
+      "kernels": "dlg_prop",
+      "min": 11
+    },
+    {
+      "match": "Unicode-subclassing",
+      "suite": "interop",
+      "kernels": "win_sub_.*",
+      "min": 18
+    },
+    {
+      "match": "SetWindowRgn",
+      "suite": "regfix",
+      "kernels": "dlg_region",
+      "min": 2
+    },
+    {
+      "match": "CoLoadLibrary",
+      "suite": "regfix",
+      "kernels": "co_load.*",
+      "min": 4
+    },
+    {
+      "match": "TYPELIB-resource",
+      "suite": "interop",
+      "kernels": "com_tl_module.*",
+      "min": 6
+    },
+    {
+      "match": "FUNCDESC-and-the-dispinterface",
+      "suite": "interop",
+      "kernels": "com_fd_.*",
+      "min": 252
+    },
+    {
+      "match": "no-mixer-devices",
+      "suite": "regfix",
+      "kernels": "mixer_.*",
+      "min": 1
+    },
+    {
+      "match": "msvcrt-_setjmp3",
+      "suite": "regfix",
+      "kernels": "seh3_setjmp.*",
+      "min": 27
+    },
+    {
+      "match": "jump-tables-bounded",
+      "suite": "regfix",
+      "kernels": "abs_bound_switch",
+      "min": 5
+    },
+    {
+      "match": "byte-index-tables",
+      "suite": "regfix",
+      "kernels": "abs_byte_switch",
+      "min": 7
+    },
+    {
+      "match": "WaitForMultipleObjectsEx",
+      "suite": "interop",
+      "kernels": "sync_multi.*",
+      "min": 8
+    },
+    {
+      "match": "DispCallFunc",
+      "suite": "regfix",
+      "kernels": "disp_.*",
+      "min": 25
+    },
+    {
+      "match": "shlwapi",
+      "suite": "regfix",
+      "kernels": "path_.*",
+      "min": 49
+    },
+    {
+      "match": "GetWindowDC",
+      "suite": "interop",
+      "kernels": "win_clip.*",
+      "min": 7
+    },
+    {
+      "match": "VariantChangeType",
+      "suite": "regfix",
+      "kernels": "var_.*",
+      "min": 318
+    },
+    {
+      "match": "GetKeyboardState",
+      "suite": "regfix",
+      "kernels": "kbd_state.*",
+      "min": 2
+    },
+    {
+      "match": "SendMessageTimeoutA-time-limit",
+      "suite": "interop",
+      "kernels": "sync_timeout_.*",
+      "min": 14
     }
   ]
 }

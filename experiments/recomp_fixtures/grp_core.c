@@ -34,7 +34,37 @@ static NOINLINE int32_t abs_strlen(const char* s) {
   while (s[n]) n++;
   return n;
 }
+// A jump table bounded by a register loaded as MSVC's size optimisation
+// does it, `push imm; pop reg`, as zlib's inflate is compiled.
+static __attribute__((naked, noinline)) int32_t bound_switch(int32_t x) {
+  __asm__(
+      "push %edi\n push $3\n pop %edi\n mov 8(%esp),%eax\n"
+      " cmp %edi,%eax\n ja 4f\n jmp *5f(,%eax,4)\n"
+      "0: mov $10,%eax\n pop %edi\n ret\n"
+      "1: mov $20,%eax\n pop %edi\n ret\n"
+      "2: mov $30,%eax\n pop %edi\n ret\n"
+      "3: mov $40,%eax\n pop %edi\n ret\n"
+      "4: mov $-1,%eax\n pop %edi\n ret\n"
+      ".p2align 2\n5: .long 0b, 1b, 2b, 3b\n");
+}
+
+// A two-level switch whose byte index is loaded with `xor; mov cl`.
+static __attribute__((naked, noinline)) int32_t byte_switch(int32_t x) {
+  __asm__(
+      "mov 4(%esp),%eax\n cmp $5,%eax\n ja 2f\n xor %ecx,%ecx\n"
+      " movb 4f(%eax),%cl\n jmp *3f(,%ecx,4)\n"
+      "0: mov $7,%eax\n ret\n"
+      "1: mov $8,%eax\n ret\n"
+      "2: mov $-1,%eax\n ret\n"
+      ".p2align 2\n3: .long 0b, 1b, 2b\n"
+      "4: .byte 0, 1, 2, 2, 1, 0\n");
+}
+
 static void run_abs(void) {
+  for (int i = 0; i < 5; i++)
+    emit("abs_bound_switch", i, (uint32_t)bound_switch(i), 8);
+  for (int i = 0; i < 7; i++)
+    emit("abs_byte_switch", i, (uint32_t)byte_switch(i), 8);
   uint32_t sum = 0;
   for (int i = 0; i < 16; i++) sum = sum * 31 + g_tab[i];
   emit("abs_tab_hash", 16, sum, 8);

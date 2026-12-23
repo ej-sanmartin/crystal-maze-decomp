@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 01:52:41 -0500
+Subject: [PATCH] kernel32: lstrcatA and lstrcpynA
+
+---
+ src/runtime/hle/kernel32_misc.cpp | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/src/runtime/hle/kernel32_misc.cpp b/src/runtime/hle/kernel32_misc.cpp
+index b6514bb..0c91d59 100644
+--- a/src/runtime/hle/kernel32_misc.cpp
++++ b/src/runtime/hle/kernel32_misc.cpp
+@@ -263,6 +263,24 @@ HLE64("kernel32.dll", lstrcpyA, 2) {
+   return Arg(c, 0);
+ }
+ 
++// lstrcatA(dst, src): dst, or NULL if either pointer is NULL.
++HLE("kernel32.dll", lstrcatA, 2) {
++  const uint32_t dst = uint32_t(Arg(c, 0)), src = uint32_t(Arg(c, 1));
++  if (!dst || !src) return 0;
++  PutStr(dst + uint32_t(GStr(dst).size()), GStr(src));
++  return dst;
++}
++
++// lstrcpynA(dst, src, size): copies at most size - 1 characters and ends the
++// string; a size of 0 writes nothing and a negative one copies everything.
++HLE("kernel32.dll", lstrcpynA, 3) {
++  const uint32_t dst = uint32_t(Arg(c, 0)), src = uint32_t(Arg(c, 1)),
++                 size = uint32_t(Arg(c, 2));
++  if (!dst || !src) return 0;
++  if (size) PutStr(dst, GStr(src).substr(0, size - 1));
++  return dst;
++}
++
+ HLE("kernel32.dll", IsDBCSLeadByte, 1) { return 0; }    // CP1252: no DBCS
+ HLE("kernel32.dll", IsDBCSLeadByteEx, 2) { return 0; }
+ 

@@ -3,3 +3,5 @@ EXPORTS
 _CxxThrowException@8 == _CxxThrowException
 __CxxFrameHandler
 _acmdln DATA
+_except_handler3
+_setjmp3

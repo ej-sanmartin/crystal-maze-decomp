@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 03:33:52 -0500
+Subject: [PATCH] user32: SendMessageTimeoutA; DefWindowProcA window text
+
+---
+ src/runtime/hle/user32_window.cpp | 39 +++++++++++++++++++++++++++----
+ 1 file changed, 35 insertions(+), 4 deletions(-)
+
+diff --git a/src/runtime/hle/user32_window.cpp b/src/runtime/hle/user32_window.cpp
+index b843f38..28b1ade 100644
+--- a/src/runtime/hle/user32_window.cpp
++++ b/src/runtime/hle/user32_window.cpp
+@@ -1925,6 +1925,23 @@ HLE("user32.dll", SendMessageA, 4) {
+   return Send(Arg(c, 0), Arg(c, 1), Arg(c, 2), Arg(c, 3));
+ }
+ 
++// (hwnd, msg, wparam, lparam, flags, ms, result*): SendMessageA without the
++// time limit, which would only matter for a hung receiving thread.
++HLE("user32.dll", SendMessageTimeoutA, 7) {
++  constexpr uint32_t kHwndBroadcast = 0xFFFF, kErrorInvalidWindow = 1400;
++  const uint32_t hwnd = uint32_t(Arg(c, 0));
++  if (hwnd != kHwndBroadcast) {
++    std::lock_guard<std::recursive_mutex> l(g_mu);
++    if (!Win(hwnd)) {
++      SetLastError(kErrorInvalidWindow);
++      return 0;
++    }
++  }
++  const uint32_t result = Send(hwnd, Arg(c, 1), Arg(c, 2), Arg(c, 3));
++  if (Arg(c, 6)) Wr32(uint32_t(Arg(c, 6)), result);
++  return 1;
++}
++
+ HLE("user32.dll", DispatchMessageA, 1) {
+   uint32_t m = Arg(c, 0);
+   uint32_t hwnd = Rd32(m), msg = Rd32(m + 4);
+@@ -2044,6 +2061,9 @@ HLE("user32.dll", CallWindowProcA, 5) {
+                      uint32_t(Arg(c, 4)));
+ }
+ 
++bool CommonControlMsg(Window& w, uint32_t msg, uint32_t wp, uint32_t lp,
++                      uint32_t* r);
++
+ HLE("user32.dll", DefWindowProcA, 4) {
+   uint32_t hwnd = Arg(c, 0), msg = Arg(c, 1), wp = Arg(c, 2);
+   switch (msg) {
+@@ -2061,10 +2081,21 @@ HLE("user32.dll", DefWindowProcA, 4) {
+     case WM_SYSKEYDOWN:
+       if (wp == 0x73 /* VK_F4 */ && g_key_down[0x12]) Post(hwnd, WM_CLOSE, 0, 0);
+       return 0;
+-    case WM_GETTEXTLENGTH: {
+-      std::lock_guard<std::recursive_mutex> l(g_mu);
+-      Window* w = Win(hwnd);
+-      return w ? uint32_t(w->title.size()) : 0;
++    case WM_SETTEXT:
++    case WM_GETTEXT:
++    case WM_GETTEXTLENGTH: {  // the window's text, as for the controls
++      uint32_t r = 0;
++      SDL_Window* sdl = nullptr;
++      std::string title;
++      {
++        std::lock_guard<std::recursive_mutex> l(g_mu);
++        Window* w = Win(hwnd);
++        if (!w) return 0;
++        CommonControlMsg(*w, msg, wp, Arg(c, 3), &r);
++        if (msg == WM_SETTEXT) sdl = w->sdl, title = w->title;
++      }
++      if (sdl) SDL_SetWindowTitle(sdl, AnsiToUtf8(title).c_str());
++      return r;
+     }
+     default:
+       return 0;

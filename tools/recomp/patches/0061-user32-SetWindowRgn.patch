@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 12:37:07 -0500
+Subject: [PATCH] user32: SetWindowRgn
+
+---
+ src/runtime/hle/user32_window.cpp | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/src/runtime/hle/user32_window.cpp b/src/runtime/hle/user32_window.cpp
+index 6b75d92..1a29237 100644
+--- a/src/runtime/hle/user32_window.cpp
++++ b/src/runtime/hle/user32_window.cpp
+@@ -1735,6 +1735,16 @@ HLE("user32.dll", SetParent, 2) {
+   return old;
+ }
+ 
++// (hwnd, region, redraw): window shapes are not modelled; the window keeps
++// its rectangle (the system owns the region from here on).
++HLE("user32.dll", SetWindowRgn, 3) {
++  constexpr uint32_t kErrorInvalidWindow = 1400;
++  std::lock_guard<std::recursive_mutex> l(g_mu);
++  if (Win(Arg(c, 0))) return 1;
++  SetLastError(kErrorInvalidWindow);
++  return 0;
++}
++
+ // (parent, window): whether window is below parent through child links.
+ HLE("user32.dll", IsChild, 2) {
+   std::lock_guard<std::recursive_mutex> l(g_mu);

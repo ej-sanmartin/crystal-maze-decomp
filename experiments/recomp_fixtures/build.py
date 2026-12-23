@@ -22,7 +22,9 @@ X86 = ["-target", "x86-windows-gnu", "-mcpu=pentium_mmx", "-mmmx", "-O1",
        "-fno-builtin", "-fno-stack-protector", "-fno-asynchronous-unwind-tables",
        "-fno-omit-frame-pointer", "-Wno-unused-label"]
 SRCS = ["rt.c", "grp_core.c", "grp_x87.c", "grp_mmx.c", "grp_exc.c",
-        "grp_cxx.c", "grp_api.c", "grp_api_crt.c", "grp_crt.c",
+        "grp_cxx.c", "grp_seh3.c", "grp_lstr.c", "grp_version.c", "grp_loader.c", "grp_dispcall.c", "grp_shlwapi.c", "grp_variant.c",
+        "grp_rect.c",
+        "grp_compare.c", "grp_dialog.c",        "grp_api.c", "grp_api_crt.c", "grp_crt.c",
         "grp_crt_init.c", "grp_crt_math.c", "grp_crt_stdio.c",
         "grp_crt_misc.c", "reg_main.c"]
 
@@ -89,12 +91,20 @@ def main():
   dll = ["-shared", "-nostdlib", "-lkernel32", "-Wl,--entry=mod_entry@12",
          "-Wl,--no-dynamicbase"]
   for tag, base in (("a", "0x10000000"), ("b", "0x10100000")):
-    extra = ["cxx_mod.c", eh_lib] if tag == "a" else []
+    mod_res = f"{OUT}/dialogs_b.res"
+    run(ZIG[:3] + ["rc", "/x", "/d", "MOD_DIALOGEX", "/fo", mod_res,
+                   "dialogs.rc"])
+    extra = ["cxx_mod.c", eh_lib] if tag == "a" else [mod_res]
     run(ZIG + X86 + [f"-DMOD_{tag.upper()}", "modlib.c", "rt.c", *extra, "-o",
                      f"{OUT}/regdll_{tag}.dll", f"-Wl,--image-base={base}"] + dll)
     strip_relocs(f"{OUT}/regdll_{tag}.dll")
   exe = f"{OUT}/reg_all.exe"
-  run(ZIG + X86 + SRCS + [eh_lib, "-o", exe, "-nostdlib", "-lkernel32",
+  res = f"{OUT}/reg.res"
+  run(ZIG[:3] + ["rc", "/x", "/fo", res, "reg.rc"])
+  dialogs = f"{OUT}/dialogs.res"
+  run(ZIG[:3] + ["rc", "/x", "/fo", dialogs, "dialogs.rc"])
+  run(ZIG + X86 + SRCS + [eh_lib, res, dialogs, "-o", exe, "-nostdlib", "-lkernel32",
+                          "-lversion", "-lwinmm", "-loleaut32", "-lshlwapi",
                           "-lntdll", "-luser32", "-ladvapi32", "-lole32",
                           "-Wl,--entry=reg_start", "-Wl,--subsystem,console",
                           "-Wl,--no-dynamicbase", "-Wl,--image-base=0x400000"])

@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 14:15:20 -0500
+Subject: [PATCH] user32: GetKeyboardState
+
+---
+ src/runtime/hle/user32_input.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/runtime/hle/user32_input.cpp b/src/runtime/hle/user32_input.cpp
+index 9fcae4d..74fcbea 100644
+--- a/src/runtime/hle/user32_input.cpp
++++ b/src/runtime/hle/user32_input.cpp
+@@ -219,6 +219,14 @@ HLE("user32.dll", GetKeyState, 1) {
+   return r;
+ }
+ 
++// (keys[256]): for each virtual key, bit 7 = down, bit 0 = toggled.
++HLE("user32.dll", GetKeyboardState, 1) {
++  uint8_t* out = static_cast<uint8_t*>(GPtr(Arg(c, 0)));
++  for (int vk = 0; vk < 256; vk++)
++    out[vk] = uint8_t((g_key_down[vk] ? 0x80 : 0) | (g_key_toggled[vk] ? 1 : 0));
++  return 1;
++}
++
+ HLE("user32.dll", GetAsyncKeyState, 1) {
+   uint8_t vk = uint8_t(Arg(c, 0));
+   uint32_t r = (g_key_down[vk] ? 0x8000u : 0) |

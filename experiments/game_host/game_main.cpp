@@ -27,6 +27,9 @@ const char kGuestDir[] = "C:\\Maze";
 // The WebDriver control Maze.exe creates (tools/launch/manifest.py).
 const char kControlKey[] =
     "HKCR\\CLSID\\{FA13A9FA-CA9B-11D2-9780-00104B242EA3}\\InprocServer32";
+// Its type library, which the control's events are dispatched through.
+const char kTypeLibKey[] =
+    "HKCR\\TypeLib\\{FA13AA2E-CA9B-11D2-9780-00104B242EA3}\\1.0";
 
 // The DLLs of the build from a comma-separated list of paths relative to
 // the game directory, each optionally "@hexaddress" (the lifter's --base).
@@ -61,6 +64,8 @@ recomp::GameConfig Config() {
       std::string(kGuestDir) + "\\WebDriver\\webdriver.dll";
   cfg.registry.push_back({kControlKey, "", control});
   cfg.registry.push_back({kControlKey, "ThreadingModel", "Apartment"});
+  cfg.registry.push_back(
+      {std::string(kTypeLibKey) + "\\0\\win32", "", control});
   return cfg;
 }
 

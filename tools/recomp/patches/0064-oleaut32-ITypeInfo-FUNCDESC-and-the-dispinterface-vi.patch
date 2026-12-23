@@ -1,0 +1,398 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 13:21:52 -0500
+Subject: [PATCH] oleaut32: ITypeInfo FUNCDESC and the dispinterface view
+
+---
+ CMakeLists.txt                       |  2 +
+ src/runtime/hle/typelib.cpp          | 42 ++++++++++++-
+ src/runtime/hle/typelib.h            | 31 +++++++++-
+ src/runtime/hle/typelib_com.cpp      | 27 +++++++--
+ src/runtime/hle/typelib_com.h        |  4 ++
+ src/runtime/hle/typelib_dispatch.cpp | 89 ++++++++++++++++++++++++++++
+ src/runtime/hle/typelib_funcdesc.cpp | 60 +++++++++++++++++++
+ 7 files changed, 245 insertions(+), 10 deletions(-)
+ create mode 100644 src/runtime/hle/typelib_dispatch.cpp
+ create mode 100644 src/runtime/hle/typelib_funcdesc.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d4d33b1..c3c36d5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -123,6 +123,8 @@ add_library(recomp_runtime SHARED
+   src/runtime/hle/oleaut32.cpp
+   src/runtime/hle/typelib.cpp
+   src/runtime/hle/typelib_com.cpp
++  src/runtime/hle/typelib_dispatch.cpp
++  src/runtime/hle/typelib_funcdesc.cpp
+   src/runtime/hle/typelib_registry.cpp
+   src/runtime/hle/generic_api.cpp
+   src/runtime/hle/user32_input.cpp
+diff --git a/src/runtime/hle/typelib.cpp b/src/runtime/hle/typelib.cpp
+index 255cac5..411c975 100644
+--- a/src/runtime/hle/typelib.cpp
++++ b/src/runtime/hle/typelib.cpp
+@@ -44,7 +44,8 @@ class Reader {
+   const std::vector<uint8_t>& d_;
+ };
+ 
+-constexpr int kSegNames = 7, kSegStrings = 8, kSegGuids = 5, kSegTypeInfos = 0;
++constexpr int kSegNames = 7, kSegStrings = 8, kSegGuids = 5, kSegTypeInfos = 0,
++              kSegTypeDescs = 9;
+ constexpr int64_t kHeaderSize = 84;
+ constexpr uint32_t kHelpDllFlag = 0x100;
+ 
+@@ -77,6 +78,29 @@ guest::GUID GuidAt(const Reader& r, const Segments& s, int32_t off) {
+   return g;
+ }
+ 
++// The type a record's `data` field describes: a plain VARTYPE when
++// negative, else an offset into the type description table.
++Type TypeAt(const Reader& r, const Segments& s, int32_t data) {
++  Type t;
++  for (int depth = 0; depth < 8; depth++) {
++    if (data < 0) {
++      t.vt.push_back(uint16_t(data & 0xfff));
++      return t;
++    }
++    const int64_t at = s.off[kSegTypeDescs] + data;
++    const uint16_t vt = r.U16(at) & 0xfff;
++    t.vt.push_back(vt);
++    if (vt == kVtUserDefined) t.href = r.U32(at + 4);
++    if (vt != kVtPtr && vt != kVtSafeArray) return t;
++    if (int16_t(r.U16(at + 6)) < 0) {
++      t.vt.push_back(r.U16(at + 4) & 0xfff);
++      return t;
++    }
++    data = r.U16(at + 4);
++  }
++  throw Bad{"type description too deep"};
++}
++
+ // The functions of a type: records at `mem`, then the id and name arrays.
+ void ReadFuncs(const Reader& r, const Segments& s, int64_t mem, Info* ti) {
+   const int64_t infolen = r.I32(mem);
+@@ -92,8 +116,19 @@ void ReadFuncs(const Reader& r, const Segments& s, int64_t mem, Info* ti) {
+     Func& fn = ti->funcs[index];
+     fn.memid = r.I32(arrays + 4 * index);
+     fn.name = NameAt(r, s, r.I32(arrays + 4 * (n + nvars) + 4 * index));
+-    for (uint16_t a = 0; a < nargs; a++)
+-      fn.params.push_back(NameAt(r, s, r.I32(rec + size - 12 * (nargs - a) + 4)));
++    fn.result = TypeAt(r, s, r.I32(rec + 4));
++    fn.flags = r.U16(rec + 8);
++    fn.vft = int16_t(r.U16(rec + 12) & ~1);
++    const uint32_t kinds = r.U32(rec + 16);
++    fn.funckind = kinds & 7;
++    fn.invkind = (kinds >> 3) & 0xf;
++    fn.callconv = (kinds >> 8) & 0xf;
++    fn.optional = int16_t(r.U16(rec + 22));
++    for (uint16_t a = 0; a < nargs; a++) {
++      const int64_t p = rec + size - 12 * (nargs - a);
++      fn.params.push_back({NameAt(r, s, r.I32(p + 4)), TypeAt(r, s, r.I32(p)),
++                           r.U16(p + 8)});
++    }
+     rec += size;
+   }
+ }
+@@ -142,6 +177,7 @@ std::shared_ptr<Lib> Parse(const std::vector<uint8_t>& file, std::string* why) {
+       ti.vft_size = uint16_t(r.U32(b + 76) >> 16);
+       ti.instance_size = r.U32(b + 80);
+       if (ti.cfuncs) ReadFuncs(r, s, r.I32(b + 4), &ti);
++      if (ti.kind == kTkindDispatch) DispatchView(&ti);
+       lib->infos.push_back(std::move(ti));
+     }
+     return lib;
+diff --git a/src/runtime/hle/typelib.h b/src/runtime/hle/typelib.h
+index cb130ed..57b92f1 100644
+--- a/src/runtime/hle/typelib.h
++++ b/src/runtime/hle/typelib.h
+@@ -1,8 +1,8 @@
+ #pragma once
+ // Type libraries in the MSFT binary format (the .tlb files MIDL, MKTYPLIB
+ // and Wine's CreateTypeLib2 write): a bounds-checked reader of what
+-// ITypeLib/ITypeInfo basics need. Not read: variables, parameter types,
+-// custom data, imported libraries; those methods are not provided.
++// ITypeLib/ITypeInfo basics need. Not read: variables, custom data,
++// imported libraries, array bounds; those methods are not provided.
+ 
+ #include <cstdint>
+ #include <memory>
+@@ -17,10 +17,31 @@ constexpr int kTkindEnum = 0, kTkindRecord = 1, kTkindModule = 2,
+               kTkindInterface = 3, kTkindDispatch = 4, kTkindCoclass = 5,
+               kTkindAlias = 6, kTkindUnion = 7;
+ 
++constexpr uint16_t kVtVoid = 24, kVtHresult = 25, kVtPtr = 26,
++                   kVtSafeArray = 27, kVtCArray = 28, kVtUserDefined = 29;
++constexpr uint16_t kParamLcid = 4, kParamRetval = 8;
++constexpr uint32_t kFuncDispatch = 4;
++
++// A TYPEDESC chain, outermost first: {VT_PTR, VT_I4} is int*.
++struct Type {
++  std::vector<uint16_t> vt;
++  uint32_t href = 0;  // of a final VT_USERDEFINED
++};
++
++struct Param {
++  std::string name;  // "" where the file has none
++  Type type;
++  uint16_t flags = 0;  // PARAMFLAG_*
++};
++
+ struct Func {
+   int32_t memid = 0;
+   std::string name;
+-  std::vector<std::string> params;  // names, "" where the file has none
++  std::vector<Param> params;
++  Type result;
++  uint32_t funckind = 0, invkind = 1, callconv = 4;
++  int16_t optional = 0, vft = 0;
++  uint16_t flags = 0;  // FUNCFLAG_*
+ };
+ 
+ struct Info {
+@@ -49,5 +70,9 @@ struct Lib {
+ // Parses `file`; null with *why set if it is not a type library this
+ // reader understands.
+ std::shared_ptr<Lib> Parse(const std::vector<uint8_t>& file, std::string* why);
++// Turns a dispinterface's functions into what ITypeInfo reports for it
++// (typelib_dispatch.cpp): IDispatch's seven methods first, then its own
++// without their HRESULT, [retval] and [lcid].
++void DispatchView(Info* ti);
+ 
+ }  // namespace recomp::typelib
+diff --git a/src/runtime/hle/typelib_com.cpp b/src/runtime/hle/typelib_com.cpp
+index 9116840..8bb630a 100644
+--- a/src/runtime/hle/typelib_com.cpp
++++ b/src/runtime/hle/typelib_com.cpp
+@@ -1,6 +1,6 @@
+ // oleaut32: the ITypeLib and ITypeInfo objects that LoadTypeLib returns.
+ // Basics only: counts, kinds, attributes,
+-// documentation and names. FUNCDESC/VARDESC, member lookup, Invoke and
++// documentation, names and FUNCDESC. VARDESC, member lookup, Invoke and
+ // ITypeInfo2/ITypeComp are not provided: their vtable slots are fatal and
+ // named when called, rather than returning invented data.
+ 
+@@ -258,6 +258,22 @@ HLE_NAMED("oleaut32.dll", "ITypeInfo::ReleaseTypeAttr", TI_ReleaseTypeAttr, 2) {
+   return 0;
+ }
+ 
++// (this, index, ppFuncDesc)
++HLE_NAMED("oleaut32.dll", "ITypeInfo::GetFuncDesc", TI_GetFuncDesc, 3) {
++  InfoObj* o = InfoObjOf(Arg(c, 0));
++  const Info& ti = o->lib->infos[o->index];
++  if (uint32_t(Arg(c, 1)) >= ti.funcs.size())
++    return tlb::kTypeEElementNotFound;
++  const uint32_t desc = tlb::BuildFuncDesc(ti.funcs[uint32_t(Arg(c, 1))]);
++  Wr32(Arg(c, 2), desc);
++  return desc ? 0 : 0x80004001u;  // E_NOTIMPL
++}
++HLE_NAMED("oleaut32.dll", "ITypeInfo::ReleaseFuncDesc", TI_ReleaseFuncDesc,
++          2) {
++  if (Arg(c, 1)) HeapFreeProcess(Arg(c, 1));
++  return 0;
++}
++
+ // (this, memid, rgBstrNames, cMaxNames, pcNames): the member's name, then
+ // its parameters'.
+ HLE_NAMED("oleaut32.dll", "ITypeInfo::GetNames", TI_GetNames, 5) {
+@@ -265,10 +281,13 @@ HLE_NAMED("oleaut32.dll", "ITypeInfo::GetNames", TI_GetNames, 5) {
+   const Info& ti = o->lib->infos[o->index];
+   const typelib::Func* fn = nullptr;
+   for (const typelib::Func& f : ti.funcs)
+-    if (f.memid == int32_t(Arg(c, 1))) fn = &f;
++    if (f.memid == int32_t(Arg(c, 1)) && !fn) fn = &f;
+   if (!fn) return tlb::kTypeEElementNotFound;
+   std::vector<std::string> names{fn->name};
+-  names.insert(names.end(), fn->params.begin(), fn->params.end());
++  for (const typelib::Param& p : fn->params) {
++    if (p.name.empty()) break;  // as Windows: up to the first unnamed one
++    names.push_back(p.name);
++  }
+   const uint32_t n = std::min<uint32_t>(uint32_t(Arg(c, 3)), uint32_t(names.size()));
+   for (uint32_t i = 0; i < n; i++) PutBstr(Arg(c, 2) + 4 * i, names[i]);
+   Wr32(Arg(c, 4), n);
+@@ -283,7 +302,7 @@ HLE_NAMED("oleaut32.dll", "ITypeInfo::GetDocumentation", TI_GetDocumentation, 6)
+   const bool whole = Arg(c, 1) == kMemidNil;
+   const typelib::Func* fn = nullptr;
+   for (const typelib::Func& f : ti.funcs)
+-    if (f.memid == int32_t(Arg(c, 1))) fn = &f;
++    if (f.memid == int32_t(Arg(c, 1)) && !fn) fn = &f;
+   if (!whole && !fn) return tlb::kTypeEElementNotFound;
+   PutBstr(Arg(c, 2), whole ? ti.name : fn->name);
+   PutBstr(Arg(c, 3), whole ? ti.doc : std::string());
+diff --git a/src/runtime/hle/typelib_com.h b/src/runtime/hle/typelib_com.h
+index 2e492c7..9201f01 100644
+--- a/src/runtime/hle/typelib_com.h
++++ b/src/runtime/hle/typelib_com.h
+@@ -27,6 +27,10 @@ uint32_t WrapLib(const std::shared_ptr<typelib::Lib>& lib);
+ // The library behind a guest ITypeLib; null if it is not ours.
+ std::shared_ptr<typelib::Lib> LibOf(uint32_t itypelib);
+ 
++// A guest FUNCDESC for `f` in one heap block, or 0 if it cannot be
++// described (a fixed-size array parameter).
++uint32_t BuildFuncDesc(const typelib::Func& f);
++
+ // Registry side (typelib_registry.cpp).
+ // Registers `lib` (HKCR\TypeLib and the Interface keys of its interfaces).
+ void Register(const typelib::Lib& lib, const std::string& path,
+diff --git a/src/runtime/hle/typelib_dispatch.cpp b/src/runtime/hle/typelib_dispatch.cpp
+new file mode 100644
+index 0000000..aac069a
+--- /dev/null
++++ b/src/runtime/hle/typelib_dispatch.cpp
+@@ -0,0 +1,89 @@
++// The dispinterface view of a type (see DispatchView in typelib.h), as
++// Windows and Wine report it. Records: recomp_interop/grp_tlb_func.c.
++
++#include "runtime/hle/typelib.h"
++
++namespace recomp::typelib {
++namespace {
++
++constexpr uint16_t kI1 = 16, kUi4 = 19, kUi2 = 18, kUint = 23, kI4 = 3,
++                   kVariant = 12;
++constexpr uint16_t kIn = 1, kOut = 2, kFuncRestricted = 1;
++constexpr uint32_t kTypeFlagOleAutomation = 0x100;
++
++// An inherited IUnknown or IDispatch method: stdole's declaration.
++Func Inherited(const char* name, int32_t memid, uint16_t result,
++               std::vector<Param> params) {
++  Func f;
++  f.memid = memid;
++  f.name = name;
++  f.result = {{result}};
++  f.params = std::move(params);
++  f.funckind = kFuncDispatch;
++  f.flags = kFuncRestricted;
++  return f;
++}
++
++std::vector<Func> DispatchMethods() {
++  const Type guid{{kVtPtr, kVtUserDefined}};
++  const Type out_pointer{{kVtPtr, kVtPtr, kVtVoid}};
++  const Type params{{kVtPtr, kVtUserDefined}};
++  std::vector<Func> f = {
++      Inherited("QueryInterface", 0x60000000, kVtVoid,
++                {{"riid", guid, kIn}, {"ppvObj", out_pointer, kOut}}),
++      Inherited("AddRef", 0x60000001, kUi4, {}),
++      Inherited("Release", 0x60000002, kUi4, {}),
++      Inherited("GetTypeInfoCount", 0x60010000, kVtVoid,
++                {{"pctinfo", {{kVtPtr, kUint}}, kOut}}),
++      Inherited("GetTypeInfo", 0x60010001, kVtVoid,
++                {{"itinfo", {{kUint}}, kIn},
++                 {"lcid", {{kUi4}}, kIn},
++                 {"pptinfo", out_pointer, kOut}}),
++      Inherited("GetIDsOfNames", 0x60010002, kVtVoid,
++                {{"riid", guid, kIn},
++                 {"rgszNames", {{kVtPtr, kVtPtr, kI1}}, kIn},
++                 {"cNames", {{kUint}}, kIn},
++                 {"lcid", {{kUi4}}, kIn},
++                 {"rgdispid", {{kVtPtr, kI4}}, kOut}}),
++      Inherited("Invoke", 0x60010003, kVtVoid,
++                {{"dispidMember", {{kI4}}, kIn},
++                 {"riid", guid, kIn},
++                 {"lcid", {{kUi4}}, kIn},
++                 {"wFlags", {{kUi2}}, kIn},
++                 {"pdispparams", params, kIn},
++                 {"pvarResult", {{kVtPtr, kVariant}}, kOut},
++                 {"pexcepinfo", params, kOut},
++                 {"puArgErr", {{kVtPtr, kUint}}, kOut}})};
++  for (size_t i = 0; i < f.size(); i++) f[i].vft = int16_t(4 * i);
++  return f;
++}
++
++}  // namespace
++
++void DispatchView(Info* ti) {
++  std::vector<Func> view = DispatchMethods();
++  const uint16_t inherited_vft = uint16_t(4 * view.size());
++  for (Func& f : ti->funcs) {
++    const bool hresult = f.result.vt == std::vector<uint16_t>{kVtHresult};
++    if (hresult) f.result = {{kVtVoid}};
++    std::vector<Param> kept;
++    for (Param& p : f.params) {
++      if (hresult && (p.flags & kParamRetval) && p.type.vt.size() > 1) {
++        f.result = {{p.type.vt.begin() + 1, p.type.vt.end()}, p.type.href};
++      } else if (!(p.flags & kParamLcid)) {
++        kept.push_back(std::move(p));
++      }
++    }
++    f.params = std::move(kept);
++    // Declared as a dispinterface member it has no vtable slot.
++    if (f.funckind == kFuncDispatch) f.vft = 0;
++    f.funckind = kFuncDispatch;
++    view.push_back(std::move(f));
++  }
++  ti->funcs = std::move(view);
++  ti->cfuncs = uint16_t(ti->funcs.size());
++  ti->vft_size = inherited_vft;
++  ti->flags &= ~kTypeFlagOleAutomation;
++}
++
++}  // namespace recomp::typelib
+diff --git a/src/runtime/hle/typelib_funcdesc.cpp b/src/runtime/hle/typelib_funcdesc.cpp
+new file mode 100644
+index 0000000..0e02995
+--- /dev/null
++++ b/src/runtime/hle/typelib_funcdesc.cpp
+@@ -0,0 +1,60 @@
++// The guest FUNCDESC of a function (the 32-bit oaidl.h layout), built in one
++// block so that releasing it is one free.
++
++#include <algorithm>
++
++#include "runtime/hle/hle.h"
++#include "runtime/hle/kernel32_state.h"
++#include "runtime/hle/typelib_com.h"
++
++namespace recomp::hle::tlb {
++namespace {
++
++constexpr uint32_t kFuncDescSize = 52, kElemDescSize = 16, kTypeDescSize = 8;
++
++// Writes `t` as the TYPEDESC at `at`, its pointees taken from *spare.
++void PutType(const typelib::Type& t, uint32_t at, uint32_t* spare) {
++  for (size_t i = 0; i < t.vt.size(); i++) {
++    Wr16(at + 4, t.vt[i]);
++    if (t.vt[i] == typelib::kVtUserDefined) Wr32(at, t.href);
++    if (i + 1 == t.vt.size()) break;
++    Wr32(at, *spare);
++    at = *spare;
++    *spare += kTypeDescSize;
++  }
++}
++
++}  // namespace
++
++uint32_t BuildFuncDesc(const typelib::Func& f) {
++  size_t pointees = f.result.vt.size();
++  for (const typelib::Param& p : f.params) {
++    pointees += p.type.vt.size();
++    if (std::count(p.type.vt.begin(), p.type.vt.end(), typelib::kVtCArray))
++      return 0;
++  }
++  const uint32_t n = uint32_t(f.params.size());
++  const uint32_t block = HeapAllocProcess(
++      kFuncDescSize + n * kElemDescSize + uint32_t(pointees) * kTypeDescSize,
++      true);
++  const uint32_t params = block + kFuncDescSize;
++  uint32_t spare = params + n * kElemDescSize;
++  Wr32(block, uint32_t(f.memid));
++  Wr32(block + 8, n ? params : 0);
++  Wr32(block + 12, f.funckind);
++  Wr32(block + 16, f.invkind);
++  Wr32(block + 20, f.callconv);
++  Wr16(block + 24, uint16_t(n));
++  Wr16(block + 26, uint16_t(f.optional));
++  Wr16(block + 28, uint16_t(f.vft));
++  PutType(f.result, block + 32, &spare);
++  Wr16(block + 48, f.flags);
++  for (uint32_t i = 0; i < n; i++) {
++    const uint32_t e = params + i * kElemDescSize;
++    PutType(f.params[i].type, e, &spare);
++    Wr16(e + 12, f.params[i].flags);
++  }
++  return block;
++}
++
++}  // namespace recomp::hle::tlb

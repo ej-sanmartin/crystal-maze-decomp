@@ -1,0 +1,19 @@
+// Version resource of the regression fixture, read back by grp_version.c.
+// Original code.
+1 VERSIONINFO
+FILEVERSION 5,0,3,1791
+PRODUCTVERSION 1,2,0,0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904E4"
+    BEGIN
+      VALUE "FileVersion", "5.0.3.1791"
+      VALUE "ProductName", "Fixture"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1252
+  END
+END

@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 13:43:50 -0500
+Subject: [PATCH] shlwapi: PathIsRelativeA and PathCombineA
+
+---
+ CMakeLists.txt              |  1 +
+ src/runtime/hle/shlwapi.cpp | 86 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 87 insertions(+)
+ create mode 100644 src/runtime/hle/shlwapi.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c3c36d5..a9797f1 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -121,6 +121,7 @@ add_library(recomp_runtime SHARED
+   src/runtime/hle/ole32.cpp
+   src/runtime/hle/com_activation.cpp
+   src/runtime/hle/oleaut32.cpp
++  src/runtime/hle/shlwapi.cpp
+   src/runtime/hle/typelib.cpp
+   src/runtime/hle/typelib_com.cpp
+   src/runtime/hle/typelib_dispatch.cpp
+diff --git a/src/runtime/hle/shlwapi.cpp b/src/runtime/hle/shlwapi.cpp
+new file mode 100644
+index 0000000..b503189
+--- /dev/null
++++ b/src/runtime/hle/shlwapi.cpp
+@@ -0,0 +1,86 @@
++// shlwapi: the path helpers games use to build asset file names. Paths are
++// ANSI, separated by '\' only, at most MAX_PATH - 1 characters.
++
++#include <string>
++#include <vector>
++
++#include "runtime/hle/hle.h"
++
++namespace recomp::hle {
++namespace {
++
++constexpr size_t kMaxPath = 260;
++
++// Whether `p` names no drive and does not start at a root.
++bool IsRelative(const std::string& p) {
++  return p.empty() || !(p[0] == '\\' || (p.size() > 1 && p[1] == ':'));
++}
++
++// The drive and/or leading separators of `p`: "C:\", "C:", "\\", "\" or "".
++std::string RootOf(const std::string& p) {
++  if (p.size() > 1 && p[1] == ':')
++    return p.substr(0, p.size() > 2 && p[2] == '\\' ? 3 : 2);
++  if (p.compare(0, 2, "\\\\") == 0) return "\\\\";
++  return p.compare(0, 1, "\\") == 0 ? "\\" : "";
++}
++
++// Resolves "." and ".." components; ".." never climbs above the root. A
++// trailing separator is kept, and an empty result is the root "\".
++std::string Canonicalize(const std::string& p) {
++  const std::string root = RootOf(p);
++  std::vector<std::string> parts;
++  bool trailing = false;
++  for (size_t at = root.size(); at < p.size();) {
++    size_t end = p.find('\\', at);
++    trailing = end != std::string::npos;
++    if (!trailing) end = p.size();
++    const std::string part = p.substr(at, end - at);
++    if (part == "..") {
++      if (!parts.empty()) parts.pop_back();
++    } else if (part != ".") {
++      parts.push_back(part);
++    }
++    at = end + 1;
++  }
++  std::string out = root;
++  for (size_t i = 0; i < parts.size(); i++)
++    out += (i ? "\\" : "") + parts[i];
++  if (trailing && !parts.empty()) out += '\\';
++  if (out.empty()) return "\\";
++  if (out.size() == 2 && out[1] == ':') out += '\\';
++  return out;
++}
++
++HLE("shlwapi.dll", PathIsRelativeA, 1) {
++  return Arg(c, 0) ? IsRelative(GStr(Arg(c, 0))) : 1;
++}
++
++// (dest, dir, file): dest receives `file` if it is absolute, else it appended
++// to `dir`, canonicalized. A `file` starting at a root keeps dir's drive.
++// Returns dest, or NULL (with dest empty) if there is nothing to combine or
++// the result does not fit.
++HLE("shlwapi.dll", PathCombineA, 3) {
++  const uint32_t dest = Arg(c, 0);
++  if (!dest) return 0;
++  const std::string dir = Arg(c, 1) ? GStr(Arg(c, 1)) : "";
++  const std::string file = Arg(c, 2) ? GStr(Arg(c, 2)) : "";
++  const bool nothing = !Arg(c, 1) && !Arg(c, 2);
++  std::string joined = dir;
++  if (!file.empty()) {
++    if (dir.empty() || !IsRelative(file)) {
++      const bool rooted =
++          !dir.empty() && file[0] == '\\' && file.compare(0, 2, "\\\\") != 0;
++      joined = rooted ? RootOf(dir).substr(0, 2) + file : file;
++    } else {
++      if (joined.back() != '\\') joined += '\\';
++      joined += file;
++    }
++  }
++  const std::string out =
++      nothing || joined.size() >= kMaxPath ? "" : Canonicalize(joined);
++  PutStr(dest, out);
++  return out.empty() ? 0 : dest;
++}
++
++}  // namespace
++}  // namespace recomp::hle
