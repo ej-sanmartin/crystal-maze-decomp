@@ -13,6 +13,7 @@ Needs `python -m ziglang` in local/venv. Usage: build.py
 """
 import glob
 import os
+import shutil
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -91,6 +92,9 @@ def main():
                             "-Wl,--no-dynamicbase", "-Wl,--image-base=0x400000"])
   fx.strip_relocs(exe)
   open(f"{OUT}/interop.manifest", "w").write("")
+  # The type library is committed: only Wine's CreateTypeLib2 can write one,
+  # and `regress.py --refresh interop` regenerates it with tlbgen.exe.
+  shutil.copyfile(os.path.join(HERE, "isrv.tlb"), f"{OUT}/isrv.tlb")
   # Wine-only helper that writes isrv.tlb (regress.py --refresh runs it).
   fx.run(fx.ZIG + fx.X86 + ["-isystem", inc, os.path.join(HERE, "tlbgen.c"), "-o",
                             f"{OUT}/tlbgen.exe", "-nostdlib", "-lkernel32",

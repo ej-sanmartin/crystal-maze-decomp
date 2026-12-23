@@ -34,6 +34,16 @@ def compile_command(python: str, source: str, out: str) -> List[str]:
           "-O1", source, "-o", out, "-lole32", "-loleaut32", "-luuid"]
 
 
+def venv_steps(local: str) -> List[List[str]]:
+  """Returns the commands that give `local`/venv the pinned Zig toolchain."""
+  p = helper_paths(local)
+  steps = []
+  if not os.path.exists(p["python"]):
+    steps.append([sys.executable, "-m", "venv", p["venv"]])
+  steps.append([p["python"], "-m", "pip", "install", "-q", ZIG_PACKAGE])
+  return steps
+
+
 def regtlb_command(wine: str, exe: str, dll: str) -> List[str]:
   """Returns the wine command that registers the type library in `dll`."""
   return [wine, exe, dll]
@@ -53,11 +63,7 @@ def build_regtlb(local: str,
       os.path.getmtime(exe) >= os.path.getmtime(SOURCE)):
     return exe
   os.makedirs(os.path.dirname(exe), exist_ok=True)
-  steps = []
-  if not os.path.exists(p["python"]):
-    steps.append([sys.executable, "-m", "venv", p["venv"]])
-  steps.append([p["python"], "-m", "pip", "install", "-q", ZIG_PACKAGE])
-  steps.append(compile_command(p["python"], SOURCE, exe))
+  steps = venv_steps(local) + [compile_command(p["python"], SOURCE, exe)]
   for cmd in steps:
     result = run(cmd, capture_output=True, text=True)
     if result.returncode != 0:

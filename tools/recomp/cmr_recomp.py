@@ -28,6 +28,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "../.."))
 LOCAL = os.path.join(ROOT, "local")
 sys.path.insert(0, os.path.join(ROOT, "tools/binary_inspection"))
+sys.path.insert(0, os.path.join(ROOT, "tools/launch"))
+import helpers  # noqa: E402
 from pe import parse_pe  # noqa: E402
 from pe_tables import read_exports  # noqa: E402
 
@@ -108,7 +110,26 @@ def cmd_export_patches(_args):
       os.path.join(HERE, "patches"), f"{pin}..cmr"], cwd=FW)
 
 
+BREW = "cmake ninja llvm@22 sdl3 ffmpeg pkg-config glslang spirv-cross"
+
+
+def missing_tools():
+  """Returns the build prerequisites that are not on this machine."""
+  missing = [t for t in ("git", "cmake", "ninja", "pkg-config", "clang")
+             if not shutil.which(t)]
+  if not os.path.isdir(LLVM):
+    missing.append("llvm@22")
+  return missing
+
+
 def cmd_setup(args):
+  """Creates everything under local/ that a build needs: the Zig venv, the
+  pinned x86recomp clone with our patches, and the lifter."""
+  missing = missing_tools()
+  if missing:
+    sys.exit(f"missing: {', '.join(missing)}. Install with: brew install {BREW}")
+  for step in helpers.venv_steps(LOCAL):
+    sh(step)
   os.makedirs(os.path.dirname(FW), exist_ok=True)
   pin = PINS["frameworks"]["x86recomp"]
   if not os.path.isdir(FW):
@@ -147,8 +168,11 @@ def cmd_lift(args):
     d = os.path.join(app, "symbols", os.path.basename(img))
     stub_symbols(d, img)
     syms.append(d)
+  manifest = args.manifest
+  if not manifest or not os.path.exists(manifest):
+    manifest = empty
   cmd = [lifter(), "--exe", args.exe, "--symbols", syms[0], "--manifest",
-         args.manifest or empty]
+         manifest]
   for dll, d in zip(args.module, syms[1:]):
     cmd += ["--module", dll, "--symbols", d, "--manifest", empty]
   if args.track_eip:
@@ -192,6 +216,7 @@ def cmd_run(args):
 
 def cmd_ref(args):
   """Runs the original x86 PE under Wine (tools/analysis/wine_run.py)."""
+  os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
   cmd = [sys.executable, os.path.join(ROOT, "tools/analysis/wine_run.py"),
          "--timeout", str(args.timeout), "--out", args.out, args.exe] + args.rest
   return subprocess.run(cmd).returncode

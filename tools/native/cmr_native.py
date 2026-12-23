@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Builds, runs and inspects the native macOS (arm64) application.
 
+  setup [--no-tests]  one-time: Zig venv, x86recomp + patches, lifter
   build [--config Debug|Release] [--track-eip] [--clean-guest]
         guest images -> lift -> compat data -> CMake -> CMRNative.app
   run   [--config C] [--open] [app args...]      launch (terminal or Finder)
@@ -10,9 +11,7 @@
   test  [--config C]        smoke tests of the built app
 
 Output: local/build/native/<Config>/CMRNative.app (+ symbols/, dSYMs).
-Everything lives under local/ (gitignored). Needs `cmr_recomp.py setup`
-once (the x86recomp checkout, patches and the lifter) and local/venv with
-ziglang (the guest images are cross-compiled x86 fixtures).
+Everything generated lives under local/ (gitignored). Run `setup` once.
 """
 import argparse
 import json
@@ -97,18 +96,19 @@ def lift(track_eip, guest=GUEST, exe="synth.exe", dlls=DLLS, gen=GEN,
 
 def build_integ_guest():
   """Builds the integrated app's guest (the interop fixtures) and stages
-  it. The type library comes from `regress.py --refresh interop` (Wine's
-  CreateTypeLib2 writes it)."""
+  it."""
   py = os.path.join(ROOT, "local/venv/bin/python")
   R.sh([py if os.path.exists(py) else sys.executable,
         os.path.join(ROOT, "experiments/recomp_interop/build.py")], cwd=ROOT)
   src = os.path.join(ROOT, "local/interop")
-  if not os.path.exists(os.path.join(src, "isrv.tlb")):
-    sys.exit("local/interop/isrv.tlb missing: run "
-             "python3 tools/recomp/regress.py --refresh interop once")
   os.makedirs(GUEST_INTEG, exist_ok=True)
   for f in INTEG_FILES:
     shutil.copy2(os.path.join(src, f), os.path.join(GUEST_INTEG, f))
+
+
+def cmd_setup(args):
+  """One-time preparation; see cmr_recomp.cmd_setup."""
+  return R.cmd_setup(args)
 
 
 def cmd_build(args):
@@ -169,6 +169,8 @@ def cmd_test(args):
 def main():
   ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
   sub = ap.add_subparsers(dest="cmd", required=True)
+  p = sub.add_parser("setup")
+  p.add_argument("--no-tests", action="store_true")
   for name in ("build", "run", "verify", "symbolicate", "lldb", "test"):
     p = sub.add_parser(name)
     p.add_argument("--config", choices=CONFIGS, default="Release")
