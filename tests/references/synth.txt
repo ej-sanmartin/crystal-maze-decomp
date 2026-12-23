@@ -69,6 +69,7 @@ seh_none i 0000000000000003 => 00000000
 cfg_delete i 0000000000000000 => 00000000
 cfg_size_deleted i 0000000000000000 => ffffffff
 cfg_lines_deleted i 0000000000000000 => ffffffff
+cxx_uncaught_flag i 0000000000000000 => u0 u1 u0 u0 F1 
 cxx_basic_magic20 i 0000000000000000 => S1 K7 R0 F1 
 cxx_basic_magic21 i 0000000000000000 => S1 K7 R0 F1 
 cxx_basic_magic22 i 0000000000000000 => S1 K7 R0 F1 
