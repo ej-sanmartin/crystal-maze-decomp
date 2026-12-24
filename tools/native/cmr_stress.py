@@ -53,7 +53,11 @@ def one_run(args, host, out, homes, run):
     homes.put(home)
   with open(log, errors="replace") as f:
     started = LOADED in f.read()
-  end = "crash" if code is not None else "loaded" if started else "stalled"
+  if code is None:
+    end = "loaded" if started else "stalled"
+  else:
+    # Exit 0 is the game quitting, e.g. someone closed the test window.
+    end = "quit" if code == 0 else "crash"
   return run, end, code, log
 
 
@@ -77,7 +81,7 @@ def main():
   homes = queue.Queue()
   for worker in range(args.jobs):
     homes.put(saves_for(out, worker))
-  counts = {"loaded": 0, "crash": 0, "stalled": 0}
+  counts = {"loaded": 0, "crash": 0, "stalled": 0, "quit": 0}
   with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
     runs = [pool.submit(one_run, args, host, out, homes, n)
             for n in range(1, args.runs + 1)]
