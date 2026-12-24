@@ -546,6 +546,12 @@
       "suite": "failcases",
       "kernels": "crt_exit",
       "min": 1
+    },
+    {
+      "match": "rename-the-environ-member",
+      "suite": "regfix",
+      "kernels": "crt_getenv.*",
+      "min": 1
     }
   ]
 }
