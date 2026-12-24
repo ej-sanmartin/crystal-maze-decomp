@@ -1,0 +1,600 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 23:41:35 -0500
+Subject: [PATCH] user32: route host input to the pointed and focused windows
+
+---
+ CMakeLists.txt                    |   1 +
+ src/runtime/hle/dinput8.cpp       |  11 ++
+ src/runtime/hle/input_log.cpp     |  30 ++++
+ src/runtime/hle/input_log.h       |  15 ++
+ src/runtime/hle/user32_window.cpp | 265 ++++++++++++++++++++++++++----
+ 5 files changed, 293 insertions(+), 29 deletions(-)
+ create mode 100644 src/runtime/hle/input_log.cpp
+ create mode 100644 src/runtime/hle/input_log.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a9797f1..ac8b444 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -129,6 +129,7 @@ add_library(recomp_runtime SHARED
+   src/runtime/hle/typelib_registry.cpp
+   src/runtime/hle/generic_api.cpp
+   src/runtime/hle/user32_input.cpp
++  src/runtime/hle/input_log.cpp
+   src/runtime/hle/user32_wide.cpp
+   src/runtime/hle/user32_window.cpp
+   src/runtime/hle/gdi32.cpp
+diff --git a/src/runtime/hle/dinput8.cpp b/src/runtime/hle/dinput8.cpp
+index 0f0842e..8f0e015 100644
+--- a/src/runtime/hle/dinput8.cpp
++++ b/src/runtime/hle/dinput8.cpp
+@@ -22,6 +22,7 @@
+ #include "runtime/hle/com.h"
+ #include "runtime/hle/dinput.h"
+ #include "runtime/hle/hle.h"
++#include "runtime/hle/input_log.h"
+ #include "runtime/hle/input_state.h"
+ #include "runtime/hle/kernel32_state.h"
+ #include "runtime/hle/user32_window.h"
+@@ -399,6 +400,8 @@ HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::SetCooperativeLevel", DID8_SetCo
+   InputDevice* d = Dev(c);
+   d->hwnd = Arg(c, 1);
+   d->coop = Arg(c, 2);
++  InputLog("guest dinput %s coop %X hwnd %X",
++           d->keyboard ? "keyboard" : "mouse", d->coop, d->hwnd);
+   return DI_OK;
+ }
+ 
+@@ -461,6 +464,7 @@ HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::Acquire", DID8_Acquire, 1) {
+     g_acquired.insert(d);
+   }
+   d->acquired = true;
++  InputLog("guest dinput %s acquired", d->keyboard ? "keyboard" : "mouse");
+   Grab(*d, true);
+   return DI_OK;
+ }
+@@ -501,6 +505,9 @@ HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::GetDeviceState", DID8_GetDeviceS
+     std::memcpy(GPtr(out), d->keys, 256);
+     return DI_OK;
+   }
++  if (d->axis[0] || d->axis[1] || d->buttons[0] || d->buttons[1])
++    InputLog("guest dinput mouse state %d,%d buttons %d%d", d->axis[0],
++             d->axis[1], d->buttons[0] != 0, d->buttons[1] != 0);
+   for (int a = 0; a < 3; a++) Wr32(out + 4 * uint32_t(a), uint32_t(d->axis[a]));
+   if (!d->absolute) std::memset(d->axis, 0, sizeof d->axis);
+   std::memcpy(GPtr(out + 12), d->buttons, size - 12);
+@@ -519,6 +526,10 @@ HLE_NAMED("dinput8.dll", "IDirectInputDevice8A::GetDeviceData", DID8_GetDeviceDa
+   uint32_t n = std::min<uint32_t>(Rd32(inout), uint32_t(d->buffer.size()));
+   for (uint32_t i = 0; out && i < n; i++)
+     std::memcpy(GPtr(out + i * obj_size), &d->buffer[i], obj_size);
++  if (n)
++    InputLog("guest dinput %s took %u events, first ofs %u data %X",
++             d->keyboard ? "keyboard" : "mouse", n, d->buffer[0].dwOfs,
++             d->buffer[0].dwData);
+   if (!(flags & DIGDD_PEEK)) d->buffer.erase(d->buffer.begin(), d->buffer.begin() + n);
+   Wr32(inout, n);
+   bool overflow = d->overflow;
+diff --git a/src/runtime/hle/input_log.cpp b/src/runtime/hle/input_log.cpp
+new file mode 100644
+index 0000000..0f2f0a3
+--- /dev/null
++++ b/src/runtime/hle/input_log.cpp
+@@ -0,0 +1,30 @@
++#include "runtime/hle/input_log.h"
++
++#include <SDL3/SDL.h>
++
++#include <cstdarg>
++#include <cstdio>
++
++#include "runtime/runtime.h"
++
++namespace recomp {
++
++bool InputLogOn() {
++  static const bool on = [] {
++    const char* e = Env("INPUT_LOG");
++    return e && *e && *e != '0';
++  }();
++  return on;
++}
++
++void InputLog(const char* format, ...) {
++  if (!InputLogOn()) return;
++  char line[512];
++  va_list args;
++  va_start(args, format);
++  std::vsnprintf(line, sizeof line, format, args);
++  va_end(args);
++  std::fprintf(stderr, "[input %.3f] %s\n", SDL_GetTicks() / 1000.0, line);
++}
++
++}  // namespace recomp
+diff --git a/src/runtime/hle/input_log.h b/src/runtime/hle/input_log.h
+new file mode 100644
+index 0000000..3f91853
+--- /dev/null
++++ b/src/runtime/hle/input_log.h
+@@ -0,0 +1,15 @@
++#pragma once
++// Opt-in input diagnostics (<ID>_INPUT_LOG=1): one stderr line per host
++// input or window event, and per guest read of the result. Host events only
++// arrive while a window of the application has the system's focus, so
++// nothing of other applications is recorded.
++
++namespace recomp {
++
++// Whether input diagnostics are on.
++bool InputLogOn();
++
++// Writes one diagnostic line (printf form) when they are on.
++void InputLog(const char* format, ...) __attribute__((format(printf, 1, 2)));
++
++}  // namespace recomp
+diff --git a/src/runtime/hle/user32_window.cpp b/src/runtime/hle/user32_window.cpp
+index 4bff77b..16985f7 100644
+--- a/src/runtime/hle/user32_window.cpp
++++ b/src/runtime/hle/user32_window.cpp
+@@ -26,6 +26,7 @@
+ 
+ #include "runtime/display.h"
+ #include "runtime/hle/hle.h"
++#include "runtime/hle/input_log.h"
+ #include "runtime/hle/input_state.h"
+ #include "runtime/hle/kernel32_state.h"
+ #include "runtime/hle/present.h"
+@@ -474,6 +475,30 @@ ClientMap MapToClient(uint32_t hwnd) {
+   return m;
+ }
+ 
++// Host window coordinates -> client coordinates of `m`. False over the
++// black bars around a fitted frame; the result is then the nearest edge.
++bool ToClient(const ClientMap& m, float hx, float hy, int* x, int* y) {
++  const float fx = (hx - m.x0) * m.kx, fy = (hy - m.y0) * m.ky;
++  *x = int(fx);
++  *y = int(fy);
++  if (!m.fitted) return true;
++  *x = std::clamp(*x, 0, std::max(m.cw - 1, 0));
++  *y = std::clamp(*y, 0, std::max(m.ch - 1, 0));
++  return fx >= 0 && fy >= 0 && fx < m.cw && fy < m.ch;
++}
++
++// Whether the game's cursor on `hwnd` moves by relative motion instead of
++// following the host pointer: confined by ClipCursor, or in exclusive mode
++// while the pointer is grabbed or the game keeps re-centring the cursor.
++// Otherwise the free host pointer is where the user points.
++bool VirtualCursor(uint32_t hwnd, SDL_Window* sdl) {
++  if (g_clip.on && g_clip.hwnd == hwnd) return true;
++  int w, h;
++  if (!ExclusiveSize(hwnd, &w, &h)) return false;
++  return (sdl && SDL_GetWindowRelativeMouseMode(sdl)) ||
++         int64_t(TickCount()) - g_last_recentre_ms <= 250;
++}
++
+ // The window whose client area holds the clip rectangle, or 0.
+ uint32_t ClipWindow() {
+   std::lock_guard<std::recursive_mutex> l(g_mu);
+@@ -505,6 +530,7 @@ void AttachClip() {
+ }
+ 
+ void ActivateApp(uint32_t hwnd, bool active) {
++  InputLog("activate hwnd %X %d (was %X)", hwnd, active, g_active);
+   {
+     std::lock_guard<std::recursive_mutex> l(g_mu);
+     if (active) {
+@@ -521,6 +547,52 @@ void ActivateApp(uint32_t hwnd, bool active) {
+   Post(hwnd, active ? WM_SETFOCUS : WM_KILLFOCUS, 0, 0);
+ }
+ 
++// Keys go to the focus window, as on Windows, which may be a child of the
++// window the host reports them for.
++uint32_t KeyTarget(uint32_t host) {
++  std::lock_guard<std::recursive_mutex> l(g_mu);
++  Window* w = Win(g_focus);
++  while (w && (w->style & WS_CHILD)) w = Win(w->parent);
++  return w && w->hwnd == host ? g_focus : host;
++}
++
++// The deepest shown, enabled child of `top` at screen (x, y), or `top`.
++// Caller holds g_mu.
++uint32_t ChildAt(uint32_t top, int x, int y) {
++  uint32_t target = top;
++  for (bool deeper = true; deeper;) {
++    deeper = false;
++    uint32_t next = target;
++    for (auto& [h, w] : g_windows)  // later siblings are above
++      if (!w.destroyed && (w.style & WS_CHILD) && w.parent == target &&
++          w.visible && w.enabled && x >= w.x && y >= w.y && x < w.x + w.w &&
++          y < w.y + w.h) {
++        next = h;
++        deeper = true;
++      }
++    target = next;
++  }
++  return target;
++}
++
++// The window a mouse message at screen (x, y) goes to, as on Windows: the
++// capture window, else the child there.
++uint32_t MouseTarget(uint32_t top, int x, int y) {
++  std::lock_guard<std::recursive_mutex> l(g_mu);
++  Window* c = Win(g_capture);
++  while (c && (c->style & WS_CHILD)) c = Win(c->parent);
++  return c && c->hwnd == top ? g_capture : ChildAt(top, x, y);
++}
++
++// Posts a mouse message at the cursor to the window there, with its client
++// coordinates.
++void PostMouse(uint32_t top, uint32_t msg, uint32_t wparam) {
++  const uint32_t to = MouseTarget(top, g_mouse_x, g_mouse_y);
++  int ox, oy;
++  WindowOrigin(to, &ox, &oy);
++  Post(to, msg, wparam, MkLparam(g_mouse_x - ox, g_mouse_y - oy));
++}
++
+ void HandleSdlEvent(const SDL_Event& e) {
+   switch (e.type) {
+     case SDL_EVENT_QUIT: {
+@@ -547,8 +619,10 @@ void HandleSdlEvent(const SDL_Event& e) {
+     case SDL_EVENT_KEY_UP: {
+       uint32_t h = HwndForSdl(e.key.windowID);
+       uint8_t vk = VkFromScancode(e.key.scancode);
+-      if (!h || !vk) break;
+       bool down = e.type == SDL_EVENT_KEY_DOWN;
++      // A release after its window was destroyed still changes the key
++      // state, or the key would stay down; there is no one to message.
++      if (!vk || (!h && down)) break;
+       bool was_down = g_key_down[GenericVk(vk)];
+       SetKey(vk, down);
+       SetKey(GenericVk(vk), down);
+@@ -558,6 +632,7 @@ void HandleSdlEvent(const SDL_Event& e) {
+       if (e.key.scancode == SDL_SCANCODE_KP_ENTER) ext = true;
+       if (!down || !was_down)  // DirectInput reports changes, not repeats
+         EmitRawInput(RawInput::Key, uint8_t(sc | (ext ? 0x80 : 0)), down ? 1 : 0);
++      if (!h) break;
+       uint32_t lp = 1u | (uint32_t(sc) << 16) | (ext ? 1u << 24 : 0);
+       if (!down) lp |= 0xC0000000u;
+       else if (was_down) lp |= 0x40000000u;
+@@ -583,7 +658,7 @@ void HandleSdlEvent(const SDL_Event& e) {
+       }
+       uint32_t msg = down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN)
+                           : (sys ? WM_SYSKEYUP : WM_KEYUP);
+-      Post(h, msg, gvk, lp);
++      Post(KeyTarget(h), msg, gvk, lp);
+       break;
+     }
+     case SDL_EVENT_MOUSE_MOTION: {
+@@ -610,7 +685,7 @@ void HandleSdlEvent(const SDL_Event& e) {
+       }
+       AttachClip();
+       bool clipped = g_clip.on && g_clip.hwnd == h;
+-      if (clipped || ExclusiveSize(h, &mw, &mh)) {
++      if (VirtualCursor(h, SDL_GetWindowFromID(e.motion.windowID))) {
+         // Virtual cursor: the game recentres it with SetCursorPos every
+         // frame and steers its own pointer by the difference, as on a
+         // fullscreen Windows desktop. Real motion moves the virtual
+@@ -629,20 +704,17 @@ void HandleSdlEvent(const SDL_Event& e) {
+           g_mouse_x = std::clamp(g_mouse_x + dx, g_clip.l, std::max(g_clip.l, g_clip.r - 1));
+           g_mouse_y = std::clamp(g_mouse_y + dy, g_clip.t, std::max(g_clip.t, g_clip.b - 1));
+         } else {
++          ExclusiveSize(h, &mw, &mh);
+           g_mouse_x = std::clamp(g_mouse_x + dx, ox, ox + mw - 1);
+           g_mouse_y = std::clamp(g_mouse_y + dy, oy, oy + mh - 1);
+         }
+       } else {
+-        int x = int((e.motion.x - cm.x0) * cm.kx), y = int((e.motion.y - cm.y0) * cm.ky);
+-        if (cm.fitted) {
+-          // Over the black bars: the pointer is at the screen's edge.
+-          x = std::clamp(x, 0, std::max(cm.cw - 1, 0));
+-          y = std::clamp(y, 0, std::max(cm.ch - 1, 0));
+-        }
++        int x, y;
++        ToClient(cm, e.motion.x, e.motion.y, &x, &y);
+         g_mouse_x = ox + x;
+         g_mouse_y = oy + y;
+       }
+-      Post(h, WM_MOUSEMOVE, MouseKeys(), MkLparam(g_mouse_x - ox, g_mouse_y - oy));
++      PostMouse(h, WM_MOUSEMOVE, MouseKeys());
+       break;
+     }
+     case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+@@ -651,11 +723,24 @@ void HandleSdlEvent(const SDL_Event& e) {
+     case SDL_EVENT_MOUSE_BUTTON_DOWN:
+     case SDL_EVENT_MOUSE_BUTTON_UP: {
+       uint32_t h = HwndForSdl(e.button.windowID);
+-      if (!h) break;
+       bool down = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
++      if (!h && down) break;
+       int ox, oy;
+       WindowOrigin(h, &ox, &oy);
+-      int x = g_mouse_x - ox, y = g_mouse_y - oy;  // where motion left it
++      // A click lands where the host pointer is (the first one may arrive
++      // before any motion), or where the virtual cursor is. A press on the
++      // black bars is no click on the game, nor is its release.
++      if (h && !VirtualCursor(h, SDL_GetWindowFromID(e.button.windowID))) {
++        int cx, cy;
++        static uint32_t on_bars = 0;  // buttons pressed there
++        const uint32_t bit = 1u << (e.button.button & 31);
++        const bool inside =
++            ToClient(MapToClient(h), e.button.x, e.button.y, &cx, &cy);
++        if (down) on_bars = inside ? on_bars & ~bit : on_bars | bit;
++        if (on_bars & bit) break;
++        g_mouse_x = ox + cx;
++        g_mouse_y = oy + cy;
++      }
+       if (e.button.button >= SDL_BUTTON_LEFT && e.button.button <= SDL_BUTTON_X2) {
+         // SDL: left, middle, right, X1, X2; DirectInput: left, right, middle.
+         static const uint8_t kDiButton[] = {0, 2, 1, 3, 4};
+@@ -670,14 +755,15 @@ void HandleSdlEvent(const SDL_Event& e) {
+         default: return;
+       }
+       SetKey(vk, down);
++      if (!h) break;  // released after its window went
+       bool dbl = false;
+       {
+         std::lock_guard<std::recursive_mutex> l(g_mu);
+-        Window* w = Win(h);
++        Window* w = Win(MouseTarget(h, g_mouse_x, g_mouse_y));
+         dbl = down && w && (w->class_style & CS_DBLCLKS) && e.button.clicks == 2;
+       }
+       uint32_t msg = !down ? base + 1 : dbl ? base + 2 : base;
+-      Post(h, msg, MouseKeys(), MkLparam(x, y));
++      PostMouse(h, msg, MouseKeys());
+       break;
+     }
+     case SDL_EVENT_MOUSE_WHEEL: {
+@@ -720,6 +806,11 @@ bool TakeMessage(uint32_t hwnd, uint32_t lo, uint32_t hi, bool remove, Msg* out)
+     if (Matches(*it, hwnd, lo, hi)) {
+       *out = *it;
+       if (remove) q.msgs.erase(it);
++      // Keys and buttons the guest takes (motion is too frequent to list).
++      if (remove && ((out->msg >= WM_KEYDOWN && out->msg <= WM_SYSCHAR) ||
++                     (out->msg > WM_MOUSEMOVE && out->msg <= WM_MOUSEWHEEL)))
++        InputLog("guest took msg %04X hwnd %X wp %X lp %X", out->msg,
++                 out->hwnd, out->wparam, out->lparam);
+       return true;
+     }
+   if (q.quit) {
+@@ -870,6 +961,8 @@ void EnsureSdlVideo() {
+   // Leave SIGINT/SIGTERM alone: SDL would turn them into quit events the
+   // game may ignore, making the process hard to stop.
+   SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
++  // As on Windows, the click that focuses a window also reaches it.
++  SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+   if (!SDL_Init(SDL_INIT_VIDEO)) FatalF("SDL_Init: %s", SDL_GetError());
+   g_sdl_up = true;
+   if (const SDL_DisplayMode* m = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay())) {
+@@ -889,6 +982,16 @@ void DesktopSize(int* w, int* h) {
+ 
+ namespace {
+ 
++// The newest shown top-level window, which the host would focus, for the
++// test hooks; 0 if there is none.
++uint32_t NewestShownWindow() {
++  std::lock_guard<std::recursive_mutex> l(g_mu);
++  uint32_t hwnd = 0;
++  for (auto& [h, w] : g_windows)
++    if (w.sdl && !w.destroyed && w.visible) hwnd = h;
++  return hwnd;
++}
++
+ // Test hook: <ID>_TEST_FOCUS="lost,gained" (seconds since the first pump)
+ // injects window focus loss and regain, to exercise the game's
+ // deactivation path without touching the desktop.
+@@ -905,12 +1008,7 @@ void InjectTestFocus() {
+   if (stage >= 2) return;
+   double t = (SDL_GetTicks() - t0) / 1000.0;
+   if (t < (stage == 0 ? lost : gained)) return;
+-  uint32_t hwnd = 0;
+-  {
+-    std::lock_guard<std::recursive_mutex> l(g_mu);
+-    for (auto& [h, w] : g_windows)
+-      if (w.sdl && !w.destroyed) hwnd = h;
+-  }
++  const uint32_t hwnd = NewestShownWindow();
+   if (!hwnd) return;
+   WarnF("TEST_FOCUS: focus %s at %.1f s\n", stage == 0 ? "lost" : "gained", t);
+   if (stage == 0) {
+@@ -1030,26 +1128,36 @@ void InjectTestInput() {
+   }
+   if (next >= q.size()) return;
+   double t = (SDL_GetTicks() - t0) / 1000.0;
+-  SDL_WindowID id = 0;
+-  {
+-    std::lock_guard<std::recursive_mutex> l(g_mu);
+-    for (auto& [h, w] : g_windows)
+-      if (w.sdl && !w.destroyed) id = SDL_GetWindowID(w.sdl);
+-  }
++  SDL_Window* const sdl = SdlWindowFor(NewestShownWindow());
++  const SDL_WindowID id = sdl ? SDL_GetWindowID(sdl) : 0;
+   if (!id) return;
+   // At most one motion per pump, so each lands in its own game frame.
+   bool moved = false;
++  // Where the scripted pointer is, in client coordinates.
++  static float px = 0, py = 0;
++  const uint32_t target = HwndForSdl(id);
++  const ClientMap cm = MapToClient(target);
+   while (next < q.size() && q[next].t <= t) {
+     SDL_Event e = q[next].e;
+     if (e.type == SDL_EVENT_MOUSE_MOTION) {
+       if (moved) break;
+       moved = true;
+       e.motion.windowID = id;
++      if (e.motion.which != kTestPointer) {
++        px = std::clamp(px + e.motion.xrel, 0.0f, std::max(cm.cw - 1.0f, 0.0f));
++        py = std::clamp(py + e.motion.yrel, 0.0f, std::max(cm.ch - 1.0f, 0.0f));
++        e.motion.x = cm.x0 + px / cm.kx;
++        e.motion.y = cm.y0 + py / cm.ky;
++      }
+     } else if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) {
+       e.key.windowID = id;
+     } else {
+       e.button.windowID = id;
++      e.button.x = cm.x0 + px / cm.kx;
++      e.button.y = cm.y0 + py / cm.ky;
+     }
++    if (e.type != SDL_EVENT_MOUSE_MOTION)
++      InputLog("scripted event %X (not from the host)", e.type);
+     HandleSdlEvent(e);
+     next++;
+   }
+@@ -1117,11 +1225,54 @@ void DestroySdl2Window(uint32_t hwnd) {
+ 
+ namespace {
+ 
++// Input diagnostics: what the host delivered, where it went, and what the
++// application sees afterwards (focus, cursor position).
++void LogHostEvent(const SDL_Event& e) {
++  if (!InputLogOn()) return;
++  auto id = [](SDL_Window* w) { return w ? SDL_GetWindowID(w) : 0u; };
++  const unsigned kb = id(SDL_GetKeyboardFocus());
++  const unsigned mouse = id(SDL_GetMouseFocus());
++  SDL_Window* const at = SDL_GetWindowFromEvent(&e);
++  const uint32_t hwnd = at ? HwndForSdl(SDL_GetWindowID(at)) : 0;
++  const int relative = at && SDL_GetWindowRelativeMouseMode(at);
++  switch (e.type) {
++    case SDL_EVENT_MOUSE_MOTION: {
++      static Uint64 last = 0;
++      if (SDL_GetTicks() - last < 200) return;
++      last = SDL_GetTicks();
++      InputLog("motion win %u hwnd %X at %.0f,%.0f rel %.1f,%.1f relmode %d "
++               "kbfocus %u mousefocus %u -> cursor %d,%d",
++               e.motion.windowID, hwnd, e.motion.x, e.motion.y, e.motion.xrel,
++               e.motion.yrel, relative, kb, mouse, g_mouse_x, g_mouse_y);
++      break;
++    }
++    case SDL_EVENT_MOUSE_BUTTON_DOWN:
++    case SDL_EVENT_MOUSE_BUTTON_UP:
++      InputLog("button %d %s win %u hwnd %X at %.0f,%.0f relmode %d kbfocus %u"
++               " mousefocus %u -> cursor %d,%d", e.button.button,
++               e.button.down ? "down" : "up", e.button.windowID, hwnd,
++               e.button.x, e.button.y, relative, kb, mouse, g_mouse_x,
++               g_mouse_y);
++      break;
++    case SDL_EVENT_KEY_DOWN:
++    case SDL_EVENT_KEY_UP:
++      InputLog("key %s %s win %u hwnd %X kbfocus %u",
++               SDL_GetScancodeName(e.key.scancode),
++               e.key.down ? "down" : "up", e.key.windowID, hwnd, kb);
++      break;
++    default:
++      if (e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST)
++        InputLog("window event %X win %u hwnd %X kbfocus %u mousefocus %u",
++                 e.type, e.window.windowID, hwnd, kb, mouse);
++  }
++}
++
+ void DeliverHostEvent(const SDL_Event& e) {
+   if (g_host_event_sink)
+     g_host_event_sink(e);
+   else
+     HandleSdlEvent(e);
++  LogHostEvent(e);
+ }
+ 
+ }  // namespace
+@@ -1785,6 +1936,40 @@ HLE("user32.dll", GetDlgItem, 2) {
+   return 0;
+ }
+ 
++// WindowFromPoint(POINT): the window at a screen point, taking the newest
++// shown top-level window as the topmost.
++HLE("user32.dll", WindowFromPoint, 2) {
++  const int x = int32_t(Arg(c, 0)), y = int32_t(Arg(c, 1));
++  std::lock_guard<std::recursive_mutex> l(g_mu);
++  uint32_t top = 0;
++  for (auto& [h, w] : g_windows)
++    if (!w.destroyed && !(w.style & WS_CHILD) && w.visible && x >= w.x &&
++        y >= w.y && x < w.x + w.w && y < w.y + w.h)
++      top = h;
++  return top ? ChildAt(top, x, y) : 0;
++}
++
++// ChildWindowFromPoint(parent, POINT in its client area): the immediate
++// child there (hidden and disabled ones too), the parent, or 0 outside it.
++HLE("user32.dll", ChildWindowFromPoint, 3) {
++  const uint32_t parent = Arg(c, 0);
++  int ox, oy;
++  WindowOrigin(parent, &ox, &oy);
++  const int x = ox + int32_t(Arg(c, 1)), y = oy + int32_t(Arg(c, 2));
++  std::lock_guard<std::recursive_mutex> l(g_mu);
++  Window* p = Win(parent);
++  if (!p) return 0;
++  int cw, ch;
++  ClientSize(*p, &cw, &ch);
++  if (x < ox || y < oy || x >= ox + cw || y >= oy + ch) return 0;
++  uint32_t found = parent;
++  for (auto& [h, w] : g_windows)  // later siblings are above
++    if (!w.destroyed && (w.style & WS_CHILD) && w.parent == parent &&
++        x >= w.x && y >= w.y && x < w.x + w.w && y < w.y + w.h)
++      found = h;
++  return found;
++}
++
+ HLE("user32.dll", GetLastActivePopup, 1) { return Arg(c, 0); }
+ 
+ HLE("user32.dll", FindWindowA, 2) {
+@@ -1928,10 +2113,20 @@ HLE("user32.dll", GetFocus, 0) {
+   std::lock_guard<std::recursive_mutex> l(g_mu);
+   return g_focus;
+ }
++// SetFocus(HWND): the windows losing and gaining the focus are told, as on
++// Windows (a control's host passes the focus on when it gets it).
+ HLE("user32.dll", SetFocus, 1) {
+-  std::lock_guard<std::recursive_mutex> l(g_mu);
+-  uint32_t old = g_focus;
+-  g_focus = Arg(c, 0);
++  const uint32_t hwnd = Arg(c, 0);
++  uint32_t old;
++  {
++    std::lock_guard<std::recursive_mutex> l(g_mu);
++    old = g_focus;
++    g_focus = hwnd;
++  }
++  if (old != hwnd) {
++    if (old) Send(old, WM_KILLFOCUS, hwnd, 0);
++    if (hwnd) Send(hwnd, WM_SETFOCUS, old, 0);
++  }
+   return old;
+ }
+ HLE("user32.dll", GetActiveWindow, 0) {
+@@ -2446,6 +2641,7 @@ HLE64("user32.dll", CallNextHookEx, 4) { return 0; }
+ // ---- cursor ------------------------------------------------------------------------
+ 
+ HLE("user32.dll", ShowCursor, 1) {
++  InputLog("guest ShowCursor %d (count %d)", int(Arg(c, 0)), g_cursor_count);
+   g_cursor_count += Arg(c, 0) ? 1 : -1;
+   if (g_sdl_up && !Background()) {
+     if (g_cursor_count >= 0)
+@@ -2487,12 +2683,22 @@ bool SyncedCursorPos(int32_t* sx, int32_t* sy) {
+ HLE("user32.dll", GetCursorPos, 1) {
+   int32_t x = g_mouse_x, y = g_mouse_y;
+   SyncedCursorPos(&x, &y);
++  static int32_t last_x = -1, last_y = -1;
++  if (x != last_x || y != last_y) {
++    last_x = x, last_y = y;
++    InputLog("guest GetCursorPos %d,%d", x, y);
++  }
+   Wr32(Arg(c, 0), uint32_t(x));
+   Wr32(Arg(c, 0) + 4, uint32_t(y));
+   return 1;
+ }
+ 
+ HLE("user32.dll", SetCursorPos, 2) {
++  static int32_t last_x = -1, last_y = -1;
++  if (int32_t(Arg(c, 0)) != last_x || int32_t(Arg(c, 1)) != last_y) {
++    last_x = int32_t(Arg(c, 0)), last_y = int32_t(Arg(c, 1));
++    InputLog("guest SetCursorPos %d,%d", last_x, last_y);
++  }
+   g_mouse_x = g_recentre_x = int32_t(Arg(c, 0));
+   g_mouse_y = g_recentre_y = int32_t(Arg(c, 1));
+   g_last_recentre_ms = TickCount();
+@@ -2503,6 +2709,7 @@ HLE("user32.dll", SetCursorPos, 2) {
+ // of our windows makes its cursor virtual and grabs the host pointer.
+ HLE("user32.dll", ClipCursor, 1) {
+   uint32_t rc = Arg(c, 0);
++  InputLog("guest ClipCursor %s", rc ? "rect" : "off");
+   SDL_Window* release = nullptr;
+   SDL_Window* grab = nullptr;
+   {

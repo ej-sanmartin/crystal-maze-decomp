@@ -492,6 +492,18 @@
       "suite": "interop",
       "kernels": "dd1_(coop|restore|setmode).*",
       "min": 3
+    },
+    {
+      "match": "0078-ddraw",
+      "suite": "interop",
+      "kernels": "focus_rt_.*",
+      "min": 2
+    },
+    {
+      "match": "0079-user32",
+      "suite": "interop",
+      "kernels": "focus_.*",
+      "min": 12
     }
   ]
 }

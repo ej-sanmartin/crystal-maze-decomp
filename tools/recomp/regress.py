@@ -37,7 +37,7 @@ SUITES = {
     "fixall": (f"{REFS}/fixall.txt", [], False),
     "regfix": (f"{REFS}/regfix.txt", [], False),
     "interop": (f"{REFS}/interop.txt",
-                ["imp", "com", "dd1", "inp", "integ", "sync"], False),
+                ["imp", "com", "dd1", "focus", "inp", "integ", "sync"], False),
     "synth": (f"{REFS}/synth.txt", [], False),
     "synth_stage0": (f"{REFS}/synth_stage0.txt", ["gfx"], False),
     "synth_offscreen": (f"{REFS}/synth_offscreen.txt", ["gfx"], False),

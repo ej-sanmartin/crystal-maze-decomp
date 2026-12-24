@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -100,6 +101,28 @@ def run_exit():
       f"exit {r.returncode}, records {names}")
 
 
+def run_host_input():
+  """Scripted host clicks and keys reach the child window under the cursor
+  and the focus window, in its client coordinates. Returns (ok, summary)."""
+  app = rc.load_registry()["interop"]
+  with tempfile.NamedTemporaryFile("w", suffix=".txt") as script:
+    script.write("1 goto 50 40\n2 click\n3 key P\n")
+    script.flush()
+    env = dict(os.environ, INTEROP_BACKGROUND="1",
+               INTEROP_TEST_INPUT=script.name)
+    r = subprocess.run(
+        [os.path.join(rc.HOST_BUILD, "interop"), app["exe"],
+         os.path.dirname(app["exe"]), "hostinput"],
+        env=env, capture_output=True, text=True, timeout=120)
+  # A record reads "<name> i <input> => <value>".
+  got = [[w[0], w[-1]] for w in map(str.split, r.stdout.splitlines())
+         if w and w[0].startswith("host_")]
+  # The child is at (20, 10), so client (50, 40) is (30, 30) in it.
+  want = [["host_down_window", "2"], ["host_down_at", "001e001e"],
+          ["host_key_window", "2"], ["host_done", "1"]]
+  return r.returncode == 0 and got == want, f"exit {r.returncode}, got {got}"
+
+
 def run_hang(token, marker, texts):
   """Runs a hang case with 1 s and 3 s watchdog limits; returns (ok,
   summary)."""
@@ -136,6 +159,10 @@ def main():
   print(f"{'PASS' if ok else 'FAIL'} exitcase crt_exit: {line}")
   bad += not ok
   results["crt_exit"] = ok
+  ok, line = run_host_input()
+  print(f"{'PASS' if ok else 'FAIL'} inputcase hostinput: {line}")
+  bad += not ok
+  results["hostinput"] = ok
   for token, (guest, texts, extra) in CASES.items():
     ok, line = run_case(guest, texts, extra)
     print(f"{'PASS' if ok else 'FAIL'} failcase {token}: {line}")

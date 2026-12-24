@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Wed, 23 Dec 2026 23:41:35 -0500
+Subject: [PATCH] ddraw: show a windowed game's frames in its window
+
+---
+ src/runtime/gfx/device.h       |  2 ++
+ src/runtime/gfx/gpu_device.cpp | 19 ++++++++++++++++---
+ src/runtime/hle/ddraw.cpp      | 25 ++++++++++++++++++++-----
+ 3 files changed, 38 insertions(+), 8 deletions(-)
+
+diff --git a/src/runtime/gfx/device.h b/src/runtime/gfx/device.h
+index a18fb94..e11e44d 100644
+--- a/src/runtime/gfx/device.h
++++ b/src/runtime/gfx/device.h
+@@ -209,6 +209,8 @@ class Device {
+   // Shows later frames in another window. Surfaces and textures are kept.
+   // Backends without an override keep the window they were created on.
+   virtual void SetWindow(SDL_Window*) {}
++  // The part of the front buffer PresentFront shows; empty for all of it.
++  virtual void SetFrontView(const Rect&) {}
+ 
+   // ---- fixed-function state (D3D7 enums)
+   virtual void SetRenderState(uint32_t state, uint32_t value) = 0;
+diff --git a/src/runtime/gfx/gpu_device.cpp b/src/runtime/gfx/gpu_device.cpp
+index 61284ba..7f624d1 100644
+--- a/src/runtime/gfx/gpu_device.cpp
++++ b/src/runtime/gfx/gpu_device.cpp
+@@ -787,6 +787,11 @@ class GpuDevice final : public Device {
+     ReadTexture(front_, bb_w_, bb_h_, r, dst, pitch, fmt);
+   }
+ 
++  void SetFrontView(const Rect& r) override {
++    std::lock_guard<std::recursive_mutex> l(mu_);
++    front_view_ = r;
++  }
++
+   void PresentFront() override {
+     std::lock_guard<std::recursive_mutex> l(mu_);
+     Flush();
+@@ -1885,12 +1890,19 @@ void r_color0(inout vec4 c) {
+     } else if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window_, &sc, &sw, &sh) || !sc) {
+       return;
+     }
+-    const Rect r = FitRect(bb_w_, bb_h_, int(sw), int(sh));
++    Rect v{std::max(front_view_.left, 0), std::max(front_view_.top, 0),
++           std::min(front_view_.right, bb_w_),
++           std::min(front_view_.bottom, bb_h_)};
++    if (v.right <= v.left || v.bottom <= v.top) v = {0, 0, bb_w_, bb_h_};
++    const Rect r =
++        FitRect(v.right - v.left, v.bottom - v.top, int(sw), int(sh));
+     const int w = r.right - r.left, h = r.bottom - r.top;
+     SDL_GPUBlitInfo b{};
+     b.source.texture = front_;
+-    b.source.w = Uint32(bb_w_);
+-    b.source.h = Uint32(bb_h_);
++    b.source.x = Uint32(v.left);
++    b.source.y = Uint32(v.top);
++    b.source.w = Uint32(v.right - v.left);
++    b.source.h = Uint32(v.bottom - v.top);
+     b.destination.texture = sc;
+     b.destination.x = Uint32(r.left);
+     b.destination.y = Uint32(r.top);
+@@ -2589,6 +2601,7 @@ void r_color0(inout vec4 c) {
+   SDL_GPUTextureFormat depth24s8_ = SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT;
+   SDL_GPUTexture* backbuffer_ = nullptr;  // the game's back buffer
+   SDL_GPUTexture* front_ = nullptr;       // the DirectDraw primary
++  Rect front_view_{};                     // SetFrontView
+   SDL_GPUTexture* dummy_ = nullptr;
+   int bb_w_ = 0, bb_h_ = 0;
+   // Mailbox emulated on vsync (ResetSwapChain, Show).
+diff --git a/src/runtime/hle/ddraw.cpp b/src/runtime/hle/ddraw.cpp
+index 24d44f4..44b7dab 100644
+--- a/src/runtime/hle/ddraw.cpp
++++ b/src/runtime/hle/ddraw.cpp
+@@ -56,6 +56,7 @@ gfx::Format PrimaryFormat() {
+ }
+ 
+ void PresentPrimary() {
++  Gfx()->SetFrontView({});  // a frame fills the front buffer
+   hle::PresentFrame(*Gfx(), PrimaryWidth(), PrimaryHeight());
+   g_last_present_ms = SDL_GetTicks();
+ }
+@@ -244,6 +245,15 @@ void ReadGpu(const Surface& s, const gfx::Rect& r, uint8_t* dst, uint32_t pitch)
+     Gfx()->ReadBack(r, dst, pitch, s.fmt);
+ }
+ 
++// Render-to-texture pixels live on the GPU, in the target the device has
++// bound, and a texture has no lazy mirror: brings them into its memory
++// before the game reads them (Lock, or Blt from it).
++void ReadBoundTarget(Surface& s) {
++  if (s.kind == Surface::Kind::Texture && s.mem &&
++      (s.desc.ddsCaps.dwCaps & DDSCAPS_3DDEVICE) && St().bound_rt == &s)
++    Gfx()->ReadBack({0, 0, s.width, s.height}, GPtr(s.mem), s.pitch, s.fmt);
++}
++
+ // Allocates guest memory for a surface of the surface's size/format. The
+ // back buffer's and the primary's get host pages of their own, which are
+ // protected while the game has them locked (lazy_mem.h).
+@@ -481,6 +491,13 @@ void PushFront(Surface& s, const gfx::Rect& r) {
+   if (r.right <= r.left || r.bottom <= r.top) return;
+   Gfx()->BlitFront(GPtr(s.mem), s.pitch, s.fmt, r, r);
+   if (SDL_GetTicks() - g_last_present_ms > 50) {
++    // In a window the primary is the whole desktop: show what lies under
++    // the window's client area. In exclusive mode it is the screen.
++    gfx::Rect view{};
++    int32_t c[4];
++    if (!g_state.mode_w && recomp::ClientScreenRect(g_state.hwnd, c))
++      view = {c[0], c[1], c[2], c[3]};
++    Gfx()->SetFrontView(view);
+     Gfx()->PresentFront();
+     WatchdogFrame();  // a windowed game may show frames only this way
+   }
+@@ -535,6 +552,7 @@ uint32_t BltImpl(Surface& dst, const guest::RECT& dr, Surface* src,
+     return DD_OK;
+   }
+   if (OnGpu(*src)) Pull(*src, sr);
++  ReadBoundTarget(*src);
+   if (!src->mem) return DDERR_UNSUPPORTED;
+   if (dst.kind == Surface::Kind::Primary) {
+     // Keyed or overlapping blits keep some destination pixels.
+@@ -596,11 +614,8 @@ uint32_t LockSurface(Surface& s, uint32_t rect, uint32_t flags, DDSURFACEDESC2*
+       r = {g.left, g.top, g.right, g.bottom};
+     }
+     s.shadow->Begin(r, flags & 0x10);
+-  } else if (s.kind == Surface::Kind::Texture && s.mem &&
+-             (s.desc.ddsCaps.dwCaps & DDSCAPS_3DDEVICE) && St().bound_rt == &s) {
+-    // Render-to-texture: the pixels live on the GPU, in the target the
+-    // device has bound. A texture has no lazy mirror, so read it back now.
+-    Gfx()->ReadBack({0, 0, s.width, s.height}, GPtr(s.mem), s.pitch, s.fmt);
++  } else {
++    ReadBoundTarget(s);
+   }
+   s.locked = true;
+   DDSURFACEDESC2 d = s.desc;

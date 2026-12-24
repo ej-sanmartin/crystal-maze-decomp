@@ -95,6 +95,7 @@ def main():
                             os.path.join(HERE, "grp_tlb_func.c"),
                             os.path.join(HERE, "grp_fail.c"),
                             os.path.join(HERE, "grp_win.c"),
+                            os.path.join(HERE, "grp_winfocus.c"),
                             os.path.join(HERE, "grp_shell.c"),
                             os.path.join(fx.HERE, "rt.c"), *libs, "-o", exe,
                             "-nostdlib", "-lkernel32",
