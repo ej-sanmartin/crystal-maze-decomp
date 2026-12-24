@@ -153,6 +153,26 @@ def run_shell_exec():
   return ok, f"exit {r.returncode}, opened {opened}, refused {refused}, {got}"
 
 
+def run_turn():
+  """With one_guest_thread no two guest threads run at once (without it
+  they do, which shows the fixture can tell) and a thread polling memory
+  still sees another one's write. Returns (ok, summary)."""
+  app = rc.load_registry()["interop"]
+  got = []
+  for extra in (["turn", "oneguest"], ["turn"]):
+    r = subprocess.run(
+        [os.path.join(rc.HOST_BUILD, "interop"), app["exe"],
+         os.path.dirname(app["exe"]), *extra],
+        env=dict(os.environ, INTEROP_BACKGROUND="1"), capture_output=True,
+        text=True, timeout=120)
+    got.append({w[0]: int(w[-1], 16)
+                for w in map(str.split, r.stdout.splitlines())
+                if w and w[0].startswith("turn_")})
+  ok = (got[0] == {"turn_overlapped": 0, "turn_polled": 1} and
+        got[1] == {"turn_overlapped": 1, "turn_polled": 1})
+  return ok, f"one at a time {got[0]}, parallel {got[1]}"
+
+
 def run_hang(token, marker, texts):
   """Runs a hang case with 1 s and 3 s watchdog limits; returns (ok,
   summary)."""
@@ -197,6 +217,10 @@ def main():
   print(f"{'PASS' if ok else 'FAIL'} shellcase shellexec: {line}")
   bad += not ok
   results["shellexec"] = ok
+  ok, line = run_turn()
+  print(f"{'PASS' if ok else 'FAIL'} turncase guestturn: {line}")
+  bad += not ok
+  results["guestturn"] = ok
   for token, (guest, texts, extra) in CASES.items():
     ok, line = run_case(guest, texts, extra)
     print(f"{'PASS' if ok else 'FAIL'} failcase {token}: {line}")

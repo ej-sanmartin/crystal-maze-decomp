@@ -18,6 +18,7 @@
 //                diffed against Wine.
 //   shellexec    what ShellExecuteExA opens and refuses (grp_shellexec.c,
 //                native-only).
+//   turn         guest threads taking turns (grp_turn.c, native-only).
 //   sync         events, waits, SendMessage between threads (grp_sync.c).
 //   fail_unimpl  calls a provided DLL's function that has no handler.
 //   fail_dll     calls a function of a DLL the runtime does not provide.
@@ -73,6 +74,7 @@ void run_integ(void);
 void run_focus(void);
 void run_acm(void);
 void run_shell_exec(void);
+void run_turn(void);
 void run_host_input(void);
 
 // The first four DllMain tags, 16 bits each (the order they ran in).
@@ -197,7 +199,8 @@ void interop_start(void) {
     run_dd1();
   }
   const int win = has_arg(" focus") || has_arg(" hostinput") ||
-                  has_arg(" acm") || has_arg(" shellexec");
+                  has_arg(" acm") || has_arg(" shellexec") ||
+                  has_arg(" turn");
   if (imp || !(fu || fd || fv || com || dd1 || sync || inp || integ || win)) {
     run_imp();
     run_win();
@@ -206,6 +209,7 @@ void interop_start(void) {
   if (has_arg(" focus")) run_focus();
   if (has_arg(" acm")) run_acm();
   if (has_arg(" shellexec")) run_shell_exec();
+  if (has_arg(" turn")) run_turn();
   if (has_arg(" hostinput")) run_host_input();
   if (inp) run_inp();
   if (integ) run_integ();

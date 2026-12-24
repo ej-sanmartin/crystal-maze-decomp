@@ -1,18 +1,26 @@
-// Diagnostic host for the user's own copy of the game, lifted locally by
-// tools/native/cmr_game.py. Never bundled or committed with game code: the
-// lifted C++ lives under local/ only. Reuses the native app's log, stage
-// records and crash reports. Original code.
+// Host for the user's own copy of the game, lifted locally by
+// tools/native/cmr_game.py. Game code and files are never committed: the
+// lifted C++, and any app bundle holding it (tools/native/cmr_app.py), live
+// under local/ only. Reuses the native app's log, stage records and crash
+// reports. Original code.
 //
-// Usage: maze [--preflight] [--log-dir D] [--data-dir D] <game dir>
+// Usage: maze [--preflight] [--log-dir D] [--data-dir D] [<game dir>]
+// Inside an app bundle the game directory, the data and the log directory
+// default to Resources/game, Resources/data and ~/Library/Logs.
+#include <SDL3/SDL.h>
+#include <mach-o/dyld.h>
+#include <sys/syslimits.h>
 #include <unistd.h>
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <vector>
 
 #include "../native_app/app_diag.h"
 #include "../native_app/app_log.h"
+#include "runtime/log.h"
 #include "runtime/runtime.h"
 #include "runtime/watchdog.h"
 
@@ -21,6 +29,8 @@
 #endif
 
 namespace {
+
+namespace fs = std::filesystem;
 
 // Where the game believes it is installed.
 const char kGuestDir[] = "C:\\Maze";
@@ -60,6 +70,9 @@ recomp::GameConfig Config() {
   cfg.exe_name = "Maze.exe";
   cfg.lifted_dlls = SplitDlls(CMR_APP_DLLS);
   cfg.shell_documents = {"help"};  // More Help; web pages are refused
+  // The engine's loader and timer threads share data without locks; they
+  // only ever ran on one processor (see docs/OPEN_QUESTIONS.md).
+  cfg.one_guest_thread = !std::getenv("CMRGAME_PARALLEL");
   const std::string control =
       std::string(kGuestDir) + "\\WebDriver\\webdriver.dll";
   cfg.registry.push_back({kControlKey, "", control});
@@ -69,12 +82,39 @@ recomp::GameConfig Config() {
   return cfg;
 }
 
+// The Contents/Resources of the app bundle this executable is in, or empty
+// when it runs from a build directory.
+std::string BundleResources() {
+  char buf[PATH_MAX];
+  uint32_t size = sizeof buf;
+  if (_NSGetExecutablePath(buf, &size) != 0) return {};
+  std::error_code ec;
+  const fs::path dir = fs::canonical(buf, ec).parent_path();
+  if (dir.filename() != "MacOS" || dir.parent_path().filename() != "Contents")
+    return {};
+  return (dir.parent_path() / "Resources").string();
+}
+
+// Says why the game cannot start; an app opened from Finder has no terminal.
+void ShowStartupError(const std::string& text) {
+  std::fprintf(stderr, "%s\n", text.c_str());
+  SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Crystal Maze", text.c_str(),
+                           nullptr);
+}
+
 }  // namespace
 
 // Runs the lifted game and returns its exit code; every end of the run is
 // recorded by the diagnostics (last-run.json, crash and hang reports).
 int main(int argc, char** argv) {
   std::string logs = "local/game/logs", data = "local/game/data", dir;
+  const std::string bundle = BundleResources();
+  if (!bundle.empty()) {
+    const char* home = std::getenv("HOME");
+    logs = std::string(home ? home : "/tmp") + "/Library/Logs/CrystalMaze";
+    data = bundle + "/data";
+    dir = bundle + "/game";
+  }
   cmr::DiagOptions opts;
   opts.build = "game arm64 " __DATE__;
   opts.repro = "python3 tools/native/cmr_game.py run";
@@ -87,13 +127,17 @@ int main(int argc, char** argv) {
       logs = argv[++i];
     } else if (a == "--data-dir" && i + 1 < argc) {
       data = argv[++i];
-    } else {
+    } else if (a.rfind("-psn_", 0) != 0) {  // Finder's process number
       dir = a;
     }
   }
   if (dir.empty()) {
     std::fprintf(stderr, "usage: %s [--preflight] <game dir>\n", argv[0]);
     return 2;
+  }
+  if (!fs::exists(dir + "/Maze.exe")) {
+    ShowStartupError("The game files are missing: " + dir + "/Maze.exe");
+    return 1;
   }
   const bool logged = cmr::LogOpen(logs, false);
   opts.state_dir = logged ? logs : "";
@@ -107,6 +151,8 @@ int main(int argc, char** argv) {
   crash.on_crash = [](const char* why) { cmr::DiagFinish("crashed", why); };
   cmr::InstallCrashHandlers(crash);
   cmr::DiagStage("app.start", "game");
+  // CMRGAME_TRACE=1 logs import calls (narrow with CMRGAME_TRACE_FILTER).
+  recomp::g_trace = std::getenv("CMRGAME_TRACE") != nullptr;
   const int code = recomp::RunProcess(Config(), dir + "/Maze.exe", dir, "");
   cmr::DiagFinish("exited", "entry point returned " + std::to_string(code));
   return code;

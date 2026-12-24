@@ -528,6 +528,12 @@
       "suite": "failcases",
       "kernels": "shellexec",
       "min": 1
+    },
+    {
+      "match": "guest-turn",
+      "suite": "failcases",
+      "kernels": "guestturn",
+      "min": 1
     }
   ]
 }

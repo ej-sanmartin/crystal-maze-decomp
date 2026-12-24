@@ -62,6 +62,7 @@ int main(int argc, char** argv) {
   cfg.exe_name = exe.filename().string();
   cfg.fullscreen = recomp::GameConfig::Fullscreen::Window;
   cfg.shell_documents = {"docs"};  // the interop "shellexec" group
+  cfg.one_guest_thread = args.find("oneguest") != std::string::npos;
   for (const auto& dll : SplitDlls(CMR_APP_DLLS)) cfg.lifted_dlls.push_back({dll, 0});
   std::string command;
   for (int i = 0; i < argc; ++i) command += (i ? " " : "") + std::string(argv[i]);

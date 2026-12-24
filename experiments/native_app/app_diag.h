@@ -28,8 +28,8 @@ bool LoadCompat(const std::string& resources_dir, CompatData* out);
 struct DiagOptions {
   std::string build;      // e.g. "Release arm64"
   std::string state_dir;  // where last-run.json and last-report.txt go
-  bool print_report;      // --diag: print the report when the run ends
-  bool preflight_only;    // --preflight: report once the imports are bound
+  bool print_report = false;  // --diag: print the report when the run ends
+  bool preflight_only = false;  // --preflight: report once the imports are bound
   std::string repro;      // command line that reproduces this run
   CompatData compat;
 };

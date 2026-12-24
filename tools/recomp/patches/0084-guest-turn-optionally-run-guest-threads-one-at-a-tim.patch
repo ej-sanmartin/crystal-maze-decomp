@@ -1,0 +1,311 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Thu, 24 Dec 2026 02:10:23 -0500
+Subject: [PATCH] guest-turn: optionally run guest threads one at a time
+
+---
+ CMakeLists.txt                    |  1 +
+ src/runtime/guest_turn.cpp        | 85 +++++++++++++++++++++++++++++++
+ src/runtime/guest_turn.h          | 37 ++++++++++++++
+ src/runtime/hle/hle.cpp           |  2 +
+ src/runtime/hle/kernel32.cpp      |  3 ++
+ src/runtime/hle/kernel32_sync.cpp |  6 +++
+ src/runtime/hle/user32_window.cpp |  4 ++
+ src/runtime/process.cpp           |  2 +
+ src/runtime/runtime.h             |  4 ++
+ 9 files changed, 144 insertions(+)
+ create mode 100644 src/runtime/guest_turn.cpp
+ create mode 100644 src/runtime/guest_turn.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 54feedd..93642b7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -90,6 +90,7 @@ add_library(recomp_runtime SHARED
+   src/runtime/pacing.cpp
+   src/runtime/platform.cpp
+   src/runtime/process.cpp
++  src/runtime/guest_turn.cpp
+   src/runtime/modules.cpp
+   src/runtime/watchdog.cpp
+   src/runtime/guest_alloc.cpp
+diff --git a/src/runtime/guest_turn.cpp b/src/runtime/guest_turn.cpp
+new file mode 100644
+index 0000000..6a97d6b
+--- /dev/null
++++ b/src/runtime/guest_turn.cpp
+@@ -0,0 +1,85 @@
++#include "runtime/guest_turn.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <deque>
++#include <mutex>
++
++#include "runtime/runtime.h"
++
++namespace recomp {
++namespace {
++
++// How long a thread waits for the turn before running without it, and how
++// long one keeps it while others wait.
++constexpr auto kPatience = std::chrono::milliseconds(50);
++constexpr auto kSlice = std::chrono::milliseconds(10);
++
++std::mutex g_mu;
++std::condition_variable g_cv;
++std::deque<uint64_t> g_queue;  // tickets of waiting threads, oldest first
++uint64_t g_next = 0;
++bool g_taken = false;
++std::atomic<int> g_waiting{0};
++
++thread_local int t_runs = 0;       // nested guest entries
++thread_local bool t_held = false;  // this thread has the turn
++thread_local std::chrono::steady_clock::time_point t_since;
++
++bool Enabled() { return g_proc && g_proc->game.one_guest_thread; }
++
++// Waits its place in line for the turn, at most kPatience.
++void Take() {
++  std::unique_lock<std::mutex> l(g_mu);
++  const uint64_t ticket = g_next++;
++  g_queue.push_back(ticket);
++  ++g_waiting;
++  t_held = g_cv.wait_for(
++      l, kPatience, [&] { return !g_taken && g_queue.front() == ticket; });
++  std::erase(g_queue, ticket);
++  --g_waiting;
++  if (t_held) {
++    g_taken = true;
++    t_since = std::chrono::steady_clock::now();
++  } else {
++    g_cv.notify_all();  // the head of the line may have changed
++  }
++}
++
++void Give() {
++  if (!t_held) return;
++  t_held = false;
++  {
++    std::lock_guard<std::mutex> l(g_mu);
++    g_taken = false;
++  }
++  g_cv.notify_all();
++}
++
++}  // namespace
++
++GuestRun::GuestRun() {
++  if (t_runs++ == 0 && Enabled()) Take();
++}
++
++GuestRun::~GuestRun() {
++  if (--t_runs == 0) Give();
++}
++
++GuestIdle::GuestIdle() { Give(); }
++
++GuestIdle::~GuestIdle() {
++  if (t_runs && !t_held && Enabled()) Take();
++}
++
++void GuestYield() {
++  if (!t_held || !g_waiting.load(std::memory_order_relaxed)) return;
++  if (std::chrono::steady_clock::now() - t_since < kSlice) return;
++  Give();
++  Take();
++}
++
++}  // namespace recomp
+diff --git a/src/runtime/guest_turn.h b/src/runtime/guest_turn.h
+new file mode 100644
+index 0000000..883e5a3
+--- /dev/null
++++ b/src/runtime/guest_turn.h
+@@ -0,0 +1,37 @@
++// Guest threads taking turns. Software written for one processor can hold
++// races that never showed there and do on several cores. With
++// GameConfig::one_guest_thread, one guest thread at a time runs lifted
++// code, until it waits, sleeps or has used up its slice at an import call.
++//
++// The turn is soft: a thread that cannot get it within a short time runs
++// anyway, so a wait this runtime does not know about, or a guest loop that
++// polls without calling anything, costs time but cannot deadlock.
++// Without the option every function here does nothing.
++#pragma once
++
++namespace recomp {
++
++// Marks a run of guest code (an entry from the host): the outermost one on
++// a thread takes the turn and gives it up when it ends.
++class GuestRun {
++ public:
++  GuestRun();
++  ~GuestRun();
++  GuestRun(const GuestRun&) = delete;
++  GuestRun& operator=(const GuestRun&) = delete;
++};
++
++// Around a wait inside guest code: gives the turn up, then takes it back.
++class GuestIdle {
++ public:
++  GuestIdle();
++  ~GuestIdle();
++  GuestIdle(const GuestIdle&) = delete;
++  GuestIdle& operator=(const GuestIdle&) = delete;
++};
++
++// At an import call: hands the turn on if others wait and the slice is
++// used up.
++void GuestYield();
++
++}  // namespace recomp
+diff --git a/src/runtime/hle/hle.cpp b/src/runtime/hle/hle.cpp
+index 77a5783..9550e08 100644
+--- a/src/runtime/hle/hle.cpp
++++ b/src/runtime/hle/hle.cpp
+@@ -11,6 +11,7 @@
+ #include <vector>
+ 
+ #include "runtime/diag.h"
++#include "runtime/guest_turn.h"
+ #include "runtime/hle/win32.h"
+ #include "runtime/log.h"
+ #include "runtime/modules.h"
+@@ -291,6 +292,7 @@ void CallThunk(Ctx& c, gaddr thunk) {
+   };
+   uint64_t r;
+   {
++    GuestYield();
+     Inside inside(s->name.c_str(), ret);
+     static std::recursive_mutex graphics_mu;
+     std::unique_lock<std::recursive_mutex> gl;
+diff --git a/src/runtime/hle/kernel32.cpp b/src/runtime/hle/kernel32.cpp
+index 9135ac5..5777477 100644
+--- a/src/runtime/hle/kernel32.cpp
++++ b/src/runtime/hle/kernel32.cpp
+@@ -15,6 +15,7 @@
+ #include <thread>
+ #include <vector>
+ 
++#include "runtime/guest_turn.h"
+ #include "runtime/hle/hle.h"
+ #include "runtime/modules.h"
+ #include "runtime/hle/kernel32_state.h"
+@@ -927,6 +928,7 @@ void EnterCs(gaddr cs) {
+     }
+     // Owned by another thread: wait for a Leave to hand it over.
+     auto s = CsSemaphoreFor(cs);
++    GuestIdle idle;
+     std::unique_lock<std::mutex> l(s->m);
+     s->cv.wait(l, [&] { return s->count > 0; });
+     s->count--;
+@@ -1120,6 +1122,7 @@ HLE("winmm.dll", mixerGetNumDevs, 0) { return 0; }
+ // with Sleep in the loop.
+ HLE("kernel32.dll", Sleep, 1) {
+   GuestSyncPoint sync;
++  GuestIdle idle;
+   std::this_thread::sleep_for(std::chrono::milliseconds(Arg(c, 0)));
+   return 0;
+ }
+diff --git a/src/runtime/hle/kernel32_sync.cpp b/src/runtime/hle/kernel32_sync.cpp
+index dd03cbd..70fd336 100644
+--- a/src/runtime/hle/kernel32_sync.cpp
++++ b/src/runtime/hle/kernel32_sync.cpp
+@@ -21,9 +21,11 @@
+ #include <condition_variable>
+ #include <map>
+ #include <mutex>
++#include <optional>
+ #include <set>
+ #include <vector>
+ 
++#include "runtime/guest_turn.h"
+ #include "runtime/hle/hle.h"
+ #include "runtime/watchdog.h"
+ #include "runtime/hle/kernel32_state.h"
+@@ -138,6 +140,10 @@ uint32_t WaitObjects(const std::vector<std::shared_ptr<Waitable>>& objs,
+   WatchdogWait wd(objs.size() > 1 ? "WaitForMultipleObjects" : "WaitForSingleObject",
+                   handles ? handles : kNoHandle, uint32_t(objs.size()), wait_all,
+                   timeout_ms);
++  // A wait that may block gives up the turn (before g_wait_mu: taking it
++  // back may block).
++  std::optional<GuestIdle> idle;
++  if (timeout_ms) idle.emplace();
+   std::unique_lock<std::mutex> l(g_wait_mu);
+   // Registered as a waiter for the whole wait (PulseEvent), under the lock.
+   struct Registration {
+diff --git a/src/runtime/hle/user32_window.cpp b/src/runtime/hle/user32_window.cpp
+index 12e1f2a..3d14381 100644
+--- a/src/runtime/hle/user32_window.cpp
++++ b/src/runtime/hle/user32_window.cpp
+@@ -25,6 +25,7 @@
+ #include <vector>
+ 
+ #include "runtime/display.h"
++#include "runtime/guest_turn.h"
+ #include "runtime/hle/hle.h"
+ #include "runtime/hle/input_log.h"
+ #include "runtime/hle/input_state.h"
+@@ -283,6 +284,7 @@ uint32_t Send(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp,
+                         std::chrono::milliseconds(timeout_ms);
+   for (;;) {
+     {
++      GuestIdle idle;
+       std::unique_lock<std::recursive_mutex> l(g_mu);
+       if (m->done) return m->result;
+       if (timeout_ms != 0xFFFFFFFF &&
+@@ -2191,6 +2193,7 @@ HLE("user32.dll", GetMessageA, 4) {
+     PumpHostEvents();
+     ProcessSent();
+     if (TakeMessage(hwnd, lo, hi, true, &m)) break;
++    GuestIdle idle;
+     if (OnMainThread() && g_sdl_up) {
+       SDL_WaitEventTimeout(nullptr, 10);
+     } else {
+@@ -2634,6 +2637,7 @@ HLE("user32.dll", MsgWaitForMultipleObjects, 5) {
+     }
+     if (timeout != 0xFFFFFFFF && std::chrono::steady_clock::now() >= deadline)
+       return 0x102;  // WAIT_TIMEOUT
++    GuestIdle idle;
+     if (OnMainThread() && g_sdl_up)
+       SDL_WaitEventTimeout(nullptr, 1);
+     else
+diff --git a/src/runtime/process.cpp b/src/runtime/process.cpp
+index 5cc35b6..3c61bc1 100644
+--- a/src/runtime/process.cpp
++++ b/src/runtime/process.cpp
+@@ -19,6 +19,7 @@
+ #include <mutex>
+ 
+ #include "runtime/diag.h"
++#include "runtime/guest_turn.h"
+ #include "runtime/hle/hle.h"
+ #include "runtime/hle/kernel32_state.h"
+ #include "runtime/lifted.h"
+@@ -138,6 +139,7 @@ uint32_t Call32(Ctx& c, gaddr va, It first, It last) {
+ 
+ // Guest code runs below this: faults are guest access violations again.
+ struct GuestDepth {
++  GuestRun turn;
+   int saved = hle::t_hle_depth;
+   GuestDepth() { hle::t_hle_depth = 0; }
+   ~GuestDepth() { hle::t_hle_depth = saved; }
+diff --git a/src/runtime/runtime.h b/src/runtime/runtime.h
+index 5c99720..7933433 100644
+--- a/src/runtime/runtime.h
++++ b/src/runtime/runtime.h
+@@ -74,6 +74,10 @@ struct GameConfig {
+   // ShellExecute may open in the host's default application. Anything else
+   // it is asked to run or open is refused with a message.
+   std::vector<std::string> shell_documents;
++
++  // Run guest threads one at a time, as on a single processor (see
++  // guest_turn.h): for software whose threads were never run in parallel.
++  bool one_guest_thread = false;
+ };
+ 
+ // The running game's configuration (valid once RunProcess has started).
