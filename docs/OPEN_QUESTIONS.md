@@ -255,8 +255,8 @@ settings lost at exit (0086) [C].
   the "WildTangent FullScreen" one [C].
 - Real full screen on a Retina display, minimize/restore and app switching
   by hand are not verified for this build [U].
-- Level completion, levels after 1, game over and name entry: see
-  `docs/COMPATIBILITY.md`; unverified unless listed there.
+- Level completion, levels after 1 and high-score name entry are not
+  verified. Death, respawn and game over are (scripted) [C].
 - Sound Effects toggle, simultaneous keys and key repeat are untested. The
   intro fly-over is silent; whether the original is too is unknown [U].
 - Frame rate is about 51 per second (median 19 ms) in a background window;

@@ -157,5 +157,18 @@ inside the app and checked by window capture, not by a person.
 | Settings and high scores across restarts | works [C] |
 | Help, More Help (opens local pages in the browser) | works [C] |
 | Online high scores | shows "Not Available"; no service is contacted [C] |
-| Completing a level, later levels | not tried [U] |
+| Death, respawn, game over, return to menu | works [C, scripted] |
+| Completing a level, later levels, high-score name entry | not tried [U] |
+
+Measured 2026-12-24 on the development Mac, small background window:
+
+| Measure | Value |
+| --- | --- |
+| Start to guest entry / window / 3D device / audio | 0.07 / 0.2 / 0.3 / 0.3 s |
+| Level 1 load (longest stalled frame, 6 loads) | 0.74-0.81 s |
+| Frame rate | about 51 per second, median 19 ms |
+| CPU (one core = 100%) | 21-39% across menu and level |
+| Resident memory, 6 load/quit cycles | 135-163 MB, no growth trend |
+| Physical footprint (`sample`, menu) | 443 MB, peak 467 MB |
+| Bundle size | 98 MB, 33 libraries |
 
