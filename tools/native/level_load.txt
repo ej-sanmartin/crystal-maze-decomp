@@ -1,6 +1,9 @@
-# cmr_game.py stress: PLAY, Level 1, then start the level.
-12 goto 400 295
-16 click
-21 goto 400 96
-25 click
-40 key Space
+# cmr_stress.py: PLAY, Level 1 (which loads it), then start it once the
+# intro fly-over has finished (extra presses cover slower, parallel runs).
+4 goto 400 295
+7 click
+10 goto 400 96
+13 click
+30 key Space
+34 key Space
+38 key Space

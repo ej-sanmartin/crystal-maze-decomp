@@ -10,7 +10,7 @@ Usage:
   cmr_game.py stage [--install DIR]   copy the game to local/game/root
   cmr_game.py build                   lift and build local/build/.../maze
   cmr_game.py run [--preflight] [--input-log] [--timeout S]
-  cmr_game.py stress [--runs N]       load level 1 repeatedly, count crashes
+  cmr_stress.py [--runs N]            load level 1 repeatedly, count crashes
 
 Prerequisites: `cmr_native.py setup`, `cmr_launch.py setup-runtime` (for
 msvcp60.dll and atl.dll), `brew install upx`, and Ghidra exports of the game's modules
@@ -128,38 +128,6 @@ def cmd_run(args):
     return 124
 
 
-def cmd_stress(args):
-  """Loads level 1 `args.runs` times (background, silent, scripted input)
-  and counts how each run ends: the level running when the run is stopped,
-  a crash, or neither. Returns 0 only if every run loaded."""
-  host = os.path.join(R.HOST_BUILD, "maze")
-  out = os.path.join(GAME, "stress")
-  os.makedirs(out, exist_ok=True)
-  env = dict(os.environ, XDG_DATA_HOME=os.path.join(GAME, "userdata"),
-             CMRGAME_BACKGROUND="1", CMRGAME_INPUT_LOG="1",
-             CMRGAME_TEST_INPUT=os.path.join(HERE, "level_load.txt"),
-             SDL_AUDIO_DRIVER="dummy")
-  cmd = [host, "--log-dir", os.path.join(GAME, "logs"), "--data-dir",
-         os.path.join(GAME, "data"), COPY]
-  counts = {"loaded": 0, "crash": 0, "stalled": 0}
-  for run in range(1, args.runs + 1):
-    log = os.path.join(out, f"run_{run:03}.log")
-    with open(log, "w") as f:
-      try:
-        code = subprocess.run(cmd, env=env, stdout=f, stderr=f,
-                              timeout=48).returncode
-      except subprocess.TimeoutExpired:
-        code = None
-    with open(log, errors="replace") as f:
-      started = "guest dinput keyboard acquired" in f.read()
-    end = "crash" if code is not None else "loaded" if started else "stalled"
-    counts[end] += 1
-    print(f"run {run}/{args.runs}: {end}"
-          + (f" (exit {code}, {log})" if code is not None else ""), flush=True)
-  print(", ".join(f"{k} {v}" for k, v in counts.items()))
-  return 0 if counts["loaded"] == args.runs else 1
-
-
 def main():
   ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
   sub = ap.add_subparsers(dest="cmd", required=True)
@@ -173,8 +141,6 @@ def main():
                  help="log input and window events while the game has focus")
   p.add_argument("--timeout", type=int, default=120,
                  help="seconds before the run is stopped; 0 for no limit")
-  p = sub.add_parser("stress")
-  p.add_argument("--runs", type=int, default=20)
   args = ap.parse_args()
   return globals()["cmd_" + args.cmd](args) or 0
 
