@@ -49,6 +49,73 @@ static void draw_mesh(IDirect3DDevice7* dev, IMesh* m, float cx, float cy,
   emit("gfx_draw", n, (uint32_t)hr, 8);
 }
 
+static void zero(void* p, unsigned n) {
+  for (unsigned i = 0; i < n; i++) ((char*)p)[i] = 0;
+}
+
+// Windowed games render into a texture: a partial or full Blt into it after
+// a Clear keeps both, and a Z fill leaves it as the device's target. Emits
+// pixels of `rt` for each; `quad` is the mesh drawn after the fill.
+static void check_target_kept(IDirectDraw7* dd, IDirect3DDevice7* dev,
+                              IDirectDrawSurface7* rt, IMesh* quad) {
+  DDSURFACEDESC2 sd;
+  zero(&sd, sizeof sd);
+  sd.dwSize = sizeof sd;
+  sd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT;
+  sd.dwWidth = sd.dwHeight = 32;
+  sd.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_SYSTEMMEMORY;
+  IDirectDrawSurface7 *src = 0, *z = 0;
+  emit("gfx_src", 0, (uint32_t)IDirectDraw7_CreateSurface(dd, &sd, &src, 0), 8);
+  sd.dwFlags |= DDSD_PIXELFORMAT;
+  sd.ddsCaps.dwCaps = DDSCAPS_ZBUFFER | DDSCAPS_VIDEOMEMORY;
+  sd.ddpfPixelFormat.dwSize = sizeof sd.ddpfPixelFormat;
+  sd.ddpfPixelFormat.dwFlags = DDPF_ZBUFFER;
+  sd.ddpfPixelFormat.dwZBufferBitDepth = 16;
+  sd.ddpfPixelFormat.dwZBitMask = 0xFFFF;
+  emit("gfx_z", 0, (uint32_t)IDirectDraw7_CreateSurface(dd, &sd, &z, 0), 8);
+  if (!src || !z) return;
+  DDBLTFX fx;
+  zero(&fx, sizeof fx);
+  fx.dwSize = sizeof fx;
+  fx.dwFillColor = 0x00AA5500;
+  IDirectDrawSurface7_Blt(src, 0, 0, 0, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
+
+  IDirect3DDevice7_Clear(dev, 0, 0, D3DCLEAR_TARGET, 0x00405060, 1.0f, 0);
+  RECT at = {16, 16, 48, 48};
+  emit("gfx_blt_cleared", 0,
+       (uint32_t)IDirectDrawSurface7_Blt(rt, &at, src, 0, DDBLT_WAIT, 0), 8);
+  fx.dwFillDepth = 0xFFFF;
+  emit("gfx_zfill", 0, (uint32_t)IDirectDrawSurface7_Blt(
+                           z, 0, 0, 0, DDBLT_DEPTHFILL | DDBLT_WAIT, &fx), 8);
+  IDirect3DDevice7_BeginScene(dev);
+  draw_mesh(dev, quad, 176.0f, 64.0f, 30.0f, 0.0f);
+  IDirect3DDevice7_EndScene(dev);
+
+  zero(&sd, sizeof sd);
+  sd.dwSize = sizeof sd;
+  if (IDirectDrawSurface7_Lock(rt, 0, &sd, DDLOCK_WAIT | DDLOCK_READONLY, 0) ==
+      DD_OK) {
+    emit("gfx_px_blt", 0, pixel(&sd, 32, 32), 8);
+    emit("gfx_px_cleared", 0, pixel(&sd, 100, 100), 8);
+    emit("gfx_px_zfill_draw", 0, pixel(&sd, 176, 64), 8);
+    IDirectDrawSurface7_Unlock(rt, 0);
+  }
+  // The Z fill switches targets, so nothing is queued for `rt` when the
+  // clear is made, as at the start of a game's frame.
+  IDirectDrawSurface7_Blt(z, 0, 0, 0, DDBLT_DEPTHFILL | DDBLT_WAIT, &fx);
+  IDirect3DDevice7_Clear(dev, 0, 0, D3DCLEAR_TARGET, 0x00112233, 1.0f, 0);
+  IDirectDrawSurface7_Blt(rt, 0, src, 0, DDBLT_WAIT, 0);
+  zero(&sd, sizeof sd);
+  sd.dwSize = sizeof sd;
+  if (IDirectDrawSurface7_Lock(rt, 0, &sd, DDLOCK_WAIT | DDLOCK_READONLY, 0) ==
+      DD_OK) {
+    emit("gfx_px_full_blt", 0, pixel(&sd, 100, 100), 8);
+    IDirectDrawSurface7_Unlock(rt, 0);
+  }
+  IDirectDrawSurface7_Release(z);
+  IDirectDrawSurface7_Release(src);
+}
+
 void run_gfx(void) {
   WNDCLASSA wc;
   for (unsigned i = 0; i < sizeof wc; i++) ((char*)&wc)[i] = 0;
@@ -133,6 +200,7 @@ void run_gfx(void) {
     bad = 1;
   }
   emit("gfx_readback_ok", 0, !bad, 2);
+  check_target_kept(dd, dev, rt, quad);
 
   // A memory-only offscreen surface (no DDSCAPS_3DDEVICE) is no render target.
   DDSURFACEDESC2 od;

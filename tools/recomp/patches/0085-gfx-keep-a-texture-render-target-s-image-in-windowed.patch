@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Thu, 24 Dec 2026 02:24:36 -0500
+Subject: [PATCH] gfx: keep a texture render target's image in windowed mode
+
+---
+ src/runtime/gfx/gpu_device.cpp |  4 +++-
+ src/runtime/hle/d3d7.cpp       | 13 ++++++++-----
+ src/runtime/hle/ddraw.cpp      | 10 ++++++++--
+ src/runtime/hle/ddraw_impl.h   |  4 ++++
+ 4 files changed, 23 insertions(+), 8 deletions(-)
+
+diff --git a/src/runtime/gfx/gpu_device.cpp b/src/runtime/gfx/gpu_device.cpp
+index 7f624d1..9bbdfe6 100644
+--- a/src/runtime/gfx/gpu_device.cpp
++++ b/src/runtime/gfx/gpu_device.cpp
+@@ -1629,7 +1629,9 @@ void r_color0(inout vec4 c) {
+ 
+   // Whether recorded draws or queued uploads use `t`.
+   bool Pending(SDL_GPUTexture* t) const {
+-    if (!cmds_.empty())
++    // A clear deferred to the pass's load operation counts as drawing: an
++    // upload recorded after it must not be cleared away.
++    if (!cmds_.empty() || pass_clear_color_)
+       for (SDL_GPUTexture* x : pass_colors_)
+         if (x && x == t) return true;
+     for (const Upload& u : uploads_)
+diff --git a/src/runtime/hle/d3d7.cpp b/src/runtime/hle/d3d7.cpp
+index 13458a5..0785a7a 100644
+--- a/src/runtime/hle/d3d7.cpp
++++ b/src/runtime/hle/d3d7.cpp
+@@ -144,11 +144,8 @@ Device* Dev(Ctx& c) {
+ }
+ 
+ void BindTarget(Device& d) {
+-  Surface* t = d.target;
+-  St().bound_rt = t;
+-  gfx::DepthId z = t && t->zbuffer ? t->zbuffer->depth : 0;
+-  // Back buffer / primary: gfx render target 0.
+-  Gfx()->SetRenderTarget(t && t->kind == Surface::Kind::Texture ? t->tex : 0, z);
++  St().bound_rt = d.target;
++  SetGfxTarget(d.target);
+ }
+ 
+ // Default D3D7 render states that differ from zero.
+@@ -185,6 +182,12 @@ void InitDefaults(Device& d) {
+ 
+ }  // namespace
+ 
++void SetGfxTarget(const Surface* t) {
++  gfx::DepthId z = t && t->zbuffer ? t->zbuffer->depth : 0;
++  // Back buffer / primary: gfx render target 0.
++  Gfx()->SetRenderTarget(t && t->kind == Surface::Kind::Texture ? t->tex : 0, z);
++}
++
+ uint32_t D3D7For(uint32_t dd) {
+   auto d3d = std::make_shared<Direct3D>();
+   d3d->ddraw = dd;
+diff --git a/src/runtime/hle/ddraw.cpp b/src/runtime/hle/ddraw.cpp
+index 44b7dab..33dc692 100644
+--- a/src/runtime/hle/ddraw.cpp
++++ b/src/runtime/hle/ddraw.cpp
+@@ -195,6 +195,7 @@ Surface::~Surface() {
+   }
+   if (clipper) com::Release(clipper);
+   if (s.backbuffer == this) s.backbuffer = nullptr;
++  if (s.bound_rt == this) s.bound_rt = nullptr;
+ }
+ 
+ void UploadLevel(Surface& s) {
+@@ -515,8 +516,8 @@ uint32_t BltImpl(Surface& dst, const guest::RECT& dr, Surface* src,
+     gfx::Device* g = Gfx();
+     g->SetRenderTarget(0, dst.depth);
+     g->Clear(0, nullptr, 2 /* ZBUFFER */, 0, z, 0);
+-    if (g_state.backbuffer)
+-      g->SetRenderTarget(0, g_state.backbuffer->zbuffer ? g_state.backbuffer->zbuffer->depth : 0);
++    // Back to the device's target, which may be a texture.
++    SetGfxTarget(g_state.bound_rt ? g_state.bound_rt : g_state.backbuffer);
+     return DD_OK;
+   }
+   if (fill && dst.kind == Surface::Kind::Primary) {
+@@ -578,6 +579,11 @@ uint32_t BltImpl(Surface& dst, const guest::RECT& dr, Surface* src,
+     std::memcpy(GPtr(dst.mem), GPtr(src->mem),
+                 dst.pitch * gfx::RowCount(dst.fmt, uint32_t(dst.height)));
+   } else {
++    // The whole level is uploaded below: keep what the GPU drew around the
++    // blit (and under keyed pixels) of a render target.
++    if (key || dr.left > 0 || dr.top > 0 || dr.right < dst.width ||
++        dr.bottom < dst.height)
++      ReadBoundTarget(dst);
+     BlitMem(dst, dr, *src, sr, key, keyval);
+   }
+   if (dst.kind == Surface::Kind::Texture) UploadLevel(dst);
+diff --git a/src/runtime/hle/ddraw_impl.h b/src/runtime/hle/ddraw_impl.h
+index b6240ae..18f18be 100644
+--- a/src/runtime/hle/ddraw_impl.h
++++ b/src/runtime/hle/ddraw_impl.h
+@@ -175,6 +175,10 @@ uint32_t SetMode(int w, int h, int bpp);
+ // Uploads a texture level's guest memory to the gfx texture.
+ void UploadLevel(Surface& s);
+ 
++// Points gfx rendering at render target `t` and its Z buffer: a texture, or
++// the back buffer for any other surface or nullptr (d3d7.cpp).
++void SetGfxTarget(const Surface* t);
++
+ // New IDirect3D7 for an IDirectDraw7 (QueryInterface), d3d7.cpp.
+ uint32_t D3D7For(uint32_t dd);
+ 

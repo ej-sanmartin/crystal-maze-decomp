@@ -534,6 +534,12 @@
       "suite": "failcases",
       "kernels": "guestturn",
       "min": 1
+    },
+    {
+      "match": "texture-render-target",
+      "suite": "synth",
+      "kernels": "gfx_px_(blt|cleared|full_blt|zfill_draw)",
+      "min": 4
     }
   ]
 }
