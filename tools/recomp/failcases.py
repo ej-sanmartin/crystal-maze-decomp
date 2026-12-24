@@ -103,10 +103,13 @@ def run_exit():
 
 def run_host_input():
   """Scripted host clicks and keys reach the child window under the cursor
-  and the focus window, in its client coordinates. Returns (ok, summary)."""
+  and the focus window, in its client coordinates. The host window is then
+  twice as wide as the 200 x 150 frame, so it is pillarboxed: a click on a
+  black bar is dropped. Returns (ok, summary)."""
   app = rc.load_registry()["interop"]
   with tempfile.NamedTemporaryFile("w", suffix=".txt") as script:
-    script.write("1 goto 50 40\n2 click\n3 key P\n")
+    script.write("0.5 hostsize 400 150\n1.5 pointer 50 40\n2 click\n"
+                 "3 pointer 150 40\n4 click\n5 key P\n")
     script.flush()
     env = dict(os.environ, INTEROP_BACKGROUND="1",
                INTEROP_TEST_INPUT=script.name)
@@ -162,6 +165,7 @@ def main():
   ok, line = run_host_input()
   print(f"{'PASS' if ok else 'FAIL'} inputcase hostinput: {line}")
   bad += not ok
+  results["hostinput"] = ok
   results["hostinput"] = ok
   for token, (guest, texts, extra) in CASES.items():
     ok, line = run_case(guest, texts, extra)

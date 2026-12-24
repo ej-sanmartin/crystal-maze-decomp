@@ -504,6 +504,12 @@
       "suite": "interop",
       "kernels": "focus_.*",
       "min": 12
+    },
+    {
+      "match": "0080-test-input",
+      "suite": "failcases",
+      "kernels": "hostinput",
+      "min": 1
     }
   ]
 }

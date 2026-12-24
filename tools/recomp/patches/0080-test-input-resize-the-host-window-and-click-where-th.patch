@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Thu, 24 Dec 2026 00:11:06 -0500
+Subject: [PATCH] test-input: resize the host window and click where the
+ pointer is
+
+---
+ src/runtime/hle/user32_window.cpp | 21 +++++++++++++++++++--
+ 1 file changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/src/runtime/hle/user32_window.cpp b/src/runtime/hle/user32_window.cpp
+index 16985f7..12e1f2a 100644
+--- a/src/runtime/hle/user32_window.cpp
++++ b/src/runtime/hle/user32_window.cpp
+@@ -1026,8 +1026,11 @@ void InjectTestFocus() {
+ //                         driven by relative motion, so this homes it to
+ //                         the top-left corner first, over a few frames
+ //   <t> move <dx> <dy>    relative motion
+-//   <t> pointer <x> <y>   the host pointer is at client (x, y) (the
+-//                         game's cursor should follow it exactly)
++//   <t> pointer <x> <y>   the host pointer is at (x, y) of the host
++//                         window (the game's cursor should follow it);
++//                         a following click happens there
++//   <t> hostsize <w> <h>  resize the host window without telling the game,
++//                         as a window manager does: the frame is fitted
+ //   <t> click [left|right]
+ //   <t> key <SDL scancode name> [seconds]   e.g. Escape, Return, Space, A;
+ //                         held for that long (default 0.08)
+@@ -1089,6 +1092,12 @@ void InjectTestInput() {
+         e.motion.x = std::atof(a);
+         e.motion.y = std::atof(b);
+         q.push_back({t, e});
++      } else if (c == "hostsize" && n == 4) {
++        SDL_Event e{};
++        e.type = SDL_EVENT_WINDOW_RESIZED;
++        e.window.data1 = std::atoi(a);
++        e.window.data2 = std::atoi(b);
++        q.push_back({t, e});
+       } else if (c == "move" && n == 4) {
+         q.push_back(motion(t, std::atof(a), std::atof(b)));
+       } else if (c == "click") {
+@@ -1139,6 +1148,11 @@ void InjectTestInput() {
+   const ClientMap cm = MapToClient(target);
+   while (next < q.size() && q[next].t <= t) {
+     SDL_Event e = q[next].e;
++    if (e.type == SDL_EVENT_WINDOW_RESIZED) {
++      SDL_SetWindowSize(sdl, e.window.data1, e.window.data2);
++      next++;
++      break;  // `cm` describes the old size
++    }
+     if (e.type == SDL_EVENT_MOUSE_MOTION) {
+       if (moved) break;
+       moved = true;
+@@ -1148,6 +1162,9 @@ void InjectTestInput() {
+         py = std::clamp(py + e.motion.yrel, 0.0f, std::max(cm.ch - 1.0f, 0.0f));
+         e.motion.x = cm.x0 + px / cm.kx;
+         e.motion.y = cm.y0 + py / cm.ky;
++      } else {
++        px = (e.motion.x - cm.x0) * cm.kx;
++        py = (e.motion.y - cm.y0) * cm.ky;
+       }
+     } else if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) {
+       e.key.windowID = id;
