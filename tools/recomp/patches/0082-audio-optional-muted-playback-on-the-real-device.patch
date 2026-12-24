@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Thu, 24 Dec 2026 00:19:42 -0500
+Subject: [PATCH] audio: optional muted playback on the real device
+
+---
+ src/runtime/audio/mixer.cpp | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/src/runtime/audio/mixer.cpp b/src/runtime/audio/mixer.cpp
+index a190ca7..8e71a36 100644
+--- a/src/runtime/audio/mixer.cpp
++++ b/src/runtime/audio/mixer.cpp
+@@ -8,6 +8,7 @@
+ #include <cstring>
+ 
+ #include "runtime/log.h"
++#include "runtime/runtime.h"
+ 
+ namespace recomp::audio {
+ 
+@@ -183,9 +184,13 @@ bool Mixer::Open(int rate) {
+     return false;
+   }
+   Init(rate);  // the device starts paused: no Mix runs yet
++  // <ID>_AUDIO_MUTE=1: use the real device but play silence, so automated
++  // runs can check it opens without being heard.
++  const bool mute = Env("AUDIO_MUTE") != nullptr;
++  if (mute) SDL_SetAudioStreamGain(stream_, 0.0f);
+   SDL_ResumeAudioStreamDevice(stream_);
+-  WarnF("audio: %d Hz stereo on SDL driver '%s'\n", rate,
+-        SDL_GetCurrentAudioDriver());
++  WarnF("audio: %d Hz stereo on SDL driver '%s'%s\n", rate,
++        SDL_GetCurrentAudioDriver(), mute ? " (muted)" : "");
+   diag::Stage("audio.device", SDL_GetCurrentAudioDriver());
+   return true;
+ }

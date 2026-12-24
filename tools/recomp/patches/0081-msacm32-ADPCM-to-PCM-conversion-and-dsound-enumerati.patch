@@ -1,0 +1,353 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Thu, 24 Dec 2026 00:17:07 -0500
+Subject: [PATCH] msacm32: ADPCM to PCM conversion, and dsound enumeration
+
+---
+ CMakeLists.txt              |   6 +-
+ src/runtime/hle/dsound.cpp  |  22 +++
+ src/runtime/hle/msacm32.cpp | 285 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 311 insertions(+), 2 deletions(-)
+ create mode 100644 src/runtime/hle/msacm32.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ac8b444..c9eb50f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -174,8 +174,10 @@ if(FFMPEG_FOUND)
+   add_library(recomp_mss32 SHARED src/runtime/hle/mss32.cpp)
+   target_link_libraries(recomp_mss32 PUBLIC recomp_runtime recomp_audio)
+ 
+-  # DirectSound 8 (dsound) on the same software mixer.
+-  add_library(recomp_dsound SHARED src/runtime/hle/dsound.cpp)
++  # DirectSound 8 (dsound) on the same software mixer, and the ADPCM
++  # conversion calls (msacm32) that feed its buffers.
++  add_library(recomp_dsound SHARED src/runtime/hle/dsound.cpp
++    src/runtime/hle/msacm32.cpp)
+   target_link_libraries(recomp_dsound PUBLIC recomp_runtime recomp_audio)
+ 
+   # Bink video (binkw32) on ffmpeg; audio through the Miles mixer.
+diff --git a/src/runtime/hle/dsound.cpp b/src/runtime/hle/dsound.cpp
+index 91ad539..ca9c35e 100644
+--- a/src/runtime/hle/dsound.cpp
++++ b/src/runtime/hle/dsound.cpp
+@@ -353,6 +353,28 @@ HLE_NAMED("dsound.dll", "#11", DirectSoundCreate8, 3) { return CreateDirectSound
+ static ::recomp::hle::OrdinalName ds_n1{"dsound.dll", "DirectSoundCreate", 1};
+ static ::recomp::hle::OrdinalName ds_n11{"dsound.dll", "DirectSoundCreate8", 11};
+ 
++// (lpDSEnumCallback, lpContext): names the primary driver, then the one
++// device behind it, until the callback returns FALSE.
++HLE("dsound.dll", DirectSoundEnumerateA, 2) {
++  const uint32_t callback = Arg(c, 0), context = Arg(c, 1);
++  if (!callback) return DSERR_INVALIDPARAM;
++  // DSDEVID_DefaultPlayback, the two descriptions, an empty module name.
++  static constexpr uint8_t kDevice[16] = {0x00, 0x00, 0xF0, 0xDE, 0x6D, 0x9C,
++                                          0xED, 0x47, 0xAA, 0xF1, 0x4D, 0xDA,
++                                          0x8F, 0x2B, 0x5C, 0x03};
++  static constexpr char kPrimary[] = "Primary Sound Driver";
++  static constexpr char kDefault[] = "Default output";
++  const uint32_t mem = HeapAllocProcess(64, true);
++  std::memcpy(GPtr(mem), kDevice, sizeof kDevice);
++  std::memcpy(GPtr(mem + 16), kPrimary, sizeof kPrimary);
++  std::memcpy(GPtr(mem + 40), kDefault, sizeof kDefault);
++  const uint32_t empty = mem + 60;
++  if (CallGuest(c, callback, {0, mem + 16, empty, context}))
++    CallGuest(c, callback, {mem, mem + 40, empty, context});
++  HeapFreeProcess(mem);
++  return DS_OK;
++}
++
+ HLE_NAMED("dsound.dll", "IDirectSound8::QueryInterface", DS8_QueryInterface, 3) {
+   uint32_t riid = Arg(c, 1), out = Arg(c, 2);
+   if (com::GuidEq(riid, kIID_IDirectSound8) || com::GuidEq(riid, kIID_IDirectSound)) {
+diff --git a/src/runtime/hle/msacm32.cpp b/src/runtime/hle/msacm32.cpp
+new file mode 100644
+index 0000000..4cb936d
+--- /dev/null
++++ b/src/runtime/hle/msacm32.cpp
+@@ -0,0 +1,285 @@
++// Audio Compression Manager (msacm32.dll): the converter calls a program uses
++// to turn ADPCM into PCM. IMA ADPCM uses the runtime's decoder (the reference
++// algorithm, as Windows' imaadp32) and Microsoft ADPCM goes through
++// libavcodec. Sample rate and channel count are never changed; other formats
++// and conversions are refused with ACMERR_NOTPOSSIBLE and named.
++
++extern "C" {
++#include <libavcodec/avcodec.h>
++}
++
++#include <algorithm>
++#include <cstring>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <vector>
++
++#include "runtime/audio/source.h"
++#include "runtime/hle/hle.h"
++#include "runtime/log.h"
++
++namespace recomp::hle {
++namespace {
++
++constexpr uint32_t MMSYSERR_NOERROR = 0, MMSYSERR_INVALHANDLE = 5,
++                   MMSYSERR_INVALFLAG = 10, MMSYSERR_INVALPARAM = 11,
++                   ACMERR_NOTPOSSIBLE = 512, ACMERR_UNPREPARED = 514;
++constexpr uint16_t kPcm = 1, kMsAdpcm = 2, kImaAdpcm = 0x11;
++constexpr uint32_t kPrepared = 0x00020000, kDone = 0x00010000;
++
++// ACMSTREAMHEADER field offsets.
++constexpr uint32_t kStatus = 4, kSrc = 12, kSrcLen = 16, kSrcUsed = 20,
++                   kDst = 28, kDstLen = 32, kDstUsed = 36;
++
++// The WAVEFORMATEX fields the conversion needs.
++struct Format {
++  uint16_t tag = 0, channels = 0, block = 0, bits = 0;
++  uint32_t rate = 0;
++  std::vector<uint8_t> extra;
++};
++
++Format ReadFormat(uint32_t va) {
++  Format f;
++  f.tag = Rd16(va);
++  f.channels = Rd16(va + 2);
++  f.rate = Rd32(va + 4);
++  f.block = Rd16(va + 12);
++  f.bits = Rd16(va + 14);
++  if (f.tag != kPcm)
++    for (uint16_t i = 0, n = Rd16(va + 16); i < n; i++)
++      f.extra.push_back(Rd8(va + 18 + i));
++  return f;
++}
++
++// Sample frames one compressed block holds; 0 if the format is not handled.
++uint32_t FramesPerBlock(const Format& f) {
++  const uint32_t ch = f.channels, block = f.block;
++  if (ch < 1 || ch > 2) return 0;
++  if (f.tag == kImaAdpcm && block > 4 * ch) return (block - 4 * ch) * 2 / ch + 1;
++  if (f.tag == kMsAdpcm && block > 7 * ch) return (block - 7 * ch) * 2 / ch + 2;
++  return 0;
++}
++
++struct Stream {
++  Format src, dst;
++  AVCodecContext* ms = nullptr;  // Microsoft ADPCM only
++  ~Stream() { avcodec_free_context(&ms); }
++};
++
++std::mutex g_mu;
++std::map<uint32_t, std::unique_ptr<Stream>> g_streams;
++uint32_t g_next = 0x00AC0010;
++
++// Whether `src` -> `dst` is a conversion this module does.
++bool Supported(const Format& src, const Format& dst) {
++  return FramesPerBlock(src) && dst.tag == kPcm && dst.channels == src.channels &&
++         dst.rate == src.rate && (dst.bits == 8 || dst.bits == 16);
++}
++
++// Decodes one block (possibly short, at the end) to interleaved float.
++bool DecodeBlock(Stream& s, const uint8_t* p, uint32_t len,
++                 std::vector<float>* out) {
++  if (s.src.tag == kImaAdpcm) {
++    audio::RawFormat f;
++    f.channels = s.src.channels;
++    f.rate = int(s.src.rate);
++    f.adpcm = true;
++    f.block_size = s.src.block;
++    std::string err;
++    return audio::DecodeRaw(p, len, f, out, &err);
++  }
++  std::vector<uint8_t> in(p, p + len);
++  in.resize(len + AV_INPUT_BUFFER_PADDING_SIZE);
++  AVPacket* pkt = av_packet_alloc();
++  AVFrame* frame = av_frame_alloc();
++  pkt->data = in.data();
++  pkt->size = int(len);
++  const bool ok = avcodec_send_packet(s.ms, pkt) >= 0 &&
++                  avcodec_receive_frame(s.ms, frame) >= 0;
++  if (ok) {
++    out->resize(size_t(frame->nb_samples) * s.src.channels);
++    audio::ConvertFrame(frame, s.src.channels, out->data());
++  }
++  av_frame_free(&frame);
++  av_packet_free(&pkt);
++  return ok;
++}
++
++Stream* Find(uint32_t has) {
++  auto it = g_streams.find(has);
++  return it == g_streams.end() ? nullptr : it->second.get();
++}
++
++}  // namespace
++
++// (had, source format, destination format, destination size, flags): the
++// 16-bit PCM of the same rate and channels, or what the flags fix.
++HLE("msacm32.dll", acmFormatSuggest, 5) {
++  const Format src = ReadFormat(Arg(c, 1));
++  const uint32_t dst = Arg(c, 2), flags = Arg(c, 4);
++  if (!dst || Arg(c, 3) < 16) return MMSYSERR_INVALPARAM;
++  Format want = src;
++  want.tag = flags & 0x10000 ? Rd16(dst) : kPcm;
++  want.channels = flags & 0x20000 ? Rd16(dst + 2) : src.channels;
++  want.rate = flags & 0x40000 ? Rd32(dst + 4) : src.rate;
++  want.bits = flags & 0x80000 ? Rd16(dst + 14) : 16;
++  if (!Supported(src, want)) {
++    WarnF("msacm32: no PCM for format tag %u (%u ch, %u Hz, block %u)\n",
++          src.tag, src.channels, src.rate, src.block);
++    return ACMERR_NOTPOSSIBLE;
++  }
++  const uint16_t align = uint16_t(want.channels * want.bits / 8);
++  Wr16(dst, kPcm);
++  Wr16(dst + 2, want.channels);
++  Wr32(dst + 4, want.rate);
++  Wr32(dst + 8, want.rate * align);
++  Wr16(dst + 12, align);
++  Wr16(dst + 14, want.bits);
++  if (Arg(c, 3) >= 18) Wr16(dst + 16, 0);
++  return MMSYSERR_NOERROR;
++}
++
++// (had, ACMFORMATTAGDETAILSA*, flags): the format size and name of a tag
++// this module handles (query by tag only).
++HLE("msacm32.dll", acmFormatTagDetailsA, 3) {
++  const uint32_t d = Arg(c, 1);
++  if (!d || Arg(c, 2) != 1) return MMSYSERR_INVALFLAG;  // ..F_FORMATTAG
++  const uint32_t tag = Rd32(d + 8);
++  uint32_t size;
++  const char* name;
++  if (tag == kPcm) {
++    size = 16, name = "PCM";
++  } else if (tag == kMsAdpcm) {
++    size = 50, name = "Microsoft ADPCM";
++  } else if (tag == kImaAdpcm) {
++    size = 20, name = "IMA ADPCM";
++  } else {
++    WarnF("msacm32: no codec for format tag %u\n", tag);
++    return ACMERR_NOTPOSSIBLE;
++  }
++  Wr32(d + 4, 0);      // dwFormatTagIndex
++  Wr32(d + 12, size);  // cbFormatSize
++  Wr32(d + 16, 1);     // ACMDRIVERDETAILS_SUPPORTF_CODEC
++  Wr32(d + 20, 0);     // cStandardFormats: none are enumerated
++  std::memset(GPtr(d + 24), 0, 48);
++  std::memcpy(GPtr(d + 24), name, std::strlen(name));
++  return MMSYSERR_NOERROR;
++}
++
++// (phas, had, source, destination, filter, callback, instance, flags).
++HLE("msacm32.dll", acmStreamOpen, 8) {
++  const uint32_t out = Arg(c, 0), flags = Arg(c, 7);
++  if (flags & ~0x00000007u) return MMSYSERR_INVALFLAG;  // no callbacks
++  auto s = std::make_unique<Stream>();
++  s->src = ReadFormat(Arg(c, 2));
++  s->dst = ReadFormat(Arg(c, 3));
++  if (Arg(c, 4) || !Supported(s->src, s->dst)) {
++    WarnF("msacm32: cannot convert format tag %u to %u\n", s->src.tag,
++          s->dst.tag);
++    return ACMERR_NOTPOSSIBLE;
++  }
++  if (flags & 1) return MMSYSERR_NOERROR;  // ACM_STREAMOPENF_QUERY
++  if (!out) return MMSYSERR_INVALPARAM;
++  if (s->src.tag == kMsAdpcm) {
++    const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_ADPCM_MS);
++    if (!codec) return ACMERR_NOTPOSSIBLE;
++    s->ms = avcodec_alloc_context3(codec);
++    s->ms->sample_rate = int(s->src.rate);
++    s->ms->block_align = s->src.block;
++    av_channel_layout_default(&s->ms->ch_layout, s->src.channels);
++    if (!s->src.extra.empty()) {  // the coefficient table
++      const size_t n = s->src.extra.size();
++      s->ms->extradata = static_cast<uint8_t*>(
++          av_mallocz(n + AV_INPUT_BUFFER_PADDING_SIZE));
++      std::memcpy(s->ms->extradata, s->src.extra.data(), n);
++      s->ms->extradata_size = int(n);
++    }
++    if (avcodec_open2(s->ms, codec, nullptr) < 0) return ACMERR_NOTPOSSIBLE;
++  }
++  std::lock_guard<std::mutex> l(g_mu);
++  g_streams[++g_next] = std::move(s);
++  Wr32(out, g_next);
++  return MMSYSERR_NOERROR;
++}
++
++// (has, input bytes, output bytes, flags): the buffer the other side needs.
++HLE("msacm32.dll", acmStreamSize, 4) {
++  std::lock_guard<std::mutex> l(g_mu);
++  const Stream* s = Find(Arg(c, 0));
++  if (!s) return MMSYSERR_INVALHANDLE;
++  const uint64_t in = Arg(c, 1), flags = Arg(c, 3);
++  const uint64_t pcm = uint64_t(FramesPerBlock(s->src)) * s->dst.channels *
++                       s->dst.bits / 8;  // bytes a block decodes to
++  uint64_t n;
++  if (flags == 0) {  // ACM_STREAMSIZEF_SOURCE
++    n = (in + s->src.block - 1) / s->src.block * pcm;
++  } else if (flags == 1) {  // ACM_STREAMSIZEF_DESTINATION
++    n = in / pcm * s->src.block;
++  } else {
++    return MMSYSERR_INVALFLAG;
++  }
++  if (!n || n > 0xFFFFFFFFu) return ACMERR_NOTPOSSIBLE;
++  Wr32(Arg(c, 2), uint32_t(n));
++  return MMSYSERR_NOERROR;
++}
++
++HLE("msacm32.dll", acmStreamPrepareHeader, 3) {
++  const uint32_t h = Arg(c, 1);
++  Wr32(h + kStatus, Rd32(h + kStatus) | kPrepared);
++  return MMSYSERR_NOERROR;
++}
++
++HLE("msacm32.dll", acmStreamUnprepareHeader, 3) {
++  const uint32_t h = Arg(c, 1);
++  if (!(Rd32(h + kStatus) & kPrepared)) return ACMERR_UNPREPARED;
++  Wr32(h + kStatus, Rd32(h + kStatus) & ~kPrepared);
++  return MMSYSERR_NOERROR;
++}
++
++// (has, header, flags): decodes whole blocks while their output fits; a
++// short last block too, unless ACM_STREAMCONVERTF_BLOCKALIGN.
++HLE("msacm32.dll", acmStreamConvert, 3) {
++  std::lock_guard<std::mutex> l(g_mu);
++  Stream* s = Find(Arg(c, 0));
++  if (!s) return MMSYSERR_INVALHANDLE;
++  const uint32_t h = Arg(c, 1);
++  if (!(Rd32(h + kStatus) & kPrepared)) return ACMERR_UNPREPARED;
++  const uint8_t* src = GPtr(Rd32(h + kSrc));
++  uint8_t* dst = GPtr(Rd32(h + kDst));
++  const uint32_t len = Rd32(h + kSrcLen), room = Rd32(h + kDstLen);
++  const bool whole = Arg(c, 2) & 0x4;
++  uint32_t used = 0, made = 0;
++  std::vector<float> frames;
++  while (used < len) {
++    const uint32_t block = std::min<uint32_t>(s->src.block, len - used);
++    if (whole && block < s->src.block) break;
++    frames.clear();
++    if (!DecodeBlock(*s, src + used, block, &frames)) break;
++    const uint32_t bytes = uint32_t(frames.size()) * s->dst.bits / 8;
++    if (bytes > room - made) break;
++    for (float v : frames) {
++      const int pcm = std::clamp(int(v * 32768.0f), -32768, 32767);
++      if (s->dst.bits == 16) {
++        const int16_t w = int16_t(pcm);
++        std::memcpy(dst + made, &w, 2);
++        made += 2;
++      } else {
++        dst[made++] = uint8_t((pcm >> 8) + 128);
++      }
++    }
++    used += block;
++  }
++  Wr32(h + kSrcUsed, used);
++  Wr32(h + kDstUsed, made);
++  Wr32(h + kStatus, Rd32(h + kStatus) | kDone);
++  return MMSYSERR_NOERROR;
++}
++
++HLE("msacm32.dll", acmStreamClose, 2) {
++  std::lock_guard<std::mutex> l(g_mu);
++  return g_streams.erase(Arg(c, 0)) ? MMSYSERR_NOERROR : MMSYSERR_INVALHANDLE;
++}
++
++}  // namespace recomp::hle

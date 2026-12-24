@@ -510,6 +510,18 @@
       "suite": "failcases",
       "kernels": "hostinput",
       "min": 1
+    },
+    {
+      "match": "msacm32",
+      "suite": "interop",
+      "kernels": "acm_.*",
+      "min": 40
+    },
+    {
+      "match": "0082-audio",
+      "suite": "interop",
+      "kernels": "integ_audio_.*|integ_release_audio.*",
+      "min": 1
     }
   ]
 }
