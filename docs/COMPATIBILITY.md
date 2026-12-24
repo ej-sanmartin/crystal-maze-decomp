@@ -3,8 +3,9 @@
 Goal: run the **original, unmodified** `Maze.exe` from a user-supplied
 install on Windows x86-64 and macOS Apple Silicon. The install is never
 modified, redistributed or bypassed. Tags: **[C]** confirmed by
-observation, **[P]** probable, **[U]** unknown. Status of the game itself:
-**not verified playable** (see `PROGRESS.md`).
+observation, **[P]** probable, **[U]** unknown. The game under Wine on macOS
+is playable [C, user-observed]; Windows is untested [U]. The native app built
+from your files is a separate path: `docs/BUILDING.md`, and below.
 
 ## 1. Verified vs hypothesis
 
@@ -140,3 +141,21 @@ unregistered type library, not presentation (see 1).
 2. Suspected crash at the credits (OPEN_QUESTIONS 20), unconfirmed.
    Windows path unverified (OPEN_QUESTIONS 19); the Windows helper build
    (`build-helpers` venv paths) is untested. 3. Optional helpers (17, 18).
+
+## Native recompiled app (macOS arm64)
+
+No Wine or Rosetta at run time. Tags as above; "scripted" means input replayed
+inside the app and checked by window capture, not by a person.
+
+| Behaviour | State |
+| --- | --- |
+| Main menu, Options, level select, Level 1, pause, quit prompt | works [C, scripted]; menu and play also by hand |
+| Arrow keys, P, Q, F, Esc | works [C, scripted]. F needs one click in the window after leaving full screen |
+| Full screen on and off from Options, repeatedly | renders correctly [C, scripted, small test window] |
+| Real full screen on the Retina display, minimize, app switching by hand | not verified for this build [U] |
+| Menu music, level music, mute persisted | present in a recorded mix [C]; music heard by the user [C] |
+| Settings and high scores across restarts | works [C] |
+| Help, More Help (opens local pages in the browser) | works [C] |
+| Online high scores | shows "Not Available"; no service is contacted [C] |
+| Completing a level, later levels | not tried [U] |
+

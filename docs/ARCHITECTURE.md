@@ -276,3 +276,18 @@ functions as opaque.
 * Level data: `media/levels.wtxt` plus per-level `media/scenes/*.pxexp`
   (49 files, names like `m1..m10`, `e1..`, `r1..`, `t1..`, boss `mb1`, `eb1`,
   `rb1`, `tb1`) [P by names; contents are protected containers].
+
+## 10. The recompiled native app (macOS arm64)
+
+The sections above describe the original. The native build keeps its code and
+replaces its host [C]:
+
+* `Maze.exe`, the engine DLLs and Wine's `atl.dll`/`msvcp60.dll` are lifted
+  to C++; `experiments/game_host` adds the module list, registry values and
+  policies (which documents may open, one guest thread at a time).
+* The runtime implements the Win32, DirectDraw/D3D7 and DirectSound calls on
+  SDL3 (Metal) and FFmpeg; guest threads are host threads.
+* Writes into the game folder go to an overlay under
+  `~/Library/Application Support/cmrgame/`.
+* Build and layout: `docs/BUILDING.md`; where it should go:
+  `docs/SOURCE_PORT_ROADMAP.md`.

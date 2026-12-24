@@ -9,7 +9,8 @@ Screenshot and game © WildTangent, Inc.
 This repository does not include the game.
 
 Research on keeping the game usable on modern systems: static analysis, a
-Wine-based launcher, and a static recompilation of the 32-bit x86 code.
+Wine-based launcher, and a static recompilation of the 32-bit x86 code. This
+is not a source port; `docs/SOURCE_PORT_ROADMAP.md` says what one would take.
 
 ## Status
 
@@ -17,7 +18,8 @@ Wine-based launcher, and a static recompilation of the 32-bit x86 code.
 | --- | --- |
 | Game under the Wine launcher, macOS Apple Silicon | playable |
 | Game under the Wine launcher, Windows | untested |
-| Game recompiled to native arm64 | **not playable**: stops while creating its ActiveX control, nothing shown |
+| Game recompiled to native arm64, from your files | playable in private testing: menu, level 1, sound, saves; not every level tried |
+| Game recompiled for Windows or Linux | not built |
 | `CMRNative.app` | native, runs our own synthetic Win32 program, not the game |
 
 ## Requirements
@@ -44,33 +46,29 @@ Output: `local/build/native/Release/CMRNative.app`. See
 
 ## Your copy of the game
 
-Put your installed game folder at `local/original/Crystal Maze`, or name it
-where the commands below take a folder.
-
-Play it under Wine (`docs/COMPATIBILITY.md`):
+Put your installed game folder at `local/original/Crystal Maze`. To build a
+private native app from it (details and data locations in
+`docs/BUILDING.md`):
 
 ```sh
-python3 tools/launch/cmr_launch.py setup-runtime   # once: pinned Wine
+python3 tools/native/cmr_native.py setup
+python3 tools/launch/cmr_launch.py setup-runtime
+python3 tools/native/cmr_game.py stage --install "local/original/Crystal Maze"
+tools/analysis/ghidra.sh import <file>   # each exe and DLL in local/game/root
+python3 tools/native/cmr_game.py build
+python3 tools/native/cmr_app.py          # local/build/app/Crystal Maze.app
+```
+
+The app holds your game files and code derived from them: do not share it.
+
+Or play the unmodified game under Wine (`docs/COMPATIBILITY.md`):
+
+```sh
 python3 tools/launch/cmr_launch.py validate "local/original/Crystal Maze"
 python3 tools/launch/cmr_launch.py stage "local/original/Crystal Maze"
 python3 tools/launch/cmr_launch.py register
 python3 tools/launch/cmr_launch.py launch
 ```
-
-Run the recompiled game for diagnostics. It stops at the first thing the
-runtime cannot do and writes a report:
-
-```sh
-brew install upx
-python3 tools/native/cmr_game.py stage     # --install DIR for elsewhere
-tools/analysis/ghidra.sh import <file>   # once per exe and DLL in the copy
-python3 tools/native/cmr_game.py build
-python3 tools/native/cmr_game.py run
-```
-
-Output: `local/build/recomp_host/maze`, reports under `local/game/logs/`.
-Needs `cmr_native.py setup` and `cmr_launch.py setup-runtime` first. Ghidra
-setup is described in `AGENTS.md`.
 
 ## Tests
 

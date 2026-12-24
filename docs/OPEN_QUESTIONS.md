@@ -32,8 +32,8 @@ Ordered roughly by value. Tags: **[U]** unknown, **[P]** probable.
    `(x, y, width, charcode)`; meaning of the header words and the three
    trailing words is unexplained. [U]
 9. **`settings` file layout** was read from the writer/reader pair
-   (0x4049c0/0x404a90): field-wise raw fwrite. Field meanings beyond sizes
-   are guesses. The shipped file is 0 bytes. [P]
+   (0x4049c0/0x404a90): field-wise raw fwrite, never fclosed [C]. Byte 0
+   follows the Music option [C]; other field meanings are guesses. [P]
 10. **Time-window validity check** (error -7) in the WLD3 reader
     (0x6702d3ec). Purpose unclear; not investigated (it touches the
     protection layer, which is out of scope). [U]
@@ -82,8 +82,8 @@ Ordered roughly by value. Tags: **[U]** unknown, **[P]** probable.
     later is [U].
 19. **Windows x86-64 launch** is untested: only `tools/launch/windows.py`
     (`.reg` text and a direct launch) exists. [U]
-20. **Is `settings` (0 bytes in the shipped install) a blocker?** The reader
-    at `0x404a90` is tolerant of it so far; not proven. [U]
+20. **[Resolved]** The shipped 0-byte `settings` is not a blocker; the game
+    writes 158 bytes when it exits [C].
 
 ## Native execution
 See `docs/NATIVE_FEASIBILITY.md` for the measured blockers.
@@ -117,9 +117,10 @@ See `docs/NATIVE_FEASIBILITY.md` for the measured blockers.
     cause unknown. Non-PIE with a small `__PAGEZERO` works. [U]
 30. **Which ACM codecs the game uses.** Five load after DirectSound; use is
     unobserved. [U]
-31. **Licensing of the original binaries** (WildTangent/Eclipse terms) was
-    not found; the public Genesis3D license is Genesis3D Public License
-    1.01. Not legal advice. [U]
+31. **Licensing of the original binaries** (WildTangent/Eclipse terms): no
+    EULA file was found; notices are inventoried in `docs/PROVENANCE.md`.
+    The public Genesis3D license is Genesis3D Public License 1.01. Not
+    legal advice. [U]
 32. **Recompilation on real images.** x86recomp was only run on synthetic
     fixtures. Unimplemented sites, HLE gaps and `wtap.dll` on the play path
     for `Maze.exe` and the engine DLLs are unmeasured
@@ -225,32 +226,41 @@ menu, High Scores, level select and Level 1, and QUIT exits [C].
   follows the published algorithm [C].
 - Moving output between windows and restoring the desktop mode have no
   automated test; they were checked by window capture [C].
-- A level load sometimes faults (about 3 of 58 loads): null vtable in the
-  `actorobject.dll` `ReportResources` walk (`66d03d84`), on a loader thread
-  [C]. Cause [U]. A store barrier before 32-bit guest stores did not stop it
-  (1 of 20), so unordered stores alone do not explain it; load ordering was
-  not tested. A child-object probe did not fire in 24 loads. The latest
-  `cmr_game.py stress --runs 25` loaded 25 of 25 [C]; that does not show
-  the fault is gone.
+- **[Resolved, partly]** A level load sometimes faulted on a loader thread
+  (`ReportResources`, `66d03d84`, and other bad-pointer reads). The game's
+  threads now run one at a time (patch 0084) [C]. A/B on one app binary,
+  200 loads each, 2026-12-24: 8 crashes in 193 runs in parallel, 0 in 191
+  one at a time (the other runs were closed by hand) [C]. The unsynchronised
+  data itself is not identified [U]; a thread that blocks while holding it
+  could still expose the race [U].
 - `VariantChangeType` follows Wine for `UI4`/`UINT` to `I4`/`INT` (the bits
   are reinterpreted); real Windows may report overflow [U].
 - `GetClipBox` ignores window overlap, and `SendMessageTimeoutA` does not
   model hung-window detection [C].
-- The online high-score path has not been exercised [U].
+- Online high scores show "Not Available"; More Help opens the local page
+  [C]. No score service is contacted.
 - `Maze.exe` asks for `DRM0302.dll`, which is not provided; the game runs on
   to Level 1 without it [C]. It is left alone.
 
-## Manual play (2026-12-24)
+## Sprint 7 (2026-12-24)
 
-Reported by a person playing the native build; not fixed yet. The game
-otherwise works and music is audible.
+Fixed after manual play: the `ShellExecuteExA` crashes (patch 0083), the
+black background and distorted character in windowed mode (0085) and
+settings lost at exit (0086) [C].
 
-- Online high scores and Help -> More Help end the run: `Maze.exe` calls
-  `shell32!ShellExecuteExA`, which has no handler (return address
-  `0042fc44`, three crash reports) [C].
-- Options -> full screen off: the character's texture is distorted and the
-  background is black [C, observed]. Cause [U].
-- Escape leaving full screen is the game's documented control
-  (`help/controls.htm`); F is listed for full screen, untested here [C/U].
-- The intermittent level-load fault happened once by hand (`SIGBUS` at
-  guest `00000064` under `ReportResources`, `66d03d84`) [C].
+- After leaving full screen, F works only once the window has been clicked:
+  the control takes focus on click (`6701a664`) [C]. Whether Windows differs
+  is unverified [U].
+- In full screen the game keeps a second, black "Crystal Maze" window behind
+  the "WildTangent FullScreen" one [C].
+- Real full screen on a Retina display, minimize/restore and app switching
+  by hand are not verified for this build [U].
+- Level completion, levels after 1, game over and name entry: see
+  `docs/COMPATIBILITY.md`; unverified unless listed there.
+- Sound Effects toggle, simultaneous keys and key repeat are untested. The
+  intro fly-over is silent; whether the original is too is unknown [U].
+- Frame rate is about 51 per second (median 19 ms) in a background window;
+  the original's cadence on Windows is unknown [U].
+- `GetProcAddress` does not resolve the runtime's aliased exports (seen with
+  msvcrt `fopen`/`fwrite`); static imports work [C].
+- Level 1 load stalls drawing for about 0.75 s [C].
