@@ -1,0 +1,6 @@
+# cmr_game.py stress: PLAY, Level 1, then start the level.
+12 goto 400 295
+16 click
+21 goto 400 96
+25 click
+40 key Space
