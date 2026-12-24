@@ -208,24 +208,30 @@ See `docs/NATIVE_FEASIBILITY.md` for the measured blockers.
 The first Sprint 5 question is answered: the native run now reaches the main
 menu, High Scores, level select and Level 1, and QUIT exits [C].
 
-- After Escape in Level 1 the game closes its full-screen window and the
-  remaining window stays black [C]. What it should show there is unknown
-  [U]; not compared with the Wine reference. The earlier "no frame presented"
-  report here was wrong: windowed frames were not counted.
+- After Escape in Level 1 the game closes its full-screen window and shows
+  "GAME PAUSED! PRESS P TO RESUME." in the main window [C]. It stays
+  windowed. P does nothing until the window is clicked, because Wine's
+  `atl.dll` does not pass focus to the control [C]. Not compared with the
+  game running under Wine, so which of this Windows also does is [U].
+- Input by hand: one run's log shows physical clicks and keys reaching the
+  guest [C]; the current input routing has only had scripted input [U].
 - Back-buffer dumps (`SHOT_EVERY`) do not show what a window displays. The
   run first reported as playable showed a black window in front [C]; check
   the windows themselves (window-scoped capture).
-- The game is silent: `sound.dll` asks for `DirectSoundEnumerateA`, which is
-  missing. Adding it leads to `msacm32.dll!acmFormatSuggest` (return address
-  `00436668`), and no audio codec layer exists [C]. The source format is
-  unknown [U].
+- Audio: ADPCM goes through `msacm32` and the game opens the CoreAudio
+  device; a captured mix holds menu and level sound [C]. Audible output
+  has not been confirmed by a listener [U]. MS ADPCM with step sizes no
+  encoder produces decodes differently from Wine's codec; the runtime
+  follows the published algorithm [C].
 - Moving output between windows and restoring the desktop mode have no
   automated test; they were checked by window capture [C].
 - A level load sometimes faults (about 3 of 58 loads): null vtable in the
   `actorobject.dll` `ReportResources` walk (`66d03d84`), on a loader thread
   [C]. Cause [U]. A store barrier before 32-bit guest stores did not stop it
   (1 of 20), so unordered stores alone do not explain it; load ordering was
-  not tested. A child-object probe did not fire in 24 loads.
+  not tested. A child-object probe did not fire in 24 loads. The latest
+  `cmr_game.py stress --runs 25` loaded 25 of 25 [C]; that does not show
+  the fault is gone.
 - `VariantChangeType` follows Wine for `UI4`/`UINT` to `I4`/`INT` (the bits
   are reinterpreted); real Windows may report overflow [U].
 - `GetClipBox` ignores window overlap, and `SendMessageTimeoutA` does not
