@@ -126,6 +126,33 @@ def run_host_input():
   return r.returncode == 0 and got == want, f"exit {r.returncode}, got {got}"
 
 
+def run_shell_exec():
+  """ShellExecuteExA opens only a document in the allowed folder; web
+  addresses, programs and escaping paths are refused with "Not Available"
+  (answered automatically here). Returns (ok, summary)."""
+  app = rc.load_registry()["interop"]
+  home = os.path.dirname(app["exe"])
+  os.makedirs(os.path.join(home, "docs"), exist_ok=True)
+  for name in ("docs/page.htm", "page.htm"):
+    with open(os.path.join(home, name), "w") as fh:
+      fh.write("<p>fixture</p>\n")
+  r = subprocess.run(
+      [os.path.join(rc.HOST_BUILD, "interop"), app["exe"], home, "shellexec"],
+      env=dict(os.environ, INTEROP_BACKGROUND="1"), capture_output=True,
+      text=True, timeout=120)
+  got = {}
+  for w in map(str.split, r.stdout.splitlines()):
+    if w and w[0].startswith("exec_"):
+      got.setdefault(w[0], []).append(int(w[-1], 16))
+  want = {"exec_ok": [1, 0, 1, 0, 0, 0, 0],
+          "exec_instance_ok": [1, 0, 1, 0, 0, 0, 0],
+          "exec_no_process": [1] * 7, "exec_error": [5] * 5}
+  opened = r.stderr.count("(background run, not opened)")
+  refused = r.stderr.count('MessageBox: Not Available')
+  ok = r.returncode == 0 and got == want and (opened, refused) == (2, 5)
+  return ok, f"exit {r.returncode}, opened {opened}, refused {refused}, {got}"
+
+
 def run_hang(token, marker, texts):
   """Runs a hang case with 1 s and 3 s watchdog limits; returns (ok,
   summary)."""
@@ -166,7 +193,10 @@ def main():
   print(f"{'PASS' if ok else 'FAIL'} inputcase hostinput: {line}")
   bad += not ok
   results["hostinput"] = ok
-  results["hostinput"] = ok
+  ok, line = run_shell_exec()
+  print(f"{'PASS' if ok else 'FAIL'} shellcase shellexec: {line}")
+  bad += not ok
+  results["shellexec"] = ok
   for token, (guest, texts, extra) in CASES.items():
     ok, line = run_case(guest, texts, extra)
     print(f"{'PASS' if ok else 'FAIL'} failcase {token}: {line}")

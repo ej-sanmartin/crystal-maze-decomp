@@ -98,6 +98,7 @@ def main():
                             os.path.join(HERE, "grp_winfocus.c"),
                             os.path.join(HERE, "grp_acm.c"),
                             os.path.join(HERE, "grp_shell.c"),
+                            os.path.join(HERE, "grp_shellexec.c"),
                             os.path.join(fx.HERE, "rt.c"), *libs, "-o", exe,
                             "-nostdlib", "-lkernel32",
                             "-lole32", "-ladvapi32", "-luser32", "-lddraw", "-ldinput",

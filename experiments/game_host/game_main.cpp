@@ -59,6 +59,7 @@ recomp::GameConfig Config() {
   cfg.guest_dir = kGuestDir;
   cfg.exe_name = "Maze.exe";
   cfg.lifted_dlls = SplitDlls(CMR_APP_DLLS);
+  cfg.shell_documents = {"help"};  // More Help; web pages are refused
   const std::string control =
       std::string(kGuestDir) + "\\WebDriver\\webdriver.dll";
   cfg.registry.push_back({kControlKey, "", control});

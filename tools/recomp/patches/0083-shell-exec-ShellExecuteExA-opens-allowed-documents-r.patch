@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Thu, 24 Dec 2026 01:54:14 -0500
+Subject: [PATCH] shell-exec: ShellExecuteExA opens allowed documents, refuses
+ the rest
+
+---
+ CMakeLists.txt                   |   1 +
+ src/runtime/hle/shell_exec.cpp   | 116 +++++++++++++++++++++++++++++++
+ src/runtime/hle/user32_input.cpp |   6 ++
+ src/runtime/hle/user32_window.h  |   5 ++
+ src/runtime/runtime.h            |   5 ++
+ 5 files changed, 133 insertions(+)
+ create mode 100644 src/runtime/hle/shell_exec.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c9eb50f..54feedd 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -134,6 +134,7 @@ add_library(recomp_runtime SHARED
+   src/runtime/hle/user32_window.cpp
+   src/runtime/hle/gdi32.cpp
+   src/runtime/hle/shell_net.cpp
++  src/runtime/hle/shell_exec.cpp
+   src/runtime/hle/ws2_32.cpp
+   src/runtime/hle/com.cpp
+   src/runtime/hle/present.cpp)
+diff --git a/src/runtime/hle/shell_exec.cpp b/src/runtime/hle/shell_exec.cpp
+new file mode 100644
+index 0000000..329559e
+--- /dev/null
++++ b/src/runtime/hle/shell_exec.cpp
+@@ -0,0 +1,116 @@
++// ShellExecute. The only thing opened is an HTML or text document below one
++// of the guest directories the host application allows
++// (GameConfig::shell_documents), in the host's default application.
++// Programs, web addresses and everything else are refused with a message:
++// nothing is run, and no success is reported for something that did not
++// happen.
++
++#include <SDL3/SDL.h>
++#include <sys/stat.h>
++
++#include <algorithm>
++#include <cctype>
++#include <cstdio>
++#include <string>
++
++#include "runtime/hle/hle.h"
++#include "runtime/hle/kernel32_state.h"
++#include "runtime/hle/user32_window.h"
++#include "runtime/log.h"
++#include "runtime/runtime.h"
++
++namespace recomp::hle {
++namespace {
++
++constexpr uint32_t kErrorAccessDenied = 5, kSeErrAccessDenied = 5;
++
++std::string Lower(std::string s) {
++  for (char& ch : s) ch = char(std::tolower(uint8_t(ch)));
++  return s;
++}
++
++std::string Unquote(const std::string& s) {
++  if (s.size() > 1 && s.front() == '"' && s.back() == '"')
++    return s.substr(1, s.size() - 2);
++  return s;
++}
++
++// The host file for `target` if it is a document that may be opened, else
++// empty. `target` is a guest path; ".." is never accepted.
++std::string AllowedDocument(const std::string& target) {
++  std::string g = Lower(target);
++  std::replace(g.begin(), g.end(), '/', '\\');
++  if (g.find("..") != std::string::npos) return "";
++  const size_t dot = g.rfind('.');
++  const std::string ext = dot == std::string::npos ? "" : g.substr(dot);
++  if (ext != ".htm" && ext != ".html" && ext != ".txt") return "";
++  for (const std::string& dir : Game().shell_documents) {
++    const std::string prefix = Lower(Game().guest_dir + "\\" + dir + "\\");
++    if (g.compare(0, prefix.size(), prefix) != 0) continue;
++    const std::string host = HostPath(target);
++    struct stat st;
++    return stat(host.c_str(), &st) == 0 && S_ISREG(st.st_mode) ? host : "";
++  }
++  return "";
++}
++
++std::string FileUrl(const std::string& path) {
++  std::string out = "file://";
++  for (char ch : path) {
++    if (std::isalnum(uint8_t(ch)) || std::string("/-_.~").find(ch) !=
++                                         std::string::npos) {
++      out += ch;
++    } else {
++      char hex[4];
++      std::snprintf(hex, sizeof hex, "%%%02X", uint8_t(ch));
++      out += hex;
++    }
++  }
++  return out;
++}
++
++// Opens what a ShellExecute of `file` with `params` asks for, if allowed.
++// A browser named as the program stands for "open params".
++bool Open(uint32_t owner, const std::string& file, const std::string& params) {
++  const std::string name = Lower(Unquote(file));
++  const bool browser = name == "iexplore.exe" ||
++                       (name.size() > 13 &&
++                        name.compare(name.size() - 13, 13, "\\iexplore.exe") ==
++                            0);
++  const std::string target = Unquote(browser ? params : file);
++  const std::string doc = AllowedDocument(target);
++  if (!doc.empty()) {
++    if (Background()) {
++      WarnF("shell: document %s (background run, not opened)\n", doc.c_str());
++      return true;
++    }
++    if (SDL_OpenURL(FileUrl(doc).c_str())) return true;
++    WarnF("shell: cannot open %s: %s\n", doc.c_str(), SDL_GetError());
++  }
++  const std::string low = Lower(target);
++  const bool web = low.find("://") != std::string::npos ||
++                   low.compare(0, 4, "www.") == 0;
++  WarnF("shell: refused %s %s\n", file.c_str(), params.c_str());
++  HostMessageBox(owner,
++                 web ? "This online feature is not available."
++                     : "This feature is not available.",
++                 "Not Available", 0x40 /* MB_ICONINFORMATION */);
++  return false;
++}
++
++}  // namespace
++
++// (SHELLEXECUTEINFOA*): hwnd at 8, lpFile at 16, lpParameters at 20,
++// hInstApp at 32, hProcess at 56 (left null: nothing to wait for).
++HLE("shell32.dll", ShellExecuteExA, 1) {
++  const uint32_t info = Arg(c, 0);
++  const uint32_t file = Rd32(info + 16), params = Rd32(info + 20);
++  const bool ok = Open(Rd32(info + 8), file ? GStr(file) : "",
++                       params ? GStr(params) : "");
++  Wr32(info + 32, ok ? 33 : kSeErrAccessDenied);
++  if (Rd32(info) >= 60) Wr32(info + 56, 0);
++  if (!ok) SetLastError(kErrorAccessDenied);
++  return ok;
++}
++
++}  // namespace recomp::hle
+diff --git a/src/runtime/hle/user32_input.cpp b/src/runtime/hle/user32_input.cpp
+index 74fcbea..0675894 100644
+--- a/src/runtime/hle/user32_input.cpp
++++ b/src/runtime/hle/user32_input.cpp
+@@ -523,4 +523,10 @@ HLE("user32.dll", wsprintfA, kCdecl) {
+ 
+ }  // namespace
+ }  // namespace hle
++
++uint32_t HostMessageBox(uint32_t owner, const std::string& text,
++                        const std::string& caption, uint32_t type) {
++  return hle::ShowMessageBox(owner, text, caption, type);
++}
++
+ }  // namespace recomp
+diff --git a/src/runtime/hle/user32_window.h b/src/runtime/hle/user32_window.h
+index abc9aed..1911919 100644
+--- a/src/runtime/hle/user32_window.h
++++ b/src/runtime/hle/user32_window.h
+@@ -17,6 +17,11 @@ namespace recomp {
+ // message boxes with their default button.
+ bool Background();
+ 
++// MessageBox(owner, text, caption, type) with Windows-1252 text; returns
++// the ID of the button chosen (see user32_input.cpp).
++uint32_t HostMessageBox(uint32_t owner, const std::string& text,
++                        const std::string& caption, uint32_t type);
++
+ // The SDL window behind an HWND (for a child window, its top-level
+ // ancestor's), or nullptr.
+ SDL_Window* SdlWindowFor(uint32_t hwnd);
+diff --git a/src/runtime/runtime.h b/src/runtime/runtime.h
+index 226f70b..5c99720 100644
+--- a/src/runtime/runtime.h
++++ b/src/runtime/runtime.h
+@@ -69,6 +69,11 @@ struct GameConfig {
+     uint32_t base = 0;  // the lifter's --base for it; 0 = preferred base
+   };
+   std::vector<LiftedDll> lifted_dlls;
++
++  // Directories below guest_dir (e.g. "help") whose HTML and text files
++  // ShellExecute may open in the host's default application. Anything else
++  // it is asked to run or open is refused with a message.
++  std::vector<std::string> shell_documents;
+ };
+ 
+ // The running game's configuration (valid once RunProcess has started).

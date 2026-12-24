@@ -522,6 +522,12 @@
       "suite": "interop",
       "kernels": "integ_audio_.*|integ_release_audio.*",
       "min": 1
+    },
+    {
+      "match": "shell-exec",
+      "suite": "failcases",
+      "kernels": "shellexec",
+      "min": 1
     }
   ]
 }
