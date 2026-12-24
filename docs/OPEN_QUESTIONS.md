@@ -239,3 +239,18 @@ menu, High Scores, level select and Level 1, and QUIT exits [C].
 - The online high-score path has not been exercised [U].
 - `Maze.exe` asks for `DRM0302.dll`, which is not provided; the game runs on
   to Level 1 without it [C]. It is left alone.
+
+## Manual play (2026-12-24)
+
+Reported by a person playing the native build; not fixed yet. The game
+otherwise works and music is audible.
+
+- Online high scores and Help -> More Help end the run: `Maze.exe` calls
+  `shell32!ShellExecuteExA`, which has no handler (return address
+  `0042fc44`, three crash reports) [C].
+- Options -> full screen off: the character's texture is distorted and the
+  background is black [C, observed]. Cause [U].
+- Escape leaving full screen is the game's documented control
+  (`help/controls.htm`); F is listed for full screen, untested here [C/U].
+- The intermittent level-load fault happened once by hand (`SIGBUS` at
+  guest `00000064` under `ReportResources`, `66d03d84`) [C].
