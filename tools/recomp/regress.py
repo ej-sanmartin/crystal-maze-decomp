@@ -57,7 +57,7 @@ REBUILD = {
     "interop": ("experiments/recomp_interop/build.py", {}, "local/interop",
                 "interop", ["idep_a.dll", "idep_b.dll", "fwd.dll",
                             "ifail.dll", "ighost.dll", "isrv.dll"],
-                "recomp_d3d7,recomp_dinput8,recomp_dsound",
+                "recomp_d3d7,recomp_dinput8,recomp_dsound,recomp_ucrt",
                 ["--track-eip"]),
     "synth": ("experiments/recomp_synth/build.py", {}, "local/synth",
               "synth", ["synth_geo.dll", "synth_io.dll"],

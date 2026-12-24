@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Edgar San Martin, Jr." <edgar.sanmartinjr@gmail.com>
+Date: Thu, 24 Dec 2026 02:37:04 -0500
+Subject: [PATCH] kernel32: flush the CRT's open streams when the process exits
+
+---
+ src/runtime/hle/kernel32.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/runtime/hle/kernel32.cpp b/src/runtime/hle/kernel32.cpp
+index 5777477..ca4a9a1 100644
+--- a/src/runtime/hle/kernel32.cpp
++++ b/src/runtime/hle/kernel32.cpp
+@@ -50,7 +50,9 @@ uint64_t PerfCounter() {
+ }
+ 
+ void ExitGuestProcess(uint32_t code) {
+-  std::fflush(stdout);
++  // Windows flushes the CRT's open streams on exit, and games rely on it
++  // (Crystal Maze never closes its settings file); _Exit below would not.
++  std::fflush(nullptr);
+   const std::string how = std::to_string(code) +
+       (WatchdogSawFrame() ? "" : ", before the first presented frame");
+   std::fprintf(stderr, "ExitProcess(%s)\n", how.c_str());

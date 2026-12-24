@@ -80,7 +80,8 @@ def main():
   libs.append(def_lib(OUT, "oleaut_names", "oleaut32_names.def"))
   libs += [def_lib(OUT, "unmodelled", "unmodelled.def"),
            def_lib(OUT, "ntdlldata", "ntdll_data.def"),
-           def_lib(OUT, "shell32fn", "shell32_fn.def")]
+           def_lib(OUT, "shell32fn", "shell32_fn.def"),
+           def_lib(OUT, "msvcrtio", "msvcrt_io.def")]
   exe = f"{OUT}/interop.exe"
   inc = glob.glob(os.path.join(fx.ROOT, "local/venv/lib/python*/site-packages/"
                                "ziglang/lib/libc/include/any-windows-any"))[0]

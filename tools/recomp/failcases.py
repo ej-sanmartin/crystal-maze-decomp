@@ -92,13 +92,22 @@ def run_exit():
   the process exit code is 5. Returns (ok, summary)."""
   app = rc.load_registry()["interop"]
   env = dict(os.environ, INTEROP_BACKGROUND="1")
+  # Writes into the game folder land in the host's per-app overlay.
+  unclosed = os.path.expanduser(
+      "~/Library/Application Support/interop/install/crt_exit.txt")
+  if os.path.exists(unclosed):
+    os.remove(unclosed)
   r = subprocess.run([os.path.join(rc.HOST_BUILD, "interop"), app["exe"],
                       os.path.dirname(app["exe"]), "crt_exit"], env=env,
                      capture_output=True, text=True, timeout=120)
   names = [l.split()[0] for l in r.stdout.splitlines() if l.startswith("crt_")]
   want = ["crt_exit_before", "crt_exit_c", "crt_exit_b", "crt_exit_a"]
-  return names == want and r.returncode == 5, (
-      f"exit {r.returncode}, records {names}")
+  kept = ""
+  if os.path.exists(unclosed):
+    with open(unclosed) as fh:
+      kept = fh.read()
+  return names == want and r.returncode == 5 and kept == "kept", (
+      f"exit {r.returncode}, records {names}, unclosed file {kept!r}")
 
 
 def run_host_input():

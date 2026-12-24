@@ -143,6 +143,9 @@ static void hang_wait(void) {
   WaitForSingleObject(CreateEventA(0, 1, 0, 0), 0xFFFFFFFFu);
 }
 
+__declspec(dllimport) void* fopen(const char*, const char*);
+__declspec(dllimport) unsigned fwrite(const void*, unsigned, unsigned, void*);
+
 static void exit_a(void) { emit("crt_exit_a", 0, 1, 1); }
 static void exit_b(void) { emit("crt_exit_b", 0, 1, 1); }
 static void exit_c(void) { emit("crt_exit_c", 0, 1, 1); }
@@ -153,6 +156,9 @@ static void crt_exit(void) {
   void* m = LoadLibraryA("msvcrt.dll");
   void* (*onexit)(void (*)(void)) = (void* (*)(void (*)(void)))GetProcAddress(m, "_onexit");
   void (*exit_)(int) = (void (*)(int))GetProcAddress(m, "exit");
+  // Written and never closed, as Crystal Maze saves: exit must flush it.
+  void* file = fopen("crt_exit.txt", "wb");
+  if (file) fwrite("kept", 1, 4, file);
   emit("crt_exit_before", 0, onexit(exit_a) == (void*)exit_a, 2);
   onexit(exit_b);
   onexit(exit_c);

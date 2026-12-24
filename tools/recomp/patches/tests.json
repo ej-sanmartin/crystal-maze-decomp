@@ -540,6 +540,12 @@
       "suite": "synth",
       "kernels": "gfx_px_(blt|cleared|full_blt|zfill_draw)",
       "min": 4
+    },
+    {
+      "match": "flush-the-CRT",
+      "suite": "failcases",
+      "kernels": "crt_exit",
+      "min": 1
     }
   ]
 }
