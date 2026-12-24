@@ -21,7 +21,7 @@ send the app, its files or generated code to anyone.
 | Original menu | wait for the title; hover the items |
 | Audio | menu music, click sounds; Options: Music off and on |
 | Gameplay | Play, level 1, Space after the fly-over, arrows, P |
-| More than one level | level select shows what is unlocked |
+| More than one level | five levels completed in private play |
 | Display scaling | F or Esc, then Options: Fullscreen on again |
 | Saves | quit from the menu, reopen, settings kept |
 | Clean shutdown | Quit from the menu |
@@ -30,7 +30,7 @@ send the app, its files or generated code to anyone.
 
 - Online high scores (shows "Not Available").
 - Windows and Linux builds do not exist.
-- Level completion and later levels are not verified.
+- Levels after the fifth, and high-score name entry, are not verified.
 - See `docs/OPEN_QUESTIONS.md`.
 
 ## Screenshots

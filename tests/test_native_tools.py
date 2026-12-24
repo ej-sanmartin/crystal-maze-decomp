@@ -9,6 +9,7 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools", "native"))
 
+import cmr_app  # noqa: E402
 import symbolicate  # noqa: E402
 
 REPORT = "\n".join([
@@ -56,6 +57,20 @@ class SymbolicateTest(unittest.TestCase):
         out = symbolicate.symbolicate(REPORT, d)
       self.assertNotIn("=>", out)
       self.assertIn("FATAL: SIGBUS", out)
+
+
+class AppIconTest(unittest.TestCase):
+
+  def test_icon_source_finds_the_staged_shortcut_icon(self):
+    with tempfile.TemporaryDirectory() as d:
+      path = os.path.join(d, "crystalmaze.ico")
+      open(path, "wb").close()
+      self.assertEqual(cmr_app.icon_source(d), path)
+
+  def test_icon_source_reports_a_missing_icon(self):
+    with tempfile.TemporaryDirectory() as d:
+      with self.assertRaises(SystemExit):
+        cmr_app.icon_source(d)
 
 
 if __name__ == "__main__":

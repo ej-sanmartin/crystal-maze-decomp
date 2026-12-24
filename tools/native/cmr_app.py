@@ -11,7 +11,7 @@ with `cmr_game.py run` are copied there once if it does not exist yet.
   Contents/Frameworks/*.dylib        runtime, SDL3, ffmpeg and their needs
   Contents/Resources/game/           copy of local/game/root
   Contents/Resources/data/           compatibility data for diagnostics
-  Contents/Resources/AppIcon.icns    drawn here (placeholder artwork)
+  Contents/Resources/AppIcon.icns    Lily's head, from your game copy
 
 Usage: cmr_app.py [--out DIR]   (after cmr_game.py stage and build)
 """
@@ -19,11 +19,9 @@ import argparse
 import os
 import plistlib
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
-import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -34,56 +32,60 @@ NAME = "Crystal Maze"
 EXE = "CrystalMaze"
 IDENTIFIER = "dev.cmr.crystalmaze"
 SAVES = os.path.expanduser("~/Library/Application Support/cmrgame")
+# The original shortcut icon: Lily's head, 48x48. Read from the user's copy
+# at build time; never committed. Windows and Linux packages should use the
+# same file.
+ICON_NAMES = ("crystalmaze.ico", "Crystal Maze.ico")
 
 
-def gem_png(size):
-  """A faceted gem on a dark rounded square, as PNG bytes of size x size."""
-  rows = []
-  for y in range(size):
-    v = (y + 0.5) / size - 0.5
-    row = bytearray([0])
-    for x in range(size):
-      u = (x + 0.5) / size - 0.5
-      corner = max(abs(u) - 0.28, 0) ** 2 + max(abs(v) - 0.28, 0) ** 2
-      if corner > 0.13 ** 2:
-        row += bytes((0, 0, 0, 0))
-        continue
-      # The gem: a hexagon with a lighter table and shaded facets.
-      d = max(abs(v) * 1.15, abs(u) * 0.95 + abs(v) * 0.55)
-      if d > 0.31:
-        color = (22, 26, 58)
-      elif d < 0.15:
-        color = (150, 232, 255)
-      else:
-        side = (0 if v < 0 else 2) + (0 if u < 0 else 1)
-        color = ((96, 200, 250), (60, 160, 235), (40, 118, 205),
-                 (28, 84, 170))[side]
-      row += bytes(color) + b"\xff"
-    rows.append(bytes(row))
-
-  def chunk(kind, data):
-    return (struct.pack(">I", len(data)) + kind + data +
-            struct.pack(">I", zlib.crc32(kind + data)))
-
-  return (b"\x89PNG\r\n\x1a\n" +
-          chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)) +
-          chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) +
-          chunk(b"IEND", b""))
+def icon_source(game_dir):
+  """Returns the Lily-head icon in `game_dir`, or exits if it is missing."""
+  for name in ICON_NAMES:
+    path = os.path.join(game_dir, name)
+    if os.path.isfile(path):
+      return path
+  sys.exit(f"Lily icon missing in {game_dir}: " + " or ".join(ICON_NAMES))
 
 
-def make_icon(path):
-  """Writes the .icns file at `path`."""
+def scale_nearest(src, dst, px):
+  """Writes `src` to `dst` as a `px` by `px` PNG, without smoothing."""
+  script = """
+import AppKit
+let src = CommandLine.arguments[1]
+let dst = CommandLine.arguments[2]
+let px = Int(CommandLine.arguments[3])!
+guard let img = NSImage(contentsOfFile: src) else { exit(1) }
+guard let rep = NSBitmapImageRep(
+    bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px,
+    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+else { exit(1) }
+NSGraphicsContext.saveGraphicsState()
+NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+NSGraphicsContext.current?.imageInterpolation = .none
+img.draw(in: NSRect(x: 0, y: 0, width: px, height: px),
+         from: .zero, operation: .copy, fraction: 1)
+NSGraphicsContext.restoreGraphicsState()
+guard let data = rep.representation(using: .png, properties: [:])
+else { exit(1) }
+try data.write(to: URL(fileURLWithPath: dst))
+"""
+  bundle.run(["swift", "-e", script, src, dst, str(px)])
+
+
+def make_icon(path, game_dir):
+  """Writes the .icns file at `path` from the icon in `game_dir`."""
   with tempfile.TemporaryDirectory() as tmp:
     master = os.path.join(tmp, "master.png")
-    with open(master, "wb") as f:
-      f.write(gem_png(1024))
+    bundle.run(["sips", "-s", "format", "png", icon_source(game_dir),
+                "--out", master])
     iconset = os.path.join(tmp, "AppIcon.iconset")
     os.mkdir(iconset)
     for points in (16, 32, 128, 256, 512):
       for scale, suffix in ((1, ""), (2, "@2x")):
-        px = str(points * scale)
-        bundle.run(["sips", "-z", px, px, master, "--out", os.path.join(
-            iconset, f"icon_{points}x{points}{suffix}.png")])
+        px = points * scale
+        scale_nearest(master, os.path.join(
+            iconset, f"icon_{points}x{points}{suffix}.png"), px)
     bundle.run(["iconutil", "-c", "icns", iconset, "-o", path])
 
 
@@ -127,7 +129,7 @@ def assemble(app):
 
   shutil.copytree(G.COPY, os.path.join(res, "game"))
   shutil.copytree(data, os.path.join(res, "data"))
-  make_icon(os.path.join(res, "AppIcon.icns"))
+  make_icon(os.path.join(res, "AppIcon.icns"), G.COPY)
   with open(os.path.join(res, "BUNDLED_LIBRARIES.txt"), "w") as f:
     f.write("Private local build; not for redistribution (game material, and "
             "ffmpeg's\ndependencies include GPL codecs). Libraries:\n" +

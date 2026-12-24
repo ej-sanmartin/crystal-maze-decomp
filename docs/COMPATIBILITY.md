@@ -158,7 +158,8 @@ inside the app and checked by window capture, not by a person.
 | Help, More Help (opens local pages in the browser) | works [C] |
 | Online high scores | shows "Not Available"; no service is contacted [C] |
 | Death, respawn, game over, return to menu | works [C, scripted] |
-| Completing a level, later levels, high-score name entry | not tried [U] |
+| Completing a level, later levels | five levels completed, no issue [C, user-observed] |
+| High-score name entry | not tried [U] |
 
 Measured 2026-12-24 on the development Mac, small background window:
 

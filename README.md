@@ -18,7 +18,7 @@ is not a source port; `docs/SOURCE_PORT_ROADMAP.md` says what one would take.
 | --- | --- |
 | Game under the Wine launcher, macOS Apple Silicon | playable |
 | Game under the Wine launcher, Windows | untested |
-| Game recompiled to native arm64, from your files | playable in private testing: menu, level 1, sound, saves; not every level tried |
+| Game recompiled to native arm64, from your files | playable in private testing: five levels completed by hand, sound, saves |
 | Game recompiled for Windows or Linux | not built |
 | `CMRNative.app` | native, runs our own synthetic Win32 program, not the game |
 

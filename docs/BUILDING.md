@@ -41,7 +41,9 @@ open "local/build/app/Crystal Maze.app"
 DLLs. `build` lifts the modules to C++ and compiles them with the runtime.
 `cmr_app.py` assembles a relocatable bundle: it copies the game files, copies
 every non-system dylib inside, and signs it ad hoc for local use. It replaces
-only a bundle it built before.
+only a bundle it built before. The Dock icon is Lily's head, taken from
+`crystalmaze.ico` in your staged copy. The same file is the icon source for
+a future Windows or Linux package. It is not stored in the repository.
 
 The bundle contains your game files and code derived from them. It also
 contains FFmpeg built with GPL codecs. **Do not distribute it.**
