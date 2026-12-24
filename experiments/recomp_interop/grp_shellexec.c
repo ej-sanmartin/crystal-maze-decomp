@@ -44,4 +44,5 @@ void run_shell_exec(void) {
   execute(4, "iexplore.exe", "C:\\App\\docs\\..\\docs\\page.htm");
   execute(5, "iexplore.exe", "C:\\App\\docs\\missing.htm");
   execute(6, "iexplore.exe", "C:\\App\\page.htm");
+  execute(7, "iexplore.exe", "file:///C:\\App\\docs/page.htm");
 }

@@ -6,11 +6,11 @@ Subject: [PATCH] shell-exec: ShellExecuteExA opens allowed documents, refuses
 
 ---
  CMakeLists.txt                   |   1 +
- src/runtime/hle/shell_exec.cpp   | 116 +++++++++++++++++++++++++++++++
+ src/runtime/hle/shell_exec.cpp   | 124 +++++++++++++++++++++++++++++++
  src/runtime/hle/user32_input.cpp |   6 ++
  src/runtime/hle/user32_window.h  |   5 ++
  src/runtime/runtime.h            |   5 ++
- 5 files changed, 133 insertions(+)
+ 5 files changed, 141 insertions(+)
  create mode 100644 src/runtime/hle/shell_exec.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
@@ -27,10 +27,10 @@ index c9eb50f..54feedd 100644
    src/runtime/hle/present.cpp)
 diff --git a/src/runtime/hle/shell_exec.cpp b/src/runtime/hle/shell_exec.cpp
 new file mode 100644
-index 0000000..329559e
+index 0000000..706dbf8
 --- /dev/null
 +++ b/src/runtime/hle/shell_exec.cpp
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,124 @@
 +// ShellExecute. The only thing opened is an HTML or text document below one
 +// of the guest directories the host application allows
 +// (GameConfig::shell_documents), in the host's default application.
@@ -102,6 +102,13 @@ index 0000000..329559e
 +  return out;
 +}
 +
++// The path a "file:///C:\..." address names; anything else unchanged.
++std::string FromFileUrl(const std::string& s) {
++  if (Lower(s.substr(0, 5)) != "file:") return s;
++  const size_t at = s.find_first_not_of('/', 5);
++  return at == std::string::npos ? "" : s.substr(at);
++}
++
 +// Opens what a ShellExecute of `file` with `params` asks for, if allowed.
 +// A browser named as the program stands for "open params".
 +bool Open(uint32_t owner, const std::string& file, const std::string& params) {
@@ -110,7 +117,8 @@ index 0000000..329559e
 +                       (name.size() > 13 &&
 +                        name.compare(name.size() - 13, 13, "\\iexplore.exe") ==
 +                            0);
-+  const std::string target = Unquote(browser ? params : file);
++  const std::string target =
++      FromFileUrl(Unquote(browser ? params : file));
 +  const std::string doc = AllowedDocument(target);
 +  if (!doc.empty()) {
 +    if (Background()) {

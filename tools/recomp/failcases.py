@@ -144,12 +144,12 @@ def run_shell_exec():
   for w in map(str.split, r.stdout.splitlines()):
     if w and w[0].startswith("exec_"):
       got.setdefault(w[0], []).append(int(w[-1], 16))
-  want = {"exec_ok": [1, 0, 1, 0, 0, 0, 0],
-          "exec_instance_ok": [1, 0, 1, 0, 0, 0, 0],
-          "exec_no_process": [1] * 7, "exec_error": [5] * 5}
+  opens = [1, 0, 1, 0, 0, 0, 0, 1]
+  want = {"exec_ok": opens, "exec_instance_ok": opens,
+          "exec_no_process": [1] * 8, "exec_error": [5] * 5}
   opened = r.stderr.count("(background run, not opened)")
   refused = r.stderr.count('MessageBox: Not Available')
-  ok = r.returncode == 0 and got == want and (opened, refused) == (2, 5)
+  ok = r.returncode == 0 and got == want and (opened, refused) == (3, 5)
   return ok, f"exit {r.returncode}, opened {opened}, refused {refused}, {got}"
 
 

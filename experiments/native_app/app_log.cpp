@@ -124,6 +124,27 @@ void OnRuntimeCrash(const char* what) {
   LogFlush();
 }
 
+// Writes the words on the guest stack of `th` that point into a guest
+// image to fd: the likely return addresses, innermost first.
+void WriteGuestStack(int fd, const recomp::Thread& th) {
+  const uint64_t esp = th.ctx.esp;
+  if (!recomp::g_proc || esp < th.stack_lo || esp >= th.stack_hi) return;
+  const auto in = [](const recomp::PeImage& m, uint32_t va) {
+    return va - m.image_base < m.image_size;
+  };
+  const uint64_t end = std::min<uint64_t>(th.stack_hi, esp + 0x2000);
+  dprintf(fd, "guest stack code addresses:");
+  int left = 48;
+  for (uint64_t at = esp; at + 4 <= end && left > 0; at += 4) {
+    const uint32_t va = recomp::Rd32(at);
+    bool code = in(recomp::g_proc->img, va);
+    for (const recomp::Module& m : recomp::g_proc->modules)
+      code = code || in(m.img, va);
+    if (code && left--) dprintf(fd, " %08x", va);
+  }
+  dprintf(fd, "\n");
+}
+
 }  // namespace
 
 double Uptime() {
@@ -204,6 +225,7 @@ std::string WriteCrashReport(const char* kind, const char* reason) {
               "esi=%08x edi=%08x\n",
               c.eax, c.ecx, c.edx, c.ebx, c.esp, c.ebp, c.esi, c.edi);
     if (c.fault_eip) dprintf(fd, "guest: last fault eip=%08x (--track-eip)\n", c.fault_eip);
+    if (!recomp::g_proc || !recomp::g_proc->x64) WriteGuestStack(fd, *th);
   }
   dprintf(fd, "frames (index address image-base image symbol+offset):\n");
   void* frames[64];
