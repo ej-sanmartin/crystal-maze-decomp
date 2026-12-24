@@ -58,7 +58,6 @@ recomp::GameConfig Config() {
   cfg.id = "cmrgame";
   cfg.guest_dir = kGuestDir;
   cfg.exe_name = "Maze.exe";
-  cfg.fullscreen = recomp::GameConfig::Fullscreen::Window;
   cfg.lifted_dlls = SplitDlls(CMR_APP_DLLS);
   const std::string control =
       std::string(kGuestDir) + "\\WebDriver\\webdriver.dll";

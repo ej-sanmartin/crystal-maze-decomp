@@ -9,7 +9,7 @@ Maze.exe. Protection (wtap.dll, WLD3 payloads) is left alone.
 Usage:
   cmr_game.py stage [--install DIR]   copy the game to local/game/root
   cmr_game.py build                   lift and build local/build/.../maze
-  cmr_game.py run [--preflight] [--timeout S]
+  cmr_game.py run [--preflight] [--input-log] [--timeout S]
 
 Prerequisites: `cmr_native.py setup`, `cmr_launch.py setup-runtime` (for
 msvcp60.dll and atl.dll), `brew install upx`, and Ghidra exports of the game's modules
@@ -116,6 +116,8 @@ def cmd_run(args):
                                         else []) + [COPY]
   # Saves, the registry and the file overlay stay under local/ too.
   env = dict(os.environ, XDG_DATA_HOME=os.path.join(GAME, "userdata"))
+  if args.input_log:
+    env["CMRGAME_INPUT_LOG"] = "1"
   try:
     return subprocess.run(cmd, env=env,
                           timeout=args.timeout or None).returncode
@@ -134,6 +136,8 @@ def main():
   p = sub.add_parser("run")
   p.add_argument("--preflight", action="store_true",
                  help="load and check imports; run no game code")
+  p.add_argument("--input-log", action="store_true",
+                 help="log input and window events while the game has focus")
   p.add_argument("--timeout", type=int, default=120,
                  help="seconds before the run is stopped; 0 for no limit")
   args = ap.parse_args()
